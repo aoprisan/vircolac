@@ -66,6 +66,21 @@ pub fn main() -> u8 {
 - To read a subscription in another task, subscribe first and `fork` in a `scope` inside, so that the subscription outlives the task.
 - Credentials go in the URL (`nats://user:password@host`, `nats://token@host`) or in `Options.auth`.
 
+### Logging in with a key
+
+Servers with accounts of their own, such as Synadia Cloud, give each user a `.creds` file. It holds a JWT, which says who you are, and a key to prove it. Your program reads the file, the client only takes the text:
+
+```blood
+let text = std.sys.Fs.read_text("user.creds")?
+let auth = vircolac.nats.Auth.from_creds(text)?
+let client = vircolac.nats.Client.open("tls://connect.ngs.global", vircolac.nats.Options { auth })?
+```
+
+- If the server lists public keys instead, use `.Nkey(vircolac.nats.Nkey.parse(seed)?)`. The seed begins with `SU`, and `public()` gives what the server has to list.
+- The client signs a number that the server picks for each connection. The key itself is never sent, and it can't be printed. It does stay in memory, and isn't wiped.
+- When a JWT expires, the server closes the connection. Call `client.login(auth)` with a new one before that, and the client comes back with it. Otherwise it tries until `Options.reconnect` gives up, and `stopped()` says `Authorization Violation`.
+- Use `tls://`. Without TLS, somebody in between can pass the server's number on to you and use your answer to log in.
+
 ### When a server goes away
 
 The client connects to the next server and subscribes again, with random, growing delays (`Options.reconnect`). It takes turns between the URLs you gave, separated by commas, and the servers the cluster announces (`Options.discover`). It gives up after 60 failures in a row and then stops; `attempts: 0` stops at once.
@@ -412,7 +427,7 @@ just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STR
 
 ## Roadmap
 
-Not planned for now: object stores, push consumers, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
+Not planned for now: object stores, push consumers, NATS over WebSocket, leaf nodes.
 
 ## Licence
 

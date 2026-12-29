@@ -1,0 +1,95 @@
+namespace vircolac.nats
+
+// Made with `nkeys` and `jwt`, the libraries of the Go client, from the phrase "vircolac test only".
+const TEST_SEED: str = "SUAC5X4Q5QWRVSEMNFXWH5XYUUB3ZFKSC25MVNMH6R7KOJGYBWYRANSK6U"
+const TEST_PUBLIC: str = "UAKRDRWDOIHM3CIOXHCIZ4OMTTUZAZPWIFRM4QTXEQE6CXDOXRAN5B3E"
+const TEST_ACCOUNT_SEED: str = "SAACQLABC3RAOSSECGN7AYA55JGJMWB7I5JSWC3EV5KTNNZKXGV22OMTAE"
+
+priv fn creds(jwt: str, seed: str) -> str {
+    "-----BEGIN NATS USER JWT-----\n$jwt\n------END NATS USER JWT------\n\n************************* IMPORTANT *************************\nNKEY Seed printed below can be used to sign and prove identity.\n\n-----BEGIN USER NKEY SEED-----\n$seed\n------END USER NKEY SEED------\n\n*****\n"
+}
+
+test "a key signs like the one of the Go client" {
+    let k = Nkey.parse("  $TEST_SEED\r\n")?
+    assert k.public() == TEST_PUBLIC
+    assert sign(k, "a nonce") == "6QR48C9zpItA0dhVPfKFZhoLTePGY_h0yV-3dcWx7wN_sBjUXOivH8HmczQf2EiDCb537I9CbISm8Sy_IMMyCA"
+}
+
+test "refuses damaged keys, and those that aren't of a user" {
+    assert (try Nkey.parse(TEST_ACCOUNT_SEED)) is .Err(.Credentials)
+    assert (try Nkey.parse(TEST_PUBLIC)) is .Err(.Credentials)
+    assert (try Nkey.parse("")) is .Err(.Credentials)
+    let raw: Vec<u8> = []
+    for b in std.bytes.of_str(TEST_SEED) { raw.push(b) }
+    for i in 0..raw.len() {
+        let old = raw[i]
+        raw[i] = if old == 'B' { 'C' } else { 'B' }
+        // The last letter has bits that mean nothing.
+        if i + 1 < raw.len() { assert (try Nkey.parse(std.text.from_utf8_lossy(raw))) is .Err(.Credentials) }
+        raw[i] = old
+    }
+}
+
+test "reads a credentials file" {
+    let key = Nkey.parse(TEST_SEED)?
+    assert Auth.from_creds(creds("aa.b-_.cc", TEST_SEED))? == Auth.Jwt { jwt: "aa.b-_.cc", key: key.clone() }
+    assert Auth.from_creds(std.text.replace(creds("aa.bb.cc", TEST_SEED), "\n", "\r\n"))? == Auth.Jwt { jwt: "aa.bb.cc", key }
+    for bad in ["", TEST_SEED, creds("aa.bb", TEST_SEED), creds("aa.b\"b.cc", TEST_SEED), creds("", TEST_SEED), creds("aa.bb.cc", ""), creds("aa.bb.cc", TEST_ACCOUNT_SEED), "---\n---\n---", "-----BEGIN NATS USER JWT-----\naa.bb.cc"] {
+        assert (try Auth.from_creds(bad)) is .Err(.Credentials)
+    }
+}
+
+test "nothing from outside makes the readers of credentials trap" {
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let good: Vec<u8> = []
+        for b in std.bytes.of_str(creds("aa.bb.cc", TEST_SEED)) { good.push(b) }
+        for _i in 0u64..4 { good[t.uint_span(0, good.len() - 1)] = t.draw<u8>() }
+        let text = std.text.from_utf8_lossy(good[..t.uint_span(0, good.len())])
+        let _ = try Auth.from_creds(text)
+        let _ = try Nkey.parse(text)
+        true
+    }
+}
+
+/// What the client says in `CONNECT` after this nonce.
+priv fn connects(auth: Auth, nonce: str) -> str {
+    let out = std.bytes.Bytes.new()
+    write_connect(mut out, Hello { auth: auth.clone(), nonce: nonce.clone() })
+    std.text.from_utf8_lossy(out)
+}
+
+test "sends the signature, and never the key" {
+    let key = Nkey.parse(TEST_SEED)?
+    let plain = connects(.Nkey(key.clone()), "a nonce")
+    assert plain.contains("\"nkey\":\"$TEST_PUBLIC\",\"sig\":\"6QR48C9z") && !plain.contains("\"jwt\"")
+    let full = connects(.Jwt { jwt: "aa.bb.cc", key }, "a nonce")
+    assert full.contains("\"jwt\":\"aa.bb.cc\",\"sig\":\"6QR48C9z") && !full.contains("\"nkey\"")
+    assert !plain.contains(TEST_SEED) && !full.contains(TEST_SEED)
+}
+
+test "sim: signs the nonce of each connection, with the newest login" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        let old = Nkey.parse(TEST_SEED)?
+        scope {
+            let server = fork { serve_each(f, [Script { nonce: "one" }, Script { nonce: "two" }]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { auth: .Nkey(old.clone()), reconnect: QUICK.reconnect })?
+            defer Client.release(move c)
+            c.login(.Jwt { jwt: "new.er.one", key: old.clone() })
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(QUIT, b"")?
+                for _i in 0u64..50 { if c.reconnects() == 0 { std.tasks.sleep(std.time.millis(10)) ?? () } }
+                assert c.reconnects() == 1
+            }
+        }
+        let said: Vec<str> = []
+        for op in heard(f) { if op is .Connect { json } { said.push(json.clone()) } }
+        assert said.len() == 2
+        assert said[0].contains("\"nkey\"") && said[0].contains(sign(old, "one"))
+        assert said[1].contains("\"jwt\":\"new.er.one\"") && said[1].contains(sign(old, "two"))
+    }
+}

@@ -1,0 +1,83 @@
+/// Logins with a key of one's own: the server sends a nonce, and the client signs it. The key itself
+/// never leaves the program. Pure.
+namespace vircolac.nats
+
+/// The key pair of a user. It can't be shown, so that it doesn't end up in a log.
+@derive(Eq)
+pub struct Nkey {
+    priv seed: [u8; 32]
+    priv name: str
+}
+
+/// What the first byte of a seed and of a public key says.
+const SEED: u8 = 0x90
+const USER: u8 = 0xA0
+
+/// Reads the seed of a user, which begins with `SU`. Fails with `.Credentials` for anything else,
+/// also for keys of accounts and operators: no client needs those.
+pub fn Nkey.parse(seed: str) -> Nkey fails { Invalid } {
+    let text = std.text.trim(seed)
+    // 36 bytes: what kind of key it is, the seed and a checksum.
+    if text.len() != 58 { fail .Credentials }
+    let raw = std.enc.base32_decode_vec(std.bytes.of_str(text), .StandardNoPad) catch { std.Malformed { .. } => fail .Credentials }
+    if raw.len() != 36 || crc16(raw[..34]) != raw[34].to_u64() + raw[35].to_u64() * 256 { fail .Credentials }
+    // The kind is written across the two bytes, so that the text begins with both letters.
+    if raw[0] != SEED + USER / 32 || raw[1] != (USER % 32) * 8 { fail .Credentials }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0u64..32 { bytes[i] = raw[i + 2] }
+    let public = std.crypto.ed25519_public(bytes)
+    let out: Vec<u8> = [USER]
+    for b in public { out.push(b) }
+    let sum = crc16(out)
+    out.push((sum % 256).to_u8())
+    out.push((sum / 256).to_u8())
+    Nkey { seed: bytes, name: std.enc.base32_str(out, .StandardNoPad) }
+}
+
+/// The public half, which begins with `U`. The server knows the user by it.
+pub fn Nkey.public(k: Nkey) -> str { k.name.clone() }
+
+/// Signs a nonce the way `CONNECT` wants it.
+priv fn sign(k: Nkey, nonce: str) -> str { std.enc.base64_str(std.crypto.ed25519_sign_bytes(k.seed, std.bytes.of_str(nonce)), .UrlNoPad) }
+
+/// Reads the text of a `.creds` file, which holds the JWT of a user and the seed that belongs to it.
+/// Fails with `.Credentials` if one of them is missing or damaged. Only the server can tell whether
+/// it accepts them.
+pub fn Auth.from_creds(text: str) -> Auth fails { Invalid } {
+    let lines = std.text.lines(text)
+    let found: Vec<str> = []
+    // Each stands alone between two lines of dashes. The rest is for people.
+    let i: u64 = 1
+    while i + 1 < lines.len() {
+        if is_rule(lines[i - 1]) && is_rule(lines[i + 1]) && is_token(std.text.trim(lines[i])) {
+            found.push(std.text.trim(lines[i]))
+            i += 2
+        }
+        i += 1
+    }
+    if found.len() < 2 || std.text.split(found[0], ".").len() != 3 { fail .Credentials }
+    .Jwt { jwt: found[0].clone(), key: Nkey.parse(found[1])? }
+}
+
+priv fn is_rule(line: str) -> bool {
+    let x = std.text.trim(line)
+    x.len() > 6 && x.starts_with("---") && x.ends_with("---")
+}
+
+priv fn is_token(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        let ok = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '='
+        if !ok { return false }
+    }
+    !text.is_empty()
+}
+
+/// CRC-16 as in XMODEM.
+priv fn crc16(data: [u8]) -> u64 {
+    let crc: u64 = 0
+    for b in data {
+        crc = crc ^ b.to_u64() * 256
+        for _i in 0u64..8 { crc = if crc >= 0x8000 { (crc * 2 ^ 0x1021) & 0xFFFF } else { crc * 2 } }
+    }
+    crc
+}

@@ -44,6 +44,11 @@ jobs:
           blood run vircolac.examples.selfcheck.main -- nats://127.0.0.1:4222
           blood run vircolac.examples.jetstream_selfcheck.main -- nats://127.0.0.1:4222
           blood run vircolac.examples.kv_selfcheck.main -- nats://127.0.0.1:4222
+          "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -a 127.0.0.1 -p 4223 -c examples/nats-login/jwt.conf &
+          "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -a 127.0.0.1 -p 4224 -c examples/nats-login/nkey.conf &
+          sleep 2
+          blood run vircolac.examples.login_selfcheck.main -- nats://127.0.0.1:4223 examples/nats-login/user.creds
+          blood run vircolac.examples.login_selfcheck.main -- nats://127.0.0.1:4224 examples/nats-login/user.nk
       - name: Against Mosquitto
         run: |
           sudo apt-get update

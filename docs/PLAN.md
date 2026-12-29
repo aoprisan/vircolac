@@ -29,6 +29,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 16. **JetStream on a cluster.** Checked by hand on three servers with three copies of everything, killing (`kill -9`) or stopping the leader of a stream every few seconds under load. It showed three faults of ours, now fixed and covered by tests: `next_within` with a short limit never noticed that a request was lost, publishing repeated only once without a break, and the answer "still being stored" was taken for nonsense. With nats-server 2.15.4 nothing confirmed was missing or stored twice, no count was wrong and every watch ended up right. With 2.10.22 and 2.10.29 the server itself lost confirmed writes in some rounds: the leader and a copy then answered differently. The simulation has the lost requests, not the elections.
 
+17. **Logins with a key.** `nats/nkey.blood` (pure) reads seeds and `.creds` files and signs the server's nonce, checked against the Go libraries `nkeys` and `jwt`. `Client.login` renews a login. Checked by hand against nats-server 2.10.22 and 2.15.4, with a JWT that expired after four seconds. **Not checked: Synadia Cloud.**
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

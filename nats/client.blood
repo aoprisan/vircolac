@@ -9,6 +9,8 @@ namespace vircolac.nats
 /// Every method takes the client by reference, so several tasks can share it.
 pub struct Client {
     priv options: Options
+    /// The login for the next connection.
+    priv auth: std.sync.Mutex<Auth>
     /// Replies to this client's requests arrive under this subject.
     priv inbox: str
     /// Starts the ids that JetStream tells repeated messages by. Not the inbox, which must stay secret.
@@ -117,6 +119,7 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
     let info = first.info.clone()
     Client {
         options: options.clone()
+        auth: std.sync.Mutex.new(options.auth.clone())
         inbox
         mark
         first: std.sync.Mutex.new(.Some(move first))
@@ -188,8 +191,9 @@ pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) n
 
 /// Frees everything. Call it after `close`.
 pub fn Client.release(move c: Client) needs { vircolac.Transport } {
-    let Client { options: _, inbox: _, first, servers, seed: _, info, out, subs, work, room, halt, finished } = move c
+    let Client { options: _, auth, inbox: _, first, servers, seed: _, info, out, subs, work, room, halt, finished } = move c
     if std.sync.Mutex.into_inner(move first) is .Some(conn) { Connection.close(move conn) }
+    let _ = std.sync.Mutex.into_inner(move auth)
     let _ = std.sync.Mutex.into_inner(move servers)
     let _ = std.sync.Mutex.into_inner(move info)
     let Outbox { flushes, .. } = std.sync.Mutex.into_inner(move out)
@@ -219,6 +223,11 @@ pub fn Client.server(c: Client) -> str { c.servers.with { mut s => s.current().t
 
 /// How often the client has come back. If this changed, messages from around that time may be lost.
 pub fn Client.reconnects(c: Client) -> u64 { c.out.with { mut o => o.link.reconnects } }
+
+/// Uses this login from the next connection on, for those that expire. The server closes the
+/// connection when a JWT does, and the client then comes back with the new one. Credentials in the
+/// URL still win.
+pub fn Client.login(c: Client, auth: Auth) { c.auth.with { mut a => a = auth.clone() } }
 
 /// Why the client stopped, or `.None` while it is connected or still trying.
 pub fn Client.stopped(c: Client) -> Option<Error> { c.out.with { mut o => o.link.stopped.clone() } }
@@ -435,7 +444,7 @@ priv fn come_back(c: Client, mut delays: vircolac.Backoff) -> Option<Connection>
         // Anything but a timeout means that the client stopped or this task was cancelled.
         if !(c.halt.recv_timeout(wait.ns.to_u64()) is .Err(.Timeout)) { return .None }
         let to = c.servers.with { mut s => s.next() }
-        let failed = match move (try Connection.open_to(to, c.options)) {
+        let failed = match move (try open_as(to, c.auth.with({ mut a => a.clone() }), c.options)) {
             .Ok(conn) => {
                 came_up(c, conn.info)
                 return .Some(move conn)
@@ -469,7 +478,7 @@ priv fn came_up(c: Client, info: Info) {
 priv fn subscribe_again(mut lines: std.bytes.Bytes, sid: Sid, slot: Slot) {
     if slot.ending { return }
     // It was valid the first time.
-    write_subscribe(mut lines, slot.filter, slot.queue, sid) catch { Invalid.Subject | Invalid.Queue | Invalid.Reply | Invalid.Header | Invalid.Name => return }
+    write_subscribe(mut lines, slot.filter, slot.queue, sid) catch { Invalid.Subject | Invalid.Queue | Invalid.Reply | Invalid.Header | Invalid.Name | Invalid.Credentials => return }
     if slot.after is .Some(n) && n > slot.delivered {
         if MaxMessages.check(n - slot.delivered) is .Some(left) { write_unsubscribe(mut lines, sid, .Some(left)) }
     }

@@ -40,6 +40,7 @@ priv struct Script {
     /// Sent right after the first PONG.
     after_connect: str = ""
     tls_required: bool = false
+    nonce: str = ""
 }
 
 /// What the client sent, in order.
@@ -74,7 +75,7 @@ priv fn serve_one(
     log: std.sync.Mutex<Log>,
     js: std.sync.Mutex<FakeStream>,
 ) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
-    let hello = "INFO {\"server_id\":\"fake\",\"max_payload\":${script.max_payload},\"headers\":${script.headers},\"tls_required\":${script.tls_required}}\r\n"
+    let hello = "INFO {\"server_id\":\"fake\",\"max_payload\":${script.max_payload},\"headers\":${script.headers},\"tls_required\":${script.tls_required},\"nonce\":\"${script.nonce}\"}\r\n"
     if script.ping_first { hello.push("PING\r\n") }
     if !script.mute { say(fd, script, std.bytes.of_str(hello))? }
     let frames = vircolac.FrameBuffer.new()

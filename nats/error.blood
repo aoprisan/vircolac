@@ -20,6 +20,8 @@ pub enum Invalid {
     Header
     /// The name of a stream or consumer, or of a message to keep apart from others.
     Name
+    /// A key or a credentials file that can't be read.
+    Credentials
 }
 
 /// Everything a client call can fail with.

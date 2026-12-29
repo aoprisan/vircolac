@@ -37,7 +37,12 @@ pub fn Connection.open(url: str, options: Options) -> Connection needs { vircola
 }
 
 pub fn Connection.open_to(to: vircolac.Endpoint, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
-    let auth = auth_of(to.userinfo, options.auth) catch { e => fail .Conn(e) }
+    open_as(to, options.auth, options)?
+}
+
+/// With a login that may be newer than the one in the options.
+priv fn open_as(to: vircolac.Endpoint, login: Auth, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let auth = auth_of(to.userinfo, login) catch { e => fail .Conn(e) }
     let fd = vircolac.Transport.connect(to, options.connect_timeout) catch { e => fail .Conn(e) }
     let shaken: Result<(Info, vircolac.FrameBuffer), Error> = try {
         with_timeout(options.connect_timeout) { .Ok(shake_hands(fd, to, auth, options)?) }
@@ -80,7 +85,7 @@ priv fn shake_hands(
         vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) }
     }
     let out = std.bytes.Bytes.new()
-    write_connect(mut out, Hello { name: options.name.clone(), auth: auth.clone(), echo: options.echo, tls })
+    write_connect(mut out, Hello { name: options.name.clone(), auth: auth.clone(), echo: options.echo, tls, nonce: info.nonce.clone() })
     write_ping(mut out)
     vircolac.write_all(fd, out) catch { e => fail .Conn(e) }
     // The server answers a bad CONNECT with -ERR, and a good one only with our PONG.

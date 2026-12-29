@@ -9,6 +9,10 @@ pub enum Auth {
     None
     UserPassword { user: str, password: str }
     Token(str)
+    /// The server lists the public half of the key.
+    Nkey(Nkey)
+    /// The server trusts who signed the JWT. `Auth.from_creds` reads both from a `.creds` file.
+    Jwt { jwt: str, key: Nkey }
 }
 
 /// The fields of `CONNECT` that callers choose. The rest are fixed by what this client supports.
@@ -18,6 +22,8 @@ pub struct Hello {
     pub auth: Auth = Auth.None
     pub echo: bool = true
     pub tls: bool = false
+    /// From the server's `INFO`. A login with a key signs it.
+    pub nonce: str = ""
 }
 
 pub fn write_connect(mut out: std.bytes.Bytes, hello: Hello) {
@@ -32,6 +38,14 @@ pub fn write_connect(mut out: std.bytes.Bytes, hello: Hello) {
             push_member(mut out, "pass", password)
         }
         .Token(token) => push_member(mut out, "auth_token", token),
+        .Nkey(key) => {
+            push_member(mut out, "nkey", key.public())
+            push_member(mut out, "sig", sign(key, hello.nonce))
+        }
+        .Jwt { jwt, key } => {
+            push_member(mut out, "jwt", jwt)
+            push_member(mut out, "sig", sign(key, hello.nonce))
+        }
     }
     out.push_str("}\r\n")
 }
