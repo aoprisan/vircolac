@@ -1,0 +1,56 @@
+namespace vircolac.amqp
+
+/// The broker sent something that isn't AMQP 0-9-1. The connection can't be used after it.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProtocolError {
+    /// A frame that is malformed, or that doesn't belong here.
+    BadFrame
+    /// A length that doesn't match the content.
+    BadLength
+    /// A method that is unknown, or that nobody asked for.
+    BadMethod
+    /// The broker speaks another version of AMQP, such as 1.0.
+    BadVersion
+    /// A frame over the agreed size, or a message over `Options.max_message`.
+    TooLarge
+    /// More unacknowledged messages than we allowed.
+    TooMany
+}
+
+/// An argument the protocol can't carry. Nothing was sent.
+@derive(Copy, Eq, Hash, Show)
+pub enum Invalid {
+    /// A name, routing key or property over 255 bytes.
+    Text
+    /// Headers or arguments that nest more than 32 deep, or a name in them over 255 bytes.
+    Table
+    /// A URL whose path isn't one virtual host, or several URLs that name different ones.
+    Vhost
+}
+
+/// Everything a client call can fail with.
+@derive(Eq, Hash, Show)
+pub enum Error {
+    Conn(vircolac.ConnError)
+    Protocol(ProtocolError)
+    Invalid(Invalid)
+    /// The broker said no: to the connection, a request, a consumer or a message.
+    Refused(Refusal)
+    /// No queue wanted this message, and it was sent as `mandatory`.
+    Returned(Refusal)
+    /// The broker couldn't take this message over, for example because a queue is full.
+    Nacked
+    /// What was to be sent doesn't fit into one frame. Bodies can be larger, but not their headers.
+    TooLarge { size: u64, max: u64 }
+    /// The broker allows no more consumers on this connection.
+    TooMany
+}
+
+@derive(Eq, Hash, Show)
+pub struct Refusal {
+    /// As in AMQP: 403 is no access, 404 not found, 405 in use by someone else, 406 other settings
+    /// than it has already, 312 no queue. `0` if the broker gave none.
+    pub code: u16
+    /// The broker's own words.
+    pub text: str
+}

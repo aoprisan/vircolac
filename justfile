@@ -45,3 +45,15 @@ example-mqtt-subscribe filter:
 # Over TLS: `just mqtt-selfcheck mqtts://HOST ca.pem`
 mqtt-selfcheck *args:
     blood run vircolac.examples.mqtt_selfcheck.main -- {{args}}
+
+# The rest needs RabbitMQ on localhost:5672
+
+example-amqp-publish queue text:
+    blood run vircolac.examples.amqp_publish.main -- {{queue}} {{text}}
+
+example-amqp-consume queue:
+    blood run vircolac.examples.amqp_consume.main -- {{queue}}
+
+# Over TLS: `just amqp-selfcheck amqps://HOST ca.pem`
+amqp-selfcheck *args:
+    blood run vircolac.examples.amqp_selfcheck.main -- {{args}}

@@ -2,8 +2,6 @@ namespace vircolac.nats
 
 const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "nats", tls: "tls", port: 4222 }
 
-const READ_CHUNK: u64 = 65_536
-
 pub struct Options {
     /// Shown in the server's monitoring.
     pub name: str = ""
@@ -39,7 +37,7 @@ pub fn Connection.open(url: str, options: Options) -> Connection needs { vircola
 }
 
 pub fn Connection.open_to(to: vircolac.Endpoint, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
-    let auth = auth_of(to.userinfo, options.auth)?
+    let auth = auth_of(to.userinfo, options.auth) catch { e => fail .Conn(e) }
     let fd = vircolac.Transport.connect(to, options.connect_timeout) catch { e => fail .Conn(e) }
     let shaken: Result<(Info, vircolac.FrameBuffer), Error> = try {
         with_timeout(options.connect_timeout) { .Ok(shake_hands(fd, to, auth, options)?) }
@@ -84,7 +82,7 @@ priv fn shake_hands(
     let out = std.bytes.Bytes.new()
     write_connect(mut out, Hello { name: options.name.clone(), auth: auth.clone(), echo: options.echo, tls })
     write_ping(mut out)
-    write_all(fd, out)?
+    vircolac.write_all(fd, out) catch { e => fail .Conn(e) }
     // The server answers a bad CONNECT with -ERR, and a good one only with our PONG.
     loop {
         match read_op(fd, mut frames, options.limits)? {
@@ -93,7 +91,7 @@ priv fn shake_hands(
             .Ping => {
                 let pong = std.bytes.Bytes.new()
                 write_pong(mut pong)
-                write_all(fd, pong)?
+                vircolac.write_all(fd, pong) catch { e => fail .Conn(e) }
             }
             .Err(why) => fail .Rejected(why),
             .Ok => {}
@@ -113,40 +111,13 @@ priv fn read_op(
             e => fail .Protocol(e)
         }
         if move op is .Some(found) { return found }
-        let got: vircolac.Read = frames.fill<vircolac.Read> { mut b =>
-            vircolac.Transport.read(fd, mut b, READ_CHUNK)?
-        } catch { e => fail .Conn(e) }
-        match got {
-            .Got(_) => {}
-            .Idle => pause()?,
-            .End => fail .Conn(.Closed),
-        }
+        frames.read_more(fd) catch { e => fail .Conn(e) }
     }
-}
-
-priv fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
-    let at: u64 = 0
-    while at < bytes.len() {
-        let n = vircolac.Transport.write(fd, bytes, at) catch { e => fail .Conn(e) }
-        if n == 0 { pause()? }
-        at += n
-    }
-}
-
-/// Real sockets block, so this only runs over simulated ones.
-priv fn pause() needs { std.tasks.Tasks } fails { Error } {
-    std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => fail .Conn(.Cancelled) }
 }
 
 /// Credentials in the URL win: `user:password@` or `token@`.
-priv fn auth_of(userinfo: str, fallback: Auth) -> Auth fails { Error } {
+priv fn auth_of(userinfo: str, fallback: Auth) -> Auth fails { vircolac.ConnError } {
     if userinfo.is_empty() { return fallback.clone() }
-    let colon = userinfo.find(":") catch { std.NotFound { .. } => return .Token(unescape(userinfo)?) }
-    .UserPassword { user: unescape(userinfo[..colon])?, password: unescape(userinfo[colon + 1..])? }
-}
-
-priv fn unescape(s: str) -> str fails { Error } {
-    let text = ""
-    std.url.decode_segment(s, mut text) catch { std.Malformed { .. } => fail .Conn(.BadUrl { url: "credentials" }) }
-    text
+    let colon = userinfo.find(":") catch { std.NotFound { .. } => return .Token(vircolac.unescape(userinfo)?) }
+    .UserPassword { user: vircolac.unescape(userinfo[..colon])?, password: vircolac.unescape(userinfo[colon + 1..])? }
 }

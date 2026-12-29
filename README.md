@@ -4,10 +4,11 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 
 | Package | What it is | State |
 |---|---|---|
-| `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by both clients |
+| `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
 | `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
-| `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by both |
+| `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
+| `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
 The packages share plumbing, not an interface: each client keeps its protocol's own API.
@@ -84,9 +85,9 @@ provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots) } { .. }
 `examples/secure.blood` is a whole program. For servers with a private certificate authority, use `vircolac.tls.roots_from_pem(pem)`.
 
 - **Use `tls://` URLs.** Then the client never sends anything unencrypted, credentials included. With `nats://` it uses TLS only if the server's first, unencrypted message asks for it, and somebody on the way can change that message.
-- For MQTT that is `mqtts://`, and there `mqtt://` never uses TLS.
+- For MQTT that is `mqtts://`, and for AMQP `amqps://`. There `mqtt://` and `amqp://` never use TLS.
 - The certificate has to come from a trusted authority and carry the host name of the URL. There is no way to skip that. Servers the cluster announces by address have to carry the name of the server that announced them.
-- Without the layer, `tls://` and `mqtts://` URLs and servers that require TLS are refused, never downgraded.
+- Without the layer, `tls://`, `mqtts://` and `amqps://` URLs and servers that require TLS are refused, never downgraded.
 - TLS 1.3 only. Not supported: client certificates, and servers set to `handshake_first`.
 
 ## MQTT quick start
@@ -128,6 +129,51 @@ When the broker goes away, the client connects again as described for NATS. Then
 
 Not supported: topic aliases, subscription identifiers, enhanced authentication, WebSocket.
 
+## AMQP quick start
+
+This is AMQP 0-9-1, the protocol of RabbitMQ. AMQP 1.0, which Azure Service Bus and others use, is a different protocol with nearly the same name.
+
+```blood
+priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { vircolac.amqp.Error } {
+    let client = vircolac.amqp.Client.open("amqp://localhost", vircolac.amqp.Options {})?
+    defer vircolac.amqp.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+
+        let limit = std.time.seconds(5)
+        let _ = client.declare_queue(vircolac.amqp.Queue { name: "greetings" }, limit)?
+        client.publish("", "greetings", b"hello")?
+        client.flush(limit)?
+
+        let greetings = client.consume("greetings", vircolac.amqp.ConsumeOptions {}, limit)?
+        defer client.cancel(move greetings)
+        if client.next(greetings) is .Some(d) {
+            std.sys.Stdio.eprintln(std.text.from_utf8_lossy(d.message.body))
+            let _ = client.ack(d)
+        }
+    }
+}
+```
+
+`main` is the same as for NATS. The virtual host goes at the end of the URL (`amqp://user:password@host/vhost`) or in `Options.vhost`.
+
+- **Every message is confirmed.** `publish` and `send` queue a message, and wait only when `Options.max_pending` bytes are queued or unconfirmed. `send_confirmed` waits until the broker has the message; `flush` does that for all of them at once, and fails if one was refused.
+- Refusals: `.Refused` means that the exchange doesn't exist, `.Nacked` that a queue was full, and `.Returned` that a message with `mandatory: true` reached no queue. **Without `mandatory`, RabbitMQ drops such a message and confirms it.** `client.refused()` counts all of them.
+- Settle each message from `next` with `ack`, `requeue` or `reject`. What isn't settled goes back to its queue when the program ends. `prefetch` limits how many wait for that at a time. `auto_ack: true` acknowledges on reading.
+- `next` answers `.None` when the consumer has ended, for example because somebody deleted its queue; `client.ended(consumer)` says why.
+- A queue without a name gets a random one from the client, and keeps it across reconnects. Use `exclusive: true` for one that goes away with the connection.
+- Channels are the client's business. A mistake never disturbs anything but the call that made it.
+- `close` doesn't wait for confirms: `flush` first if they matter.
+
+When the broker goes away, the client connects again as described for NATS. Then it first declares and binds again what was set up through it, and starts its consumers again. `client.refused()` tells if something couldn't be set up.
+
+- **Messages can arrive twice, in both directions.** What had no confirm yet is sent again, and what wasn't acknowledged is delivered again. Give messages a `message_id` if that matters.
+- `ack` answers `false` for a message from before the break: it comes again.
+- Only durable queues keep their messages when the broker itself restarts. Queues are durable and messages persistent unless you say otherwise.
+
+Not supported: transactions, `basic.get`, bindings between exchanges, logins other than by user name and password.
+
 ## Adding it to a project
 
 Core uses Blood's own `schedule` package, which needs the clock. Allow that in your `package.blood`:
@@ -142,6 +188,7 @@ Then add core first and the protocol after it. In the other order Blood asks for
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.1.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
 ```
 
 Take only the protocols you need.
@@ -168,12 +215,12 @@ just          # check, test, lint; needs no server
 just sim      # only the tests in virtual time
 just selfcheck  # needs nats-server on localhost:4222
 just mqtt-selfcheck  # needs an MQTT broker on localhost:1883
+just amqp-selfcheck  # needs RabbitMQ on localhost:5672
 ```
 
 ## Roadmap
 
-1. AMQP 0-9-1
-2. Kafka
+1. Kafka
 
 Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
 

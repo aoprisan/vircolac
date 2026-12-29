@@ -1,0 +1,174 @@
+/// The bytes here were made by Pika, another client, so that a mistake can't hide in both halves.
+namespace vircolac.amqp
+
+priv fn one(raw: [u8]) -> Result<Frame, ProtocolError> {
+    match move (try decode(raw, 4_096)) {
+        .Ok(.Frame { value, used }) => {
+            assert used == raw.len()
+            .Ok(value)
+        }
+        .Ok(.More) => .Err(.BadLength),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Every property there is.
+priv fn rich() -> Message {
+    Message {
+        key: ""
+        body: []
+        content_type: .Some("t/p")
+        content_encoding: .Some("z")
+        headers: [
+            Field { name: "a", value: .Text("x") }
+            Field { name: "n", value: .I32(-2) }
+            Field { name: "b", value: .Bool(true) }
+            Field { name: "l", value: .List([.I32(1), .Text("y")]) }
+            Field { name: "t", value: .Table([Field { name: "v", value: .Void }]) }
+        ]
+        priority: .Some(5)
+        correlation_id: .Some("c")
+        reply_to: .Some("r")
+        expiration: .Some("60")
+        message_id: .Some("m")
+        timestamp: .Some(9)
+        kind: .Some("k")
+        user_id: .Some("u")
+        app_id: .Some("p")
+    }
+}
+
+test "reads what a broker sends, and any cut waits for more" {
+    let cases: Vec<(Vec<u8>, Frame)> = [
+        (b"\x01\x00\x00\x00\x00\x003\x00\x0A\x00\x0A\x00\x09\x00\x00\x00\x0E\x07productS\x00\x00\x00\x01R\x00\x00\x00\x0EAMQPLAIN PLAIN\x00\x00\x00\x05en_US\xCE", .Method { channel: 0, method: .Start { mechanisms: "AMQPLAIN PLAIN" } })
+        (b"\x01\x00\x00\x00\x00\x00\x0C\x00\x0A\x00\x1E\x07\xFF\x00\x02\x00\x00\x00\x3C\xCE", .Method { channel: 0, method: .Tune { channel_max: 2047, frame_max: 131_072, heartbeat: 60 } })
+        (b"\x01\x00\x00\x00\x00\x00\x05\x00\x0A\x00\x29\x00\xCE", .Method { channel: 0, method: .Reply { id: OPEN_OK, messages: 0, consumers: 0 } })
+        (b"\x01\x00\x00\x00\x00\x00\x0D\x00\x0A\x002\x01\x93\x02no\x00\x0A\x00\x28\xCE", .Method { channel: 0, method: .Close(Refusal { code: 403, text: "no" }) })
+        (b"\x01\x00\x01\x00\x00\x00\x0D\x00\x14\x00\x28\x01\x94\x02nf\x00\x3C\x00\x28\xCE", .Method { channel: 1, method: .ChannelClose(Refusal { code: 404, text: "nf" }) })
+        (b"\x01\x00\x02\x00\x00\x00\x0E\x002\x00\x0B\x01q\x00\x00\x00\x03\x00\x00\x00\x01\xCE", .Method { channel: 2, method: .Reply { id: QUEUE_DECLARE + 1, messages: 3, consumers: 1 } })
+        (b"\x01\x00\x03\x00\x00\x00\x13\x00\x3C\x00\x3C\x01c\x00\x00\x00\x00\x00\x00\x00\x07\x01\x01e\x01k\xCE", .Method { channel: 3, method: .Deliver { tag: 7, redelivered: true, exchange: "e", key: "k" } })
+        (b"\x01\x00\x01\x00\x00\x00\x12\x00\x3C\x002\x018\x08NO_ROUTE\x00\x01k\xCE", .Method { channel: 1, method: .Return { refusal: Refusal { code: 312, text: "NO_ROUTE" }, exchange: "", key: "k" } })
+        (b"\x01\x00\x01\x00\x00\x00\x0D\x00\x3C\x00P\x00\x00\x00\x00\x00\x00\x00\x05\x01\xCE", .Method { channel: 1, method: .Ack { tag: 5, multiple: true } })
+        (b"\x01\x00\x01\x00\x00\x00\x0D\x00\x3C\x00x\x00\x00\x00\x00\x00\x00\x00\x06\x02\xCE", .Method { channel: 1, method: .Nack { tag: 6, multiple: false } })
+        (b"\x01\x00\x00\x00\x00\x00\x08\x00\x0A\x00\x3C\x03low\xCE", .Method { channel: 0, method: .Blocked("low") })
+        (b"\x01\x00\x03\x00\x00\x00\x07\x00\x3C\x00\x1E\x01c\x00\xCE", .Method { channel: 3, method: .Cancel })
+        (b"\x01\x00\x02\x00\x00\x00\x08\x002\x00\x1F\x00\x00\x00\x04\xCE", .Method { channel: 2, method: .Reply { id: QUEUE_PURGE + 1, messages: 4, consumers: 0 } })
+        (b"\x01\x00\x01\x00\x00\x00\x05\x00\x14\x00\x14\x00\xCE", .Method { channel: 1, method: .ChannelFlow(false) })
+        (b"\x02\x00\x03\x00\x00\x00\x60\x00\x3C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\xFF\xF8\x03t/p\x01z\x00\x00\x00/\x01aS\x00\x00\x00\x01x\x01nI\xFF\xFF\xFF\xFE\x01bt\x01\x01lA\x00\x00\x00\x0BI\x00\x00\x00\x01S\x00\x00\x00\x01y\x01tF\x00\x00\x00\x03\x01vV\x02\x05\x01c\x01r\x0260\x01m\x00\x00\x00\x00\x00\x00\x00\x09\x01k\x01u\x01p\xCE", .Header { channel: 3, size: 2, message: rich() })
+        (b"\x03\x00\x03\x00\x00\x00\x02hi\xCE", .Body { channel: 3, bytes: b"hi" })
+        (b"\x08\x00\x00\x00\x00\x00\x00\xCE", .Heartbeat)
+    ]
+    for (raw, want) in cases {
+        assert one(raw) == .Ok(want.clone())
+        for n in 0..raw.len() { assert (try decode(raw[..n], 4_096)) is .Ok(.More) }
+    }
+}
+
+priv fn sent(channel: u16, id: u32, arguments: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_method(mut out, channel, id, arguments)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "writes what Pika writes" {
+    assert sent(2, EXCHANGE_DECLARE, declare_exchange(Exchange { name: "e", kind: .Topic, internal: true }, false)?) == b"\x01\x00\x02\x00\x00\x00\x13\x00\x28\x00\x0A\x00\x00\x01e\x05topic\x0A\x00\x00\x00\x00\xCE"
+    assert sent(2, QUEUE_DECLARE, declare_queue(Queue { name: "q", auto_delete: true, arguments: [Field { name: "x-max-length", value: .I32(10) }] }, false)?) == b"\x01\x00\x02\x00\x00\x00\x1F\x002\x00\x0A\x00\x00\x01q\x0A\x00\x00\x00\x12\x0Cx-max-lengthI\x00\x00\x00\x0A\xCE"
+    assert sent(2, QUEUE_BIND, bind(Binding { queue: "q", exchange: "e", key: "k" })?) == b"\x01\x00\x02\x00\x00\x00\x11\x002\x00\x14\x00\x00\x01q\x01e\x01k\x00\x00\x00\x00\x00\xCE"
+    assert sent(2, QUEUE_UNBIND, unbind(Binding { queue: "q", exchange: "e", key: "k" })?) == b"\x01\x00\x02\x00\x00\x00\x10\x002\x002\x00\x00\x01q\x01e\x01k\x00\x00\x00\x00\xCE"
+    assert sent(2, QUEUE_DELETE, only_name("q")?) == b"\x01\x00\x02\x00\x00\x00\x09\x002\x00\x28\x00\x00\x01q\x00\xCE"
+    assert sent(2, QUEUE_PURGE, only_name("q")?) == b"\x01\x00\x02\x00\x00\x00\x09\x002\x00\x1E\x00\x00\x01q\x00\xCE"
+    assert sent(2, EXCHANGE_DELETE, only_name("e")?) == b"\x01\x00\x02\x00\x00\x00\x09\x00\x28\x00\x14\x00\x00\x01e\x00\xCE"
+    assert sent(3, QOS, prefetch_of(100)) == b"\x01\x00\x03\x00\x00\x00\x0B\x00\x3C\x00\x0A\x00\x00\x00\x00\x00d\x00\xCE"
+    assert sent(3, CONSUME, consume("q", true, [])?) == b"\x01\x00\x03\x00\x00\x00\x0F\x00\x3C\x00\x14\x00\x00\x01q\x01c\x04\x00\x00\x00\x00\xCE"
+    assert sent(3, ACK, settle(7, 0)) == b"\x01\x00\x03\x00\x00\x00\x0D\x00\x3C\x00P\x00\x00\x00\x00\x00\x00\x00\x07\x00\xCE"
+    assert sent(3, NACK, settle(7, 2)) == b"\x01\x00\x03\x00\x00\x00\x0D\x00\x3C\x00x\x00\x00\x00\x00\x00\x00\x00\x07\x02\xCE"
+    assert sent(1, SELECT, [0u8]) == b"\x01\x00\x01\x00\x00\x00\x05\x00U\x00\x0A\x00\xCE"
+    assert sent(0, TUNE_OK, tune_ok(2047, 131_072, 60)) == b"\x01\x00\x00\x00\x00\x00\x0C\x00\x0A\x00\x1F\x07\xFF\x00\x02\x00\x00\x00\x3C\xCE"
+    assert sent(0, OPEN, open("/")?) == b"\x01\x00\x00\x00\x00\x00\x08\x00\x0A\x00\x28\x01/\x00\x00\xCE"
+    assert sent(1, CHANNEL_OPEN, [0u8]) == b"\x01\x00\x01\x00\x00\x00\x05\x00\x14\x00\x0A\x00\xCE"
+    assert sent(1, CHANNEL_CLOSE, goodbye()) == b"\x01\x00\x01\x00\x00\x00\x0E\x00\x14\x00\x28\x00\xC8\x03bye\x00\x00\x00\x00\xCE"
+    assert sent(0, CLOSE, goodbye()) == b"\x01\x00\x00\x00\x00\x00\x0E\x00\x0A\x002\x00\xC8\x03bye\x00\x00\x00\x00\xCE"
+    assert sent(1, CHANNEL_FLOW_OK, [0u8]) == b"\x01\x00\x01\x00\x00\x00\x05\x00\x14\x00\x15\x00\xCE"
+    let m = rich()
+    m.exchange = "e"
+    m.key = "k"
+    m.mandatory = true
+    m.body = b"hi"
+    let out = std.bytes.Bytes.new()
+    write_letter(mut out, 1, letter(m)?, 4_096)
+    let publish: Vec<u8> = b"\x01\x00\x01\x00\x00\x00\x0B\x00\x3C\x00\x28\x00\x00\x01e\x01k\x01\xCE"
+    assert out.view_range(0, publish.len()) == publish
+    // The rest was checked against Pika above.
+    let at = publish.len()
+    assert (try decode(out.view_range(at, out.len()), 4_096)) is .Ok(.Frame { value: .Header { .. }, .. })
+}
+
+test "large bodies are split, and nothing larger than agreed goes out" {
+    let body: Vec<u8> = Vec.filled(100, 'x')
+    let out = std.bytes.Bytes.new()
+    write_letter(mut out, 1, letter(Message { key: "k", body })?, 48)
+    let frames = vircolac.FrameBuffer.new()
+    frames.push(out)
+    let sizes: Vec<u64> = []
+    while frames.next<Frame, ProtocolError>({ raw => if raw[0] == 1 { skip(raw) } else { decode(raw, 48)? } })? is .Some(f) {
+        if f is .Body { bytes, .. } { sizes.push(bytes.len()) }
+    }
+    assert sizes == [40, 40, 20]
+}
+
+/// A method only clients send.
+priv fn skip(raw: [u8]) -> vircolac.Step<Frame> { .Frame { value: .Heartbeat, used: raw[6].to_u64() + 8 } }
+
+test "refuses what isn't AMQP 0-9-1" {
+    let cases: Vec<(Vec<u8>, ProtocolError)> = [
+        (b"HTTP/1.1 400", .BadFrame)
+        (b"AMQP\x00\x01\x00\x00", .BadVersion)
+        (b"\x04", .BadFrame)
+        (b"\x01\x00\x00\xFF\xFF\xFF\xFF", .TooLarge)
+        (b"\x08\x00\x00\x00\x00\x00\x00\x00", .BadFrame)
+        (b"\x08\x00\x01\x00\x00\x00\x00\xCE", .BadFrame)
+        (b"\x01\x00\x00\x00\x00\x00\x02\x00\x0A\xCE", .BadLength)
+        (b"\x01\x00\x00\x00\x00\x00\x04\x00\x0A\x00\x63\xCE", .BadMethod)
+        (b"\x01\x00\x01\x00\x00\x00\x06\x00\x3C\x00P\x00\x00\xCE", .BadLength)
+        (b"\x02\x00\x01\x00\x00\x00\x02\x00\x3C\xCE", .BadLength)
+    ]
+    for (raw, want) in cases { assert one(raw) == .Err(want) }
+}
+
+test "a message with unreadable properties still arrives" {
+    // Headers whose table is longer than the frame, and an unknown kind of value.
+    let bads: Vec<Vec<u8>> = [
+        b"\x02\x00\x03\x00\x00\x00\x12\x00\x3C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x20\x00\x00\x00\x00\x09\xCE"
+        b"\x02\x00\x03\x00\x00\x00\x15\x00\x3C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x20\x00\x00\x00\x00\x03\x01a?\xCE"
+    ]
+    for raw in bads { assert one(raw) == .Ok(.Header { channel: 3, size: 2, message: Message { key: "", body: [], persistent: false, malformed: true } }) }
+}
+
+test "checks arguments, so nothing half-valid goes out" {
+    let long = "x".repeat(256)
+    assert (try letter(Message { key: long.clone(), body: [] })) is .Err(.Text)
+    assert (try letter(Message { key: "", body: [], reply_to: .Some(long.clone()) })) is .Err(.Text)
+    assert (try letter(Message { key: "", body: [], headers: [Field { name: long.clone(), value: .Void }] })) is .Err(.Table)
+    assert (try declare_queue(Queue { name: long }, false)) is .Err(.Text)
+    assert (try start_ok("a\u{0}b", "")) is .Err(.Text)
+    let deep: Value = .Void
+    for _i in 0u64..40 { deep = .List([deep.clone()]) }
+    assert (try letter(Message { key: "", body: [], headers: [Field { name: "d", value: deep }] })) is .Err(.Table)
+}
+
+test "random bytes never trap" {
+    verify.property(seed: 41, trials: 4000) { mut t =>
+        let raw: Vec<u8> = []
+        let kind = t.pick(3).to_u8() + 1
+        let n = t.uint_span(0, 40)
+        raw.append_cloned([kind, 0u8, 1u8, 0u8, 0u8, 0u8, (n + 4).to_u8(), 0u8])
+        // Mostly real classes and methods.
+        raw.push([10u8, 20, 40, 50, 60, 85][t.pick(6)])
+        raw.push(0)
+        raw.push([10u8, 11, 20, 30, 40, 50, 60, 80][t.pick(8)])
+        for _i in 0..n { raw.push(t.draw<u8>()) }
+        raw.push(FRAME_END)
+        let _ = try decode(raw, 4_096)
+        true
+    }
+}

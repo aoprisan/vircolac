@@ -1,0 +1,158 @@
+/// Manual: amqp_selfcheck [URL [CA.pem]]. Checks the AMQP client against a real broker and prints
+/// what it measured. With a file of certificate authorities, over TLS.
+namespace vircolac.examples.amqp_selfcheck
+
+const COUNT: u64 = 20_000
+
+priv fn limit() -> std.time.Duration { std.time.seconds(10) }
+
+priv fn rich(key: str) -> vircolac.amqp.Message {
+    vircolac.amqp.Message {
+        key: key.clone()
+        body: b"\x00\xff\r\n"
+        persistent: false
+        headers: [
+            vircolac.amqp.Field { name: "text", value: .Text("ü") }
+            vircolac.amqp.Field { name: "number", value: .I64(-5_000_000_000) }
+            vircolac.amqp.Field { name: "real", value: .F64(0.5) }
+            vircolac.amqp.Field { name: "list", value: .List([.Bool(true), .Void, .Table([])]) }
+        ]
+        content_type: .Some("text/plain")
+        priority: .Some(3)
+        correlation_id: .Some("c-1")
+        reply_to: .Some("back")
+        expiration: .Some("60000")
+        message_id: .Some("m-1")
+        timestamp: .Some(1_700_000_000)
+        kind: .Some("greeting")
+        user_id: .Some("guest")
+        app_id: .Some("selfcheck")
+    }
+}
+
+priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.amqp.Error } {
+    let client = vircolac.amqp.Client.open(url, vircolac.amqp.Options {})?
+    defer vircolac.amqp.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+
+        // Random names, gone with this connection.
+        let mine = vircolac.amqp.Queue { name: "", durable: false, exclusive: true }
+        let work = client.declare_queue(mine, limit())?.name
+        let inbox = client.consume(work, vircolac.amqp.ConsumeOptions {}, limit())?
+        defer client.cancel(move inbox)
+        client.send_confirmed(rich(work), limit())?
+        let got = client.next_within(inbox, limit())?
+        assert got is .Some(_)
+        if got is .Some(d) {
+            assert d.message == rich(work) && !d.redelivered
+            assert client.requeue(d) && !client.ack(d)
+        }
+        let again = client.next_within(inbox, limit())?
+        assert again is .Some(_)
+        if again is .Some(d) { assert d.redelivered && client.ack(d) }
+        std.sys.Stdio.eprintln("every property, given back and delivered again: ok")
+
+        let large: Vec<u8> = Vec.filled(1_000_000, 7)
+        client.send_confirmed(vircolac.amqp.Message { key: work.clone(), body: large.clone() }, limit())?
+        if client.next_within(inbox, limit())? is .Some(d) { assert d.message.body == large && client.ack(d) } else { assert false }
+        std.sys.Stdio.eprintln("a megabyte: ok")
+
+        let lost = vircolac.amqp.Message { key: "no such queue", body: [], mandatory: true }
+        assert (try client.send_confirmed(lost, limit())) is .Err(.Returned(vircolac.amqp.Refusal { code: 312, .. }))
+        // These two go astray among many good ones, and only they may fail.
+        for _i in 0u64..50 { client.publish("", work, b"x")? }
+        let astray = vircolac.amqp.Message { exchange: "no such exchange", key: work.clone(), body: [] }
+        assert (try client.send_confirmed(astray, limit())) is .Err(.Refused(vircolac.amqp.Refusal { code: 404, .. }))
+        for _i in 0u64..50 { client.publish("", work, b"x")? }
+        client.flush(limit())?
+        assert client.refused().0 == 2
+        let seen: u64 = 0
+        while (try client.next_within(inbox, std.time.millis(300))) is .Ok(.Some(d)) {
+            seen += 1
+            assert client.ack(d)
+        }
+        assert seen >= 100
+        std.sys.Stdio.eprintln("no queue and no exchange, while 100 others get through: ok")
+
+        let news = "vircolac.check.$work"
+        client.declare_exchange(vircolac.amqp.Exchange { name: news.clone(), kind: .Topic, durable: false }, limit())?
+        client.check_exchange(news, limit())?
+        let binding = vircolac.amqp.Binding { queue: work.clone(), exchange: news.clone(), key: "a.*.#" }
+        client.bind(binding, limit())?
+        client.publish(news, "a.b.c", b"yes")?
+        client.unbind(binding, limit())?
+        client.publish(news, "a.b.c", b"no")?
+        client.flush(limit())?
+        if client.next_within(inbox, limit())? is .Some(d) {
+            assert d.message.body == b"yes" && d.message.key == "a.b.c" && d.message.exchange == news && client.ack(d)
+        } else { assert false }
+        assert (try client.declare_exchange(vircolac.amqp.Exchange { name: news.clone(), kind: .Fanout }, limit())) is .Err(.Refused(vircolac.amqp.Refusal { code: 406, .. }))
+        client.delete_exchange(news, limit())?
+        assert (try client.check_exchange(news, limit())) is .Err(.Refused(vircolac.amqp.Refusal { code: 404, .. }))
+        assert (try client.check_queue("no such queue", limit())) is .Err(.Refused(vircolac.amqp.Refusal { code: 404, .. }))
+        std.sys.Stdio.eprintln("exchanges, bindings and refusals: ok")
+
+        let other = client.declare_queue(mine, limit())?.name
+        for _i in 0u64..3 { client.publish("", other, b"x")? }
+        client.flush(limit())?
+        assert client.check_queue(other, limit())?.messages == 3
+        assert client.purge_queue(other, limit())? == 3
+        orphan(client, other)?
+        assert (try client.next_within(inbox, std.time.millis(50))) == .Err(.Conn(.Timeout))
+        std.sys.Stdio.eprintln("purge, delete, and a consumer whose queue goes away: ok")
+
+        load(client, work, inbox)
+        assert client.reconnects() == 0 && client.stopped() is .None
+    }
+}
+
+/// Deletes a queue under its reader.
+priv fn orphan(client: vircolac.amqp.Client, queue: str) fails { vircolac.amqp.Error } {
+    let reader = client.consume(queue, vircolac.amqp.ConsumeOptions {}, limit())?
+    defer client.cancel(move reader)
+    assert client.delete_queue(queue, limit())? == 0
+    assert client.next(reader) is .None && client.ended(reader) is .Some(_)
+}
+
+priv fn load(client: vircolac.amqp.Client, queue: str, inbox: vircolac.amqp.Consumer) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let from = std.sys.Clock.now()
+    let right = scope {
+        let sender = fork {
+            for i in 0..COUNT { client.publish("", queue, std.bytes.of_str("$i"))? }
+            client.flush(limit())?
+        }
+        let right: u64 = 0
+        for i in 0..COUNT {
+            let .Ok(.Some(d)) = (try client.next_within(inbox, limit())) else { break }
+            if d.message.body == std.bytes.of_str("$i") && client.ack(d) { right += 1 }
+        }
+        if std.tasks.Task.join(move sender) is .Err(_) { 0 } else { right }
+    }
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    std.sys.Stdio.eprintln("$right of $COUNT messages confirmed, delivered in order and acknowledged, $ms ms")
+    assert right == COUNT
+}
+
+priv fn secure(url: str, ca_file: str) needs { std.sys.Fs, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.amqp.Error } {
+    let pem = std.sys.Fs.read(ca_file) catch { e => fail .Conn(vircolac.ConnError.from_io(e, "read $ca_file")) }
+    let roots = vircolac.tls.roots_from_pem(pem) catch { e => fail .Conn(e) }
+    provide { vircolac.tls.Tls(roots) } { run(url)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        try {
+            let url = if args.is_empty() { "amqp://127.0.0.1" } else { args[0].clone() }
+            if args.len() > 1 { secure(url, args[1])? } else { run(url)? }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("amqp_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

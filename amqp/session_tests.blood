@@ -1,0 +1,374 @@
+/// The real `Session` against the model broker, over a wire that breaks at any moment.
+namespace vircolac.amqp
+
+/// A client's program: what it asked for, and what it was told.
+priv struct Rig {
+    s: Session
+    b: Broker
+    /// Written, and not yet read by the other side.
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    done: Map<u64, Option<Error>>
+    answered: Map<u64, Result<Counts, Refusal>>
+    ended: Map<u64, Refusal>
+    trouble: u64 = 0
+    held: Vec<Delivery> = []
+    fault: str = ""
+}
+
+const SOME: Limits = Limits { channel_max: 20, frame_max: 4_096, heartbeat: 0 }
+
+priv fn rig(window: u64) -> Rig {
+    let r = Rig { s: Session.new(1_000, window), b: broker(), up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new(), done: Map.new(), answered: Map.new(), ended: Map.new() }
+    plug_in(mut r)
+    r
+}
+
+priv fn plug_in(mut r: Rig) {
+    // The handshake is the connection's business.
+    r.b.greeted = true
+    r.s.join(SOME, mut r.up)
+    hear_events(mut r)
+}
+
+priv fn cut(mut r: Rig) {
+    r.up.clear()
+    r.down.clear()
+    r.s.lose()
+    hang_up(mut r.b)
+    plug_in(mut r)
+}
+
+priv fn hear_events(mut r: Rig) {
+    for e in std.mem.replace(mut r.s.events, []) {
+        match e {
+            .Done { number, problem } => {
+                if r.done.contains(number) { r.fault = "two answers for $number" }
+                r.done.insert(number, problem.clone())
+            }
+            .Answered { number, answer } => r.answered.insert(number, answer.clone()),
+            .Ended { consumer, why } => r.ended.insert(consumer, why.clone()),
+            .Trouble(_) => r.trouble += 1,
+            _ => {}
+        }
+    }
+}
+
+/// Up to `n` bytes reach the broker.
+priv fn upward(mut r: Rig, n: u64) -> bool {
+    let k = std.num.min(n, r.up.len())
+    if k == 0 { return false }
+    let part = r.up.view_range(0, k).to_vec()
+    r.up.consume(k)
+    hear(mut r.b, part, mut r.down)
+    if !(r.b.broken == "") { r.fault = r.b.broken.clone() }
+    if r.b.channels.lookup(PUBLISHER) is .Some(c) && c.unconfirmed.len() > r.s.window { r.fault = "over the window" }
+    true
+}
+
+/// One frame reaches the client.
+priv fn downward(mut r: Rig) -> bool {
+    if r.down.is_empty() { return false }
+    match move (try decode(r.down, 4_096)) {
+        .Ok(.Frame { value, used }) => {
+            r.down.consume(used)
+            match (try r.s.arrived(value, mut r.up)) {
+                .Ok(.None) => {}
+                .Ok(.Some(e)) => r.fault = "ended: $e",
+                .Err(e) => r.fault = "protocol: $e",
+            }
+        }
+        _ => r.fault = "bad frame",
+    }
+    hear_events(mut r)
+    true
+}
+
+priv fn calm(mut r: Rig) {
+    for _i in 0u64..100_000 {
+        if !(r.fault == "") { return }
+        let a = upward(mut r, 1_000_000)
+        confirm_all(mut r.b, true, mut r.down)
+        let d = downward(mut r)
+        if !a && !d { return }
+    }
+    r.fault = "it never calms down"
+}
+
+priv fn say(mut r: Rig, m: Message) -> u64 {
+    let l = letter(m) ?? { return 0 }
+    let n = r.s.publish(l, m.mandatory)
+    r.s.pump(mut r.up)
+    n
+}
+
+priv fn note(exchange: str, key: str, body: str, mandatory: bool) -> Message { Message { exchange: exchange.clone(), key: key.clone(), body: std.bytes.of_str(body), mandatory } }
+
+priv fn queue(mut r: Rig, number: u64, name: str) {
+    let a = declare_queue(Queue { name: name.clone() }, false) ?? { return }
+    r.s.ask(number, QUEUE_DECLARE, a, .Queue(name.clone()), mut r.up)
+}
+
+priv fn reading(mut r: Rig, key: u64, name: str, prefetch: u16) -> bool {
+    let arguments = consume(name, false, []) ?? { return false }
+    r.s.consume(key, Consuming { arguments, prefetch, exclusive: false, inbox: std.VecDeque.new(), unsettled: Map.new() }, mut r.up)
+}
+
+/// What should become of a message.
+@derive(Copy, Eq)
+priv enum Fate { Taken, Refused, Returned }
+
+priv fn storm(mut t: std.Tape, breaks: bool) -> bool {
+    let r = rig(t.uint_span(1, 5))
+    r.b.lazy = t.draw<bool>()
+    queue(mut r, 1_000_001, "a")
+    queue(mut r, 1_000_002, "b")
+    calm(mut r)
+    if !reading(mut r, 1, "a", t.uint_span(1, 3).to_u16()) { return false }
+    let fates: Vec<Fate> = []
+    let asks: u64 = 0
+    for _i in 0..t.uint_span(1, 80) {
+        match t.pick(12) {
+            0 | 1 | 2 => {
+                let body = "${fates.len() + 1}"
+                let kind = t.pick(6)
+                let m = if kind == 4 { note("nowhere", "a", body, false) } else if kind == 5 { note("", "gone", body, true) } else { note("", if kind == 3 { "b" } else { "a" }, body, kind == 0) }
+                fates.push(if kind == 4 { .Refused } else if kind == 5 { .Returned } else { .Taken })
+                let _ = say(mut r, m)
+            }
+            3 => {
+                asks += 1
+                queue(mut r, asks, ["a", "b", "odd"][t.pick(3)])
+            }
+            4 | 5 => { let _ = upward(mut r, t.uint_span(1, 200)) }
+            6 | 7 => { let _ = downward(mut r) }
+            8 => confirm_all(mut r.b, t.draw<bool>(), mut r.down),
+            9 => if r.s.take(1) is .Some(d) { r.held.push(d) },
+            10 => {
+                // Sooner or later, and maybe on another connection.
+                if !r.held.is_empty() {
+                    let d = r.held.remove(t.pick(r.held.len())) ?? { return false }
+                    let how: Verdict = [Verdict.Ack, .Requeue, .Reject][t.pick(3)]
+                    let first = r.s.settle(d.ticket, how, mut r.up)
+                    let second = r.s.settle(d.ticket, .Ack, mut r.up)
+                    if second { return false }
+                    let _ = first
+                }
+            }
+            _ => if breaks { cut(mut r) },
+        }
+        if !(r.fault == "") { return false }
+    }
+    // Everything has to come to its end now, and every message to its consumer.
+    for d in r.held { let _ = r.s.settle(d.ticket, .Ack, mut r.up) }
+    if !reading(mut r, 2, "b", 2) { return false }
+    loop {
+        calm(mut r)
+        if !(r.fault == "") { return false }
+        let any = false
+        for key in [1u64, 2] {
+            if r.s.take(key) is .Some(d) {
+                any = true
+                if !r.s.settle(d.ticket, .Ack, mut r.up) { return false }
+            }
+        }
+        if !any { break }
+    }
+    for i in 0..fates.len() {
+        let body = "${i + 1}"
+        let .Some(got) = r.done.lookup(i + 1) else { return false }
+        let right = match fates[i] {
+            .Taken => got is .None && r.b.accepted.contains(body) && r.b.settled.contains(body),
+            .Refused => got is .Some(.Refused(_)) && !r.b.accepted.contains(body),
+            .Returned => got is .Some(.Returned(_)) && !r.b.accepted.contains(body),
+        }
+        if !right { return false }
+        if !breaks && fates[i] == .Taken && !fates.contains(.Refused) && r.b.accepted.count({ x => x == body }) != 1 { return false }
+    }
+    for i in 1..asks + 1 { if !r.answered.contains(i) { return false } }
+    let clean = r.s.letters.is_empty() && r.s.tags.is_empty() && r.s.stored == 0 && r.s.asks.is_empty() && r.s.partial.is_empty()
+    clean && r.s.proved() && r.s.settled(r.s.last) && r.trouble == 0 && r.ended.is_empty()
+}
+
+test "whatever breaks, every message arrives, and every answer is true" {
+    verify.property(seed: 51, trials: 2000) { mut t => storm(mut t, true) }
+}
+
+test "without breaks nothing arrives twice" {
+    verify.property(seed: 52, trials: 1500) { mut t => storm(mut t, false) }
+}
+
+test "a refused request leaves the others alone" {
+    let r = rig(10)
+    queue(mut r, 1, "a")
+    calm(mut r)
+    assert reading(mut r, 1, "a", 5)
+    queue(mut r, 2, "odd")
+    queue(mut r, 3, "b")
+    let _ = say(mut r, note("", "a", "x", false))
+    calm(mut r)
+    assert r.fault == ""
+    assert r.answered.lookup(1) is .Some(.Ok(_)) && r.answered.lookup(3) is .Some(.Ok(_))
+    assert r.answered.lookup(2) == .Some(.Err(Refusal { code: 406, text: "other settings" }))
+    assert r.s.take(1) is .Some(_)
+}
+
+test "sets up again what it had, in order, before anything else" {
+    let r = rig(10)
+    let e = declare_exchange(Exchange { name: "e", kind: .Direct }, false)?
+    r.s.ask(1, EXCHANGE_DECLARE, e, .Exchange("e"), mut r.up)
+    for (n, q) in [(2u64, "a"), (3, "b"), (4, "a")] { queue(mut r, n, q) }
+    for (n, q) in [(5u64, "a"), (6, "b")] {
+        r.s.ask(n, QUEUE_BIND, bind(Binding { queue: q.clone(), exchange: "e", key: "k" })?, .Bind { queue: q.clone(), exchange: "e", key: "k" }, mut r.up)
+    }
+    r.s.ask(7, QUEUE_DELETE, only_name("b")?, .NoQueue("b"), mut r.up)
+    calm(mut r)
+    // The broker comes back empty.
+    r.b = broker()
+    r.up.clear()
+    r.down.clear()
+    r.s.lose()
+    plug_in(mut r)
+    let _ = say(mut r, note("e", "k", "x", true))
+    calm(mut r)
+    assert r.fault == "" && r.trouble == 0
+    assert r.b.log == [CHANNEL_OPEN, EXCHANGE_DECLARE, QUEUE_DECLARE, QUEUE_BIND, CHANNEL_OPEN, SELECT, PUBLISH]
+    assert r.done.lookup(1) == .Some(.None)
+}
+
+test "what can't be set up again is reported once and left out" {
+    let r = rig(10)
+    queue(mut r, 1, "a")
+    r.s.ask(2, QUEUE_BIND, bind(Binding { queue: "a", exchange: "e" })?, .Bind { queue: "a", exchange: "e", key: "" }, mut r.up)
+    r.b.exchanges = ["e"]
+    calm(mut r)
+    assert r.s.topology.len() == 2
+    r.b.exchanges = []
+    for want in [1u64, 1] {
+        cut(mut r)
+        calm(mut r)
+        assert r.fault == "" && r.trouble == want && r.s.topology.len() == 1 && r.s.proved()
+    }
+}
+
+test "an exclusive queue that is still locked ends the connection, to try again later" {
+    let r = rig(10)
+    queue(mut r, 1, "a")
+    calm(mut r)
+    r.b.locked = ["a"]
+    cut(mut r)
+    calm(mut r)
+    assert r.fault.starts_with("ended: Error.Refused") && !r.s.proved()
+    // But a request by the program is simply refused.
+    let q = rig(10)
+    q.b.locked = ["a"]
+    queue(mut q, 1, "a")
+    calm(mut q)
+    assert q.fault == "" && q.answered.lookup(1) is .Some(.Err(Refusal { code: 405, .. }))
+}
+
+test "a consumer ends with its queue, and gives its messages back when cancelled" {
+    let r = rig(10)
+    queue(mut r, 1, "a")
+    queue(mut r, 2, "b")
+    for i in 0u64..3 { let _ = say(mut r, note("", "a", "$i", false)) }
+    calm(mut r)
+    assert reading(mut r, 1, "a", 2)
+    assert reading(mut r, 2, "b", 2)
+    assert reading(mut r, 3, "missing", 2)
+    calm(mut r)
+    assert r.ended.lookup(3) is .Some(Refusal { code: 404, .. })
+    assert r.s.waiting(1) == 2
+    let d = r.s.take(1) ?? { fail std.NotFound {} }
+    r.s.cancel(1, mut r.up)
+    assert !r.s.settle(d.ticket, .Ack, mut r.up)
+    calm(mut r)
+    assert (r.b.queues.lookup("a") ?? []).len() == 3
+    r.s.ask(3, QUEUE_DELETE, only_name("b")?, .NoQueue("b"), mut r.up)
+    calm(mut r)
+    assert r.ended.lookup(2) == .Some(Refusal { code: 0, text: "the broker ended this consumer" })
+    assert r.fault == "" && r.s.channels.is_empty()
+}
+
+test "a message over the limit ends its consumer, not the connection" {
+    let r = rig(10)
+    queue(mut r, 1, "a")
+    let _ = say(mut r, note("", "a", "x".repeat(6_000), false))
+    calm(mut r)
+    assert reading(mut r, 1, "a", 2)
+    calm(mut r)
+    assert r.ended.lookup(1) is .Some(Refusal { code: 311, .. })
+    assert r.fault == "" && (r.b.queues.lookup("a") ?? []).len() == 1
+}
+
+test "a broker that asks for a pause gets one" {
+    let r = rig(10)
+    calm(mut r)
+    write_method(mut r.down, PUBLISHER, CHANNEL_FLOW, [0u8])
+    assert downward(mut r)
+    let _ = say(mut r, note("", "a", "x", false))
+    assert !r.s.settled(1) && r.s.tags.is_empty()
+    write_method(mut r.down, PUBLISHER, CHANNEL_FLOW, [1u8])
+    assert downward(mut r) && r.s.tags.len() == 1
+}
+
+test "a message given back just before a break gets a second chance" {
+    let r = rig(10)
+    calm(mut r)
+    r.b.lazy = true
+    let n = say(mut r, note("", "a", "x", true))
+    while upward(mut r, 1_000) || downward(mut r) {}
+    assert r.s.tags.len() == 1 && r.fault == ""
+    cut(mut r)
+    r.b.queues.insert("a", [])
+    calm(mut r)
+    assert r.fault == "" && r.done.lookup(n) == .Some(.None)
+}
+
+test "a broker that sends too much, or closes a channel for nothing, is left" {
+    let r = rig(10)
+    queue(mut r, 1, "a")
+    calm(mut r)
+    assert reading(mut r, 1, "a", 1)
+    calm(mut r)
+    write_method(mut r.down, PUBLISHER, CHANNEL_CLOSE, goodbye())
+    assert downward(mut r) && r.fault.starts_with("ended: Error.Refused")
+    for want in [true, false] {
+        let _ = say(mut r, note("", "a", "x", false))
+        let deliver: Method = .Deliver { tag: if want { 1 } else { 2 }, redelivered: false, exchange: "", key: "a" }
+        let got = try r.s.arrived(.Method { channel: 3, method: deliver }, mut r.up)
+        if want {
+            assert got == .Ok(.None)
+            assert (try r.s.arrived(.Header { channel: 3, size: 0, message: note("", "", "", false) }, mut r.up)) == .Ok(.None)
+        } else {
+            assert got == .Err(.TooMany)
+        }
+    }
+}
+
+test "a message given back can't be larger than what was sent" {
+    let r = rig(10)
+    calm(mut r)
+    let _ = say(mut r, note("", "gone", "x", true))
+    let returned: Method = .Return { refusal: Refusal { code: 312, text: "" }, exchange: "", key: "gone" }
+    let _ = r.s.arrived(.Method { channel: PUBLISHER, method: returned }, mut r.up)?
+    assert (try r.s.arrived(.Header { channel: PUBLISHER, size: 1_000_000, message: note("", "", "", false) }, mut r.up)) == .Err(.BadLength)
+}
+
+test "answers nobody asked for are errors, not traps" {
+    let cases: Vec<Frame> = [
+        .Method { channel: 0, method: .Reply { id: OPEN_OK, messages: 0, consumers: 0 } }
+        .Method { channel: PUBLISHER, method: .Ack { tag: 9, multiple: true } }
+        .Method { channel: PUBLISHER, method: .Ack { tag: 0, multiple: false } }
+        .Method { channel: REQUESTS, method: .Reply { id: QOS_OK, messages: 0, consumers: 0 } }
+        .Method { channel: 7, method: .Cancel }
+        .Method { channel: 3, method: .Deliver { tag: 1, redelivered: false, exchange: "", key: "" } }
+        .Header { channel: 1, size: 1, message: note("", "", "", false) }
+        .Body { channel: 9, bytes: [1u8] }
+    ]
+    for f in cases {
+        let r = rig(10)
+        let _ = reading(mut r, 1, "a", 1)
+        assert (try r.s.arrived(f.clone(), mut r.up)) is .Err(_)
+    }
+}

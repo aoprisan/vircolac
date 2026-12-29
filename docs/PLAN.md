@@ -15,6 +15,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 9. **MQTT 5 and 3.1.1.** `mqtt/`: codec, `session.blood` (pure bookkeeping of ids, windows and repetitions) and a client around it. The property tests let two sessions talk over a wire that breaks anywhere, with a broker that remembers or forgets, and that passes messages on early or late. Checked by hand against Mosquitto 2.0.18: both versions, plain and TLS, cut connections, and restarts of the broker.
 
+10. **AMQP 0-9-1.** `amqp/`: codec checked against the bytes of Pika, `session.blood` (pure bookkeeping of channels, confirms, requests, consumers and what to set up again) and a client around it. The property tests run the session against a model of a broker (`broker_tests.blood`) over a wire that breaks anywhere; the same model sits behind the simulated socket. Checked by hand against RabbitMQ 3.12.1: plain and TLS, cut connections, `kill -9` of the broker, connections closed by the administrator, full queues, wrong logins, and Pika on the other end. Not covered by a test: that bytes left over from a lost connection aren't sent on the next (`s.wire.clear()`).
+
 ## Next
 
-AMQP 0-9-1.
+Kafka.

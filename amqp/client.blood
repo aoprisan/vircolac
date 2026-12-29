@@ -1,0 +1,770 @@
+namespace vircolac.amqp
+
+/// A connection that survives its broker, shared by the caller and the tasks that `run` starts.
+///
+/// When the broker goes away, the client connects again, to the next one if there are several. It
+/// declares and binds again what was set up through it, starts its consumers again, and sends the
+/// messages again that had no confirm yet. So a message can arrive twice, but none gets lost
+/// between the client and the broker.
+///
+/// Every method takes the client by reference, so several tasks can share it.
+pub struct Client {
+    priv options: Options
+    priv vhost: str
+    /// For queues without a name of their own.
+    priv prefix: str
+    /// The connection `open` made, until `run` takes it.
+    priv first: std.sync.Mutex<Option<Connection>>
+    priv servers: std.sync.Mutex<vircolac.Servers>
+    /// Makes the delays between attempts to reconnect differ from client to client.
+    priv seed: u64
+    priv state: std.sync.Mutex<State>
+    /// Rings when there is something to write. Closed when the client stops.
+    priv work: std.sync.Channel<()>
+    /// Rings when a waiting publisher may find room again.
+    priv room: std.sync.Channel<()>
+    /// Never carries anything. Closed when the client stops, which ends the wait to reconnect.
+    priv halt: std.sync.Channel<()>
+    priv finished: std.sync.WaitFlag
+}
+
+pub enum Status {
+    Connected
+    /// The broker is short of memory or disk and reads nothing, for this reason.
+    Blocked { why: str }
+    /// Messages are queued until a broker answers.
+    Reconnecting { why: Error }
+    /// It won't come back.
+    Stopped { why: Error }
+}
+
+priv linear struct State {
+    session: Session
+    /// Written, but not yet sent. It belongs to this connection only.
+    wire: std.bytes.Bytes
+    waiting: u64
+    /// Half heartbeats since the broker last sent anything.
+    quiet: u64
+    beat: bool
+    /// This connection has got as far as a client needs.
+    proved: bool
+    blocked: Option<str>
+    down: Option<Error>
+    stopped: Option<Error>
+    reconnects: u64
+    last_error: Option<Error>
+    refused: u64
+    /// Numbers requests, consumers and queues without a name.
+    counter: u64
+    confirms: Vec<Waiter<Option<Error>>>
+    answers: Vec<Waiter<Result<Counts, Refusal>>>
+    /// Who waits for a consumer to start.
+    starts: Vec<Waiter<Option<Refusal>>>
+    /// Who waits until everything up to a number is confirmed.
+    flushes: Vec<Waiter<()>>
+    /// Ring when a consumer has something to read.
+    bells: Vec<Waiter<()>>
+    /// Why consumers ended that nobody has given back yet.
+    ended: Map<u64, Refusal>
+}
+
+priv linear struct Waiter<T> {
+    number: u64
+    sink: std.sync.Sink<T>
+}
+
+pub type Prefetch = u16 where self >= 1
+
+pub struct ConsumeOptions {
+    /// Messages the broker sends ahead, before the first of them is settled.
+    pub prefetch: Prefetch = 100
+    /// Refuse to share the queue with other consumers.
+    pub exclusive: bool = false
+    /// Acknowledge each message as soon as it is read. If the program dies while it handles one,
+    /// that one is gone.
+    pub auto_ack: bool = false
+    pub arguments: Vec<Field> = []
+}
+
+/// Reads one queue, also across reconnects. Give it back with `Client.cancel`.
+pub struct Consumer {
+    priv key: u64
+    priv auto_ack: bool
+    priv bell: std.sync.Channel<()>
+}
+
+/// Connects to the first broker that answers. `urls` is one URL, or several separated by commas:
+/// `amqp://[user:password@]host[:5672][/vhost]`, or `amqps://` for TLS on port 5671.
+/// Nothing more is sent or received until `run` runs:
+///
+/// ```
+/// let client = vircolac.amqp.Client.open("amqp://localhost", vircolac.amqp.Options {})?
+/// defer vircolac.amqp.Client.release(move client)
+/// scope {
+///     let io = fork { client.run() }
+///     defer client.close(move io)
+///     client.publish("", "greetings", b"hello")?
+///     client.flush(std.time.seconds(5))?
+/// }
+/// ```
+pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let (bare, vhost) = split_urls(urls, options.vhost)?
+    let servers = vircolac.Servers.parse(bare, SCHEME) catch { e => fail .Conn(e) }
+    let raw = std.sys.Random.bytes(20) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
+    let seed: u64 = 0
+    for i in 0u64..8 { seed = seed << 8 | raw[i].to_u64() }
+    let first = open_any(mut servers, vhost, options)?
+    let session = Session.new(options.max_message, options.max_unconfirmed)
+    let wire = std.bytes.Bytes.new()
+    session.join(first.limits, mut wire)
+    Client {
+        options: options.clone()
+        vhost
+        prefix: "vc-${std.enc.hex_str(raw[8..20])}"
+        first: std.sync.Mutex.new(.Some(move first))
+        servers: std.sync.Mutex.new(servers)
+        seed
+        state: std.sync.Mutex.new(State {
+            session
+            wire
+            waiting: 0
+            quiet: 0
+            beat: false
+            proved: false
+            blocked: .None
+            down: .None
+            stopped: .None
+            reconnects: 0
+            last_error: .None
+            refused: 0
+            counter: 0
+            confirms: []
+            answers: []
+            starts: []
+            flushes: []
+            bells: []
+            ended: Map.new()
+        })
+        work: std.sync.Channel.new(1)
+        room: std.sync.Channel.new(1)
+        halt: std.sync.Channel.new(1)
+        finished: std.sync.WaitFlag.new()
+    }
+}
+
+/// Tries every broker once and reports the last failure.
+priv fn open_any(mut servers: vircolac.Servers, vhost: str, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let left = servers.count()
+    let to = servers.current()
+    loop {
+        match move (try connect(to, vhost, options)) {
+            .Ok(found) => return found,
+            .Err(e) => {
+                left -= 1
+                if left == 0 { fail e }
+            }
+        }
+        to = servers.next()
+    }
+}
+
+/// Moves bytes both ways and reconnects when it has to, until the client is closed or runs out of
+/// attempts. Fork it once.
+pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks } {
+    let delays = vircolac.Backoff.new(c.options.reconnect, c.seed)
+    let next = c.first.with { mut f => std.mem.replace(mut f, .None) }
+    loop {
+        match move next {
+            .Some(conn) => {
+                let why = use_connection(c, move conn)
+                if went_down(c, why) { delays.reset() }
+            }
+            .None => break,
+        }
+        next = come_back(c, mut delays)
+    }
+    // If the caller cancelled us, nobody has been told yet.
+    stop(c, .Conn(.Cancelled))
+    c.finished.notify_all()
+}
+
+/// Sends what may still go out, for at most `close_timeout`, says goodbye and ends `run`.
+///
+/// Messages without a confirm are forgotten: call `flush` first if they matter. Messages that were
+/// read and not settled go back to their queues. `next` answers `.None` from now on.
+pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+    stop(c, .Conn(.Closed))
+    let up = c.state.with { mut s => s.down is .None }
+    if up { let _ = c.finished.wait_timeout(std.num.max(c.options.close_timeout.ns, 0).to_u64()) }
+    std.tasks.Task.cancel(move io)
+}
+
+/// Frees everything. Call it after `close`.
+pub fn Client.release(move c: Client) needs { vircolac.Transport } {
+    let Client { first, servers, state, work, room, halt, finished, .. } = move c
+    if std.sync.Mutex.into_inner(move first) is .Some(conn) { disconnect(move conn) }
+    let _ = std.sync.Mutex.into_inner(move servers)
+    let State { confirms, answers, starts, flushes, bells, .. } = std.sync.Mutex.into_inner(move state)
+    end_all(move confirms)
+    end_all(move answers)
+    end_all(move starts)
+    end_all(move flushes)
+    end_all(move bells)
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move room)
+    std.sync.Channel.release(move halt)
+    std.sync.WaitFlag.close(move finished)
+}
+
+pub fn Client.status(c: Client) -> Status {
+    c.state.with { mut s =>
+        if s.stopped is .Some(why) { return .Stopped { why: why.clone() } }
+        if s.down is .Some(why) { return .Reconnecting { why: why.clone() } }
+        if s.blocked is .Some(why) { return .Blocked { why: why.clone() } }
+        .Connected
+    }
+}
+
+/// The broker in use, or the one tried last, as `host:port`.
+pub fn Client.server(c: Client) -> str { c.servers.with { mut s => s.current().text() } }
+
+/// How often the client has come back. If this changed, messages may arrive twice.
+pub fn Client.reconnects(c: Client) -> u64 { c.state.with { mut s => s.reconnects } }
+
+/// Why the client stopped, or `.None` while it is connected or still trying.
+pub fn Client.stopped(c: Client) -> Option<Error> { c.state.with { mut s => s.stopped.clone() } }
+
+/// How many messages the broker didn't take, or gave back, and how many exchanges, queues and
+/// bindings couldn't be set up again after a reconnect. With the last reason.
+pub fn Client.refused(c: Client) -> (u64, Option<Error>) { c.state.with { mut s => (s.refused, s.last_error.clone()) } }
+
+// Exchanges, queues and bindings. All of these wait for the broker's answer. After a
+// `.Conn(.Timeout)` it may still do what it was asked.
+
+/// Creates an exchange, or makes sure that it is as described. The client does this again after
+/// each reconnect. Fails with `.Refused` and code 406 if there is one with other settings.
+pub fn Client.declare_exchange(c: Client, e: Exchange, limit: std.time.Duration) fails { Error } {
+    let arguments = declare_exchange(e, false) catch { x => fail .Invalid(x) }
+    let _ = request(c, EXCHANGE_DECLARE, arguments, .Exchange(e.name.clone()), limit)?
+}
+
+/// Creates a queue, or makes sure that it is as described. The client does this again after each
+/// reconnect. Fails with `.Refused` and code 406 if there is one with other settings.
+pub fn Client.declare_queue(c: Client, q: Queue, limit: std.time.Duration) -> QueueInfo fails { Error } {
+    let mine = q.clone()
+    // The broker could name it, but then it would have another name after a reconnect.
+    if mine.name.is_empty() { mine.name = "${c.prefix}-${number(c)}" }
+    let arguments = declare_queue(mine, false) catch { x => fail .Invalid(x) }
+    let n = request(c, QUEUE_DECLARE, arguments, .Queue(mine.name.clone()), limit)?
+    QueueInfo { name: mine.name.clone(), messages: n.messages, consumers: n.consumers }
+}
+
+/// Fails with `.Refused` and code 404 if there is no such exchange.
+pub fn Client.check_exchange(c: Client, name: str, limit: std.time.Duration) fails { Error } {
+    let arguments = declare_exchange(Exchange { name: name.clone(), kind: .Direct }, true) catch { x => fail .Invalid(x) }
+    let _ = request(c, EXCHANGE_DECLARE, arguments, .None, limit)?
+}
+
+/// Fails with `.Refused` and code 404 if there is no such queue.
+pub fn Client.check_queue(c: Client, name: str, limit: std.time.Duration) -> QueueInfo fails { Error } {
+    let arguments = declare_queue(Queue { name: name.clone() }, true) catch { x => fail .Invalid(x) }
+    let n = request(c, QUEUE_DECLARE, arguments, .None, limit)?
+    QueueInfo { name: name.clone(), messages: n.messages, consumers: n.consumers }
+}
+
+/// The client binds again after each reconnect.
+pub fn Client.bind(c: Client, b: Binding, limit: std.time.Duration) fails { Error } {
+    let arguments = bind(b) catch { x => fail .Invalid(x) }
+    let _ = request(c, QUEUE_BIND, arguments, .Bind { queue: b.queue.clone(), exchange: b.exchange.clone(), key: b.key.clone() }, limit)?
+}
+
+pub fn Client.unbind(c: Client, b: Binding, limit: std.time.Duration) fails { Error } {
+    let arguments = unbind(b) catch { x => fail .Invalid(x) }
+    let _ = request(c, QUEUE_UNBIND, arguments, .Unbind { queue: b.queue.clone(), exchange: b.exchange.clone(), key: b.key.clone() }, limit)?
+}
+
+pub fn Client.delete_exchange(c: Client, name: str, limit: std.time.Duration) fails { Error } {
+    let arguments = only_name(name) catch { x => fail .Invalid(x) }
+    let _ = request(c, EXCHANGE_DELETE, arguments, .NoExchange(name.clone()), limit)?
+}
+
+/// Deletes a queue with everything in it, and returns how many messages that were.
+pub fn Client.delete_queue(c: Client, name: str, limit: std.time.Duration) -> u32 fails { Error } {
+    let arguments = only_name(name) catch { x => fail .Invalid(x) }
+    request(c, QUEUE_DELETE, arguments, .NoQueue(name.clone()), limit)?.messages
+}
+
+/// Deletes the messages that are ready in a queue, and returns how many that were.
+pub fn Client.purge_queue(c: Client, name: str, limit: std.time.Duration) -> u32 fails { Error } {
+    let arguments = only_name(name) catch { x => fail .Invalid(x) }
+    request(c, QUEUE_PURGE, arguments, .None, limit)?.messages
+}
+
+// Publishing.
+
+/// Queues a persistent message.
+pub fn Client.publish(c: Client, exchange: str, key: str, body: [u8]) fails { Error } {
+    c.send(Message { exchange: exchange.clone(), key: key.clone(), body: body.to_vec() })?
+}
+
+/// Queues a message. Waits while `max_pending` bytes are queued or unconfirmed already.
+///
+/// Success means that it was queued. `flush` waits for the confirms of all messages, and
+/// `send_confirmed` for one.
+pub fn Client.send(c: Client, message: Message) fails { Error } { let _ = enqueue(c, message) { _s, _n => {} }? }
+
+/// Sends a message and waits until the broker has taken it over. Call it from several tasks to
+/// send several at a time.
+///
+/// Fails with `.Refused`, `.Returned` or `.Nacked` if the broker didn't. After a `.Conn(.Timeout)`
+/// the message may still arrive.
+pub fn Client.send_confirmed(c: Client, message: Message, limit: std.time.Duration) fails { Error } {
+    let answer: std.sync.Channel<Option<Error>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let number = enqueue(c, message) { mut s, n => s.confirms.push(Waiter { number: n, sink: answer.sink() }) }?
+    let got = answer.recv_timeout(std.num.max(limit.ns, 0).to_u64())
+    c.state.with { mut s => give_up(mut s.confirms, number) }
+    match got {
+        .Ok(.None) => {}
+        .Ok(.Some(why)) => fail why.clone(),
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+}
+
+/// Waits until the broker has answered for every message sent before, also across reconnects.
+/// Fails with the reason if it didn't take one of them.
+pub fn Client.flush(c: Client, limit: std.time.Duration) fails { Error } {
+    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move done)
+    let before = c.state.with { mut s =>
+        if !(s.stopped is .None) {
+            done.close()
+        } else if s.session.settled(s.session.last) {
+            let _ = done.try_send(())
+        } else {
+            s.flushes.push(Waiter { number: s.session.last, sink: done.sink() })
+        }
+        s.refused
+    }
+    match done.recv_timeout(std.num.max(limit.ns, 0).to_u64()) {
+        .Ok(_) => {}
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+    let (after, why) = c.refused()
+    if after > before && why is .Some(e) { fail e.clone() }
+}
+
+// Consuming.
+
+/// Starts reading a queue, and waits until the broker agrees.
+pub fn Client.consume(c: Client, queue: str, options: ConsumeOptions, limit: std.time.Duration) -> Consumer fails { Error } {
+    let arguments = consume(queue, options.exclusive, options.arguments) catch { e => fail .Invalid(e) }
+    if arguments.len() + 12 > LEAST_FRAME.to_u64() { fail .TooLarge { size: arguments.len() + 12, max: LEAST_FRAME.to_u64() } }
+    let bell: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let consumer = Consumer { key: number(c), auto_ack: options.auto_ack, bell }
+    match move (try start(c, consumer, arguments, options, limit)) {
+        .Ok(_) => consumer,
+        .Err(e) => {
+            c.cancel(move consumer)
+            fail e
+        }
+    }
+}
+
+priv fn start(c: Client, x: Consumer, arguments: std.bytes.Bytes, options: ConsumeOptions, limit: std.time.Duration) fails { Error } {
+    let answer: std.sync.Channel<Option<Refusal>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let began: Result<(), Error> = c.state.with { mut s =>
+        if s.stopped is .Some(why) { return .Err(why.clone()) }
+        let consuming = Consuming { arguments: arguments.clone(), prefetch: options.prefetch, exclusive: options.exclusive, inbox: std.VecDeque.new(), unsettled: Map.new() }
+        if !s.session.consume(x.key, consuming, mut s.wire) { return .Err(.TooMany) }
+        s.bells.push(Waiter { number: x.key, sink: x.bell.sink() })
+        s.starts.push(Waiter { number: x.key, sink: answer.sink() })
+        settle_up(c, mut s)
+        .Ok(())
+    }
+    if began is .Err(e) { fail e.clone() }
+    let got = answer.recv_timeout(std.num.max(limit.ns, 0).to_u64())
+    c.state.with { mut s => give_up(mut s.starts, x.key) }
+    match got {
+        .Ok(.None) => {}
+        .Ok(.Some(why)) => fail .Refused(why.clone()),
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+}
+
+/// Ends a consumer. Messages it hasn't settled go back to the queue.
+pub fn Client.cancel(c: Client, move x: Consumer) {
+    let Consumer { key, bell, .. } = move x
+    c.state.with { mut s =>
+        s.session.cancel(key, mut s.wire)
+        give_up(mut s.bells, key)
+        let _ = s.ended.remove(key)
+        settle_up(c, mut s)
+    }
+    std.sync.Channel.release(move bell)
+}
+
+/// The next message, waiting for one. `.None` once the consumer or the client has ended, or when
+/// the calling task is cancelled. Several tasks can read one consumer to share the work.
+///
+/// Settle each message with `ack`, `requeue` or `reject`, unless the consumer has `auto_ack`. The
+/// broker sends no more than `prefetch` ahead.
+pub fn Client.next(c: Client, x: Consumer) -> Option<Delivery> {
+    loop {
+        match move look(c, x) {
+            .Some(found) => return found,
+            .None => {}
+        }
+        if (try x.bell.recv()) is .Err(_) { return .None }
+    }
+}
+
+/// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
+pub fn Client.next_within(c: Client, x: Consumer, limit: std.time.Duration) -> Option<Delivery> needs { std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now().to_i64() + limit.ns
+    loop {
+        match move look(c, x) {
+            .Some(found) => return found,
+            .None => {}
+        }
+        let left = std.num.max(end - std.sys.Clock.now().to_i64(), 0).to_u64()
+        match x.bell.recv_timeout(left) {
+            .Ok(_) => {}
+            .Err(.Timeout) => fail .Conn(.Timeout),
+            .Err(.Closed) => return .None,
+        }
+    }
+}
+
+/// `.None` if there is nothing yet, and `.Some(.None)` if nothing will come any more.
+priv fn look(c: Client, x: Consumer) -> Option<Option<Delivery>> {
+    c.state.with { mut s =>
+        if !(s.stopped is .None) || !s.session.consumers.contains(x.key) { return .Some(.None) }
+        let found = s.session.take(x.key)
+        if found is .Some(d) {
+            if x.auto_ack {
+                let _ = s.session.settle(d.ticket, .Ack, mut s.wire)
+                ring(c.work)
+            }
+            // One ring wakes one reader, so pass it on while there is more.
+            if s.session.waiting(x.key) > 0 { ring(x.bell) }
+            return .Some(found)
+        }
+        .None
+    }
+}
+
+/// Why a consumer ended by itself, for example because its queue was deleted.
+pub fn Client.ended(c: Client, x: Consumer) -> Option<Refusal> { c.state.with { mut s => s.ended.lookup(x.key) } }
+
+/// Tells the broker that a message is dealt with. `false` if the broker has taken it back already,
+/// because the connection broke or the consumer ended. Then it is delivered again.
+pub fn Client.ack(c: Client, d: Delivery) -> bool { verdict(c, d, .Ack) }
+
+/// Gives a message back to its queue, for any consumer to try again.
+pub fn Client.requeue(c: Client, d: Delivery) -> bool { verdict(c, d, .Requeue) }
+
+/// Gives a message up. The broker drops it, or passes it on to the queue's dead-letter exchange.
+pub fn Client.reject(c: Client, d: Delivery) -> bool { verdict(c, d, .Reject) }
+
+priv fn verdict(c: Client, d: Delivery, how: Verdict) -> bool {
+    c.state.with { mut s =>
+        if !(s.stopped is .None) { return false }
+        let done = s.session.settle(d.ticket, how, mut s.wire)
+        ring(c.work)
+        done
+    }
+}
+
+priv fn number(c: Client) -> u64 {
+    c.state.with { mut s =>
+        s.counter += 1
+        s.counter
+    }
+}
+
+/// Checks and queues a message. Returns its number. `note` hears it before any answer can come.
+priv fn enqueue(c: Client, message: Message, note: (mut State, u64) -> () from { note }) -> u64 fails { Error } {
+    let l = letter(message) catch { e => fail .Invalid(e) }
+    let waited = false
+    loop {
+        let sent: Result<Option<u64>, Error> = c.state.with { mut s =>
+            if waited { s.waiting -= 1 }
+            if s.stopped is .Some(why) { return .Err(why.clone()) }
+            if l.widest() > s.session.limits.frame_max { return .Err(.TooLarge { size: l.widest(), max: s.session.limits.frame_max }) }
+            if s.session.stored >= c.options.max_pending {
+                s.waiting += 1
+                return .Ok(.None)
+            }
+            let number = s.session.publish(l.clone(), message.mandatory)
+            note(mut s, number)
+            s.session.pump(mut s.wire)
+            settle_up(c, mut s)
+            // One ring wakes one publisher, so pass it on while there is room.
+            if s.waiting > 0 && s.session.stored < c.options.max_pending { ring(c.room) }
+            .Ok(.Some(number))
+        }
+        match sent {
+            .Err(e) => fail e.clone(),
+            .Ok(.Some(number)) => return number,
+            .Ok(.None) => {}
+        }
+        waited = true
+        if (try c.room.recv()) is .Err(_) {
+            // Either the client stopped or this task was cancelled. Trying again would spin.
+            c.state.with { mut s => s.waiting -= 1 }
+            fail c.stopped() ?? .Conn(.Cancelled)
+        }
+    }
+}
+
+priv fn request(c: Client, method: u32, arguments: std.bytes.Bytes, change: Change, limit: std.time.Duration) -> Counts fails { Error } {
+    if arguments.len() + 12 > LEAST_FRAME.to_u64() { fail .TooLarge { size: arguments.len() + 12, max: LEAST_FRAME.to_u64() } }
+    let answer: std.sync.Channel<Result<Counts, Refusal>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let mine = number(c)
+    c.state.with { mut s =>
+        if !(s.stopped is .None) {
+            answer.close()
+            return
+        }
+        s.answers.push(Waiter { number: mine, sink: answer.sink() })
+        s.session.ask(mine, method, arguments.clone(), change.clone(), mut s.wire)
+        settle_up(c, mut s)
+    }
+    let got = answer.recv_timeout(std.num.max(limit.ns, 0).to_u64())
+    c.state.with { mut s => give_up(mut s.answers, mine) }
+    match got {
+        .Ok(.Ok(n)) => n,
+        .Ok(.Err(why)) => fail .Refused(why.clone()),
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+}
+
+// The tasks.
+
+/// Uses one connection until it ends, and says why it did.
+priv fn use_connection(c: Client, move conn: Connection) -> Error needs { vircolac.Transport, std.tasks.Tasks } {
+    let Connection { fd, frames, limits } = move conn
+    let ahead = std.sync.Mutex.new(frames)
+    // Room for all three, so that none of them ever waits to report.
+    let over: std.sync.Channel<Error> = std.sync.Channel.new(3)
+    ring(c.work)
+    let why = scope {
+        let reader = fork { read_loop(c, fd, ahead, limits, over) }
+        let writer = fork { write_loop(c, fd, over) }
+        let pulse = fork { beat_loop(c, limits, over) }
+        let first: Error = (try over.recv()).ok() ?? .Conn(.Cancelled)
+        std.tasks.Task.cancel(move reader)
+        std.tasks.Task.cancel(move writer)
+        std.tasks.Task.cancel(move pulse)
+        first
+    }
+    let _ = std.sync.Mutex.into_inner(move ahead)
+    std.sync.Channel.release(move over)
+    vircolac.Transport.close(move fd)
+    why
+}
+
+/// Clears what belonged to the lost connection. Returns whether that connection had been useful.
+priv fn went_down(c: Client, why: Error) -> bool {
+    c.state.with { mut s =>
+        s.session.lose()
+        s.wire.clear()
+        s.quiet = 0
+        s.beat = false
+        s.blocked = .None
+        s.down = .Some(why.clone())
+        std.mem.replace(mut s.proved, false)
+    }
+}
+
+/// The next connection, or `.None` when the client has stopped, is cancelled or gives up.
+priv fn come_back(c: Client, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks } {
+    loop {
+        if c.stopped() is .Some(_) { return .None }
+        let .Some(wait) = delays.next() else {
+            stop(c, c.state.with { mut s => s.down.clone() } ?? .Conn(.Closed))
+            return .None
+        }
+        // Anything but a timeout means that the client stopped or this task was cancelled.
+        if !(c.halt.recv_timeout(wait.ns.to_u64()) is .Err(.Timeout)) { return .None }
+        let to = c.servers.with { mut s => s.next() }
+        let failed = match move (try connect(to, c.vhost, c.options)) {
+            .Ok(conn) => {
+                c.state.with { mut s =>
+                    s.session.join(conn.limits, mut s.wire)
+                    s.down = .None
+                    s.reconnects += 1
+                    settle_up(c, mut s)
+                }
+                return .Some(move conn)
+            }
+            .Err(e) => e,
+        }
+        if failed == .Conn(.Cancelled) { return .None }
+        let _ = c.state.with { mut s => s.down = .Some(failed.clone()) }
+    }
+}
+
+priv fn read_loop(c: Client, fd: std.os.Fd, ahead: std.sync.Mutex<vircolac.FrameBuffer>, limits: Limits, over: std.sync.Channel<Error>) needs { vircolac.Transport, std.tasks.Tasks } {
+    let frames = ahead.with { mut f => std.mem.replace(mut f, vircolac.FrameBuffer.new()) }
+    let why = try {
+        loop {
+            let frame = read_frame(fd, mut frames, limits.frame_max)?
+            let ended = handle(c, frame) catch { e => fail Error.Protocol(e) }
+            if ended is .Some(e) { fail e }
+        }
+        Error.Conn(.Closed)
+    } catch { e => e }
+    let _ = over.try_send(why)
+}
+
+/// Deals with one frame. Returns the reason if it ends the connection.
+priv fn handle(c: Client, move frame: Frame) -> Option<Error> fails { ProtocolError } {
+    c.state.with { mut s =>
+        s.quiet = 0
+        let ended = s.session.arrived(frame, mut s.wire)?
+        if !s.proved { s.proved = s.session.proved() }
+        settle_up(c, mut s)
+        ended
+    }
+}
+
+/// Shows the broker that we are here, and notices when it isn't.
+priv fn beat_loop(c: Client, limits: Limits, over: std.sync.Channel<Error>) needs { std.tasks.Tasks } {
+    // Both sides send twice as often as they have to.
+    let half = std.num.max(std.num.min(c.options.heartbeat.ns, limits.heartbeat.to_i64() * 1_000_000_000) / 2, 1_000_000)
+    loop {
+        if (try std.tasks.sleep(std.time.Duration { ns: half })) is .Err(_) { return }
+        let alive = c.state.with { mut s =>
+            s.beat = true
+            ring(c.work)
+            s.quiet += 1
+            s.quiet <= 4
+        }
+        if !alive {
+            let _ = over.try_send(.Conn(.Timeout))
+            return
+        }
+    }
+}
+
+priv fn write_loop(c: Client, fd: std.os.Fd, over: std.sync.Channel<Error>) needs { vircolac.Transport, std.tasks.Tasks } {
+    let more = true
+    while more {
+        // Once `work` is closed, one last look catches what came before the close.
+        more = (try c.work.recv()) is .Ok(_)
+        let batch = c.state.with { mut s =>
+            let b = std.mem.replace(mut s.wire, std.bytes.Bytes.new())
+            if std.mem.replace(mut s.beat, false) { write_heartbeat(mut b) }
+            b
+        }
+        // The broker answers this, and then the reader reports the end.
+        if !more { write_method(mut batch, 0, CLOSE, goodbye()) }
+        vircolac.write_all(fd, batch) catch {
+            e => {
+                let _ = over.try_send(.Conn(e))
+                return
+            }
+        }
+    }
+}
+
+/// Passes on what has happened in the session. Every change to it ends with this.
+priv fn settle_up(c: Client, mut s: State) {
+    if !s.wire.is_empty() { ring(c.work) }
+    if s.session.events.is_empty() { return }
+    let done = false
+    for e in std.mem.replace(mut s.session.events, []) {
+        match e {
+            .Done { number, problem } => {
+                done = true
+                if problem is .Some(why) { blame(mut s, why) }
+                let _ = tell(mut s.confirms, number, problem)
+            }
+            .Answered { number, answer } => { let _ = tell(mut s.answers, number, answer) }
+            .Started { consumer } => { let _ = tell(mut s.starts, consumer, .None) }
+            .Arrived { consumer } => {
+                for w in s.bells { if w.number == consumer { let _ = w.sink.try_send(()) } }
+            }
+            .Ended { consumer, why } => {
+                let _ = tell(mut s.starts, consumer, .Some(why.clone()))
+                s.ended.insert(consumer, why.clone())
+                give_up(mut s.bells, consumer)
+            }
+            .Trouble(why) => blame(mut s, .Refused(why.clone())),
+            .Blocked(why) => s.blocked = why.clone(),
+        }
+    }
+    if !done { return }
+    let flushes = std.mem.replace(mut s.flushes, [])
+    std.Vec.drain_with(move flushes) { move f =>
+        if s.session.settled(f.number) {
+            let Waiter { sink, .. } = move f
+            let _ = sink.try_send(())
+            std.sync.Sink.release(move sink)
+        } else {
+            s.flushes.push(move f)
+        }
+    }
+    if s.waiting > 0 { ring(c.room) }
+}
+
+priv fn blame(mut s: State, why: Error) {
+    s.refused += 1
+    s.last_error = .Some(why.clone())
+}
+
+/// Marks the client as stopped and wakes everyone who waits on it. The first reason stays.
+priv fn stop(c: Client, why: Error) {
+    c.state.with { mut s =>
+        if s.stopped is .None { s.stopped = .Some(why.clone()) }
+        end_all(std.mem.replace(mut s.confirms, []))
+        end_all(std.mem.replace(mut s.answers, []))
+        end_all(std.mem.replace(mut s.starts, []))
+        end_all(std.mem.replace(mut s.flushes, []))
+        end_all(std.mem.replace(mut s.bells, []))
+    }
+    c.work.close()
+    c.room.close()
+    c.halt.close()
+}
+
+/// A full channel means someone rang already, and a closed one that nobody needs to hear it.
+priv fn ring(bell: std.sync.Channel<()>) { let _ = bell.try_send(()) }
+
+/// Answers whoever waits for this number. `false` if nobody does.
+priv fn tell<T: std.Clone + std.Portable>(mut all: Vec<Waiter<T>>, number: u64, answer: T) -> bool {
+    let .Some(at) = all.find_index({ w => w.number == number }) else { return false }
+    match move (try all.remove(at)) {
+        .Ok(w) => {
+            let Waiter { sink, .. } = move w
+            let _ = sink.try_send(answer.clone())
+            std.sync.Sink.release(move sink)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Without its sink, whoever waits finds the channel closed.
+priv fn give_up<T: std.Portable>(mut all: Vec<Waiter<T>>, number: u64) {
+    let .Some(at) = all.find_index({ w => w.number == number }) else { return }
+    if move (try all.remove(at)) is .Ok(w) {
+        let Waiter { sink, .. } = move w
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn end_all<T: std.Portable>(move all: Vec<Waiter<T>>) {
+    std.Vec.drain_with(move all) { move w =>
+        let Waiter { sink, .. } = move w
+        std.sync.Sink.release(move sink)
+    }
+}

@@ -1,0 +1,119 @@
+namespace vircolac.amqp
+
+/// A value in a table of headers or arguments, as RabbitMQ writes them.
+@derive(Eq, Show)
+pub enum Value {
+    Void
+    Bool(bool)
+    I8(i8)
+    U8(u8)
+    I16(i16)
+    U16(u16)
+    I32(i32)
+    U32(u32)
+    I64(i64)
+    F32(f32)
+    F64(f64)
+    /// `value / 10^scale`
+    Decimal { scale: u8, value: u32 }
+    Text(str)
+    /// Also what text turns into that isn't UTF-8.
+    Bytes(Vec<u8>)
+    /// Seconds since 1970.
+    Time(u64)
+    List(Vec<Value>)
+    Table(Vec<Field>)
+}
+
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub value: Value }
+
+/// A message, on its way in either direction.
+@derive(Eq, Show)
+pub struct Message {
+    /// The default exchange, `""`, brings a message to the queue that `key` names.
+    pub exchange: str = ""
+    /// The routing key.
+    pub key: str
+    pub body: Vec<u8>
+    /// Survives a restart of the broker, if it is in a durable queue.
+    pub persistent: bool = true
+    /// Fail with `.Returned` if no queue wants it. Otherwise the broker drops it and says nothing.
+    pub mandatory: bool = false
+    pub headers: Vec<Field> = []
+    pub content_type: Option<str> = .None
+    pub content_encoding: Option<str> = .None
+    pub priority: Option<u8> = .None
+    /// Lets the asker match the answer with the question.
+    pub correlation_id: Option<str> = .None
+    /// The queue to send an answer to.
+    pub reply_to: Option<str> = .None
+    /// Milliseconds until the broker may drop it, in digits.
+    pub expiration: Option<str> = .None
+    pub message_id: Option<str> = .None
+    /// Seconds since 1970.
+    pub timestamp: Option<u64> = .None
+    pub kind: Option<str> = .None
+    /// The broker refuses a name that isn't the user of this connection.
+    pub user_id: Option<str> = .None
+    pub app_id: Option<str> = .None
+    /// Only on messages that arrive: the sender wrote properties nobody can read, so they are
+    /// missing here.
+    pub malformed: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ExchangeKind {
+    /// To the queues bound with exactly this routing key.
+    Direct
+    /// To every bound queue.
+    Fanout
+    /// By pattern: `*` stands for one word of the routing key, `#` for any number.
+    Topic
+    /// By headers.
+    Headers
+    /// From a plugin.
+    Other(str)
+}
+
+pub struct Exchange {
+    pub name: str
+    pub kind: ExchangeKind
+    /// Survives a restart of the broker.
+    pub durable: bool = true
+    /// Goes away with its last binding.
+    pub auto_delete: bool = false
+    /// Takes messages only from other exchanges.
+    pub internal: bool = false
+    pub arguments: Vec<Field> = []
+}
+
+pub struct Queue {
+    /// Empty for a random one, which `declare_queue` returns.
+    pub name: str
+    /// Survives a restart of the broker.
+    pub durable: bool = true
+    /// Only for this connection, and gone with it. The client declares it again after a reconnect,
+    /// but what was in it is lost.
+    pub exclusive: bool = false
+    /// Goes away with its last consumer.
+    pub auto_delete: bool = false
+    /// Such as `x-queue-type`, `x-message-ttl` or `x-max-length`.
+    pub arguments: Vec<Field> = []
+}
+
+/// Brings the messages of an exchange to a queue.
+pub struct Binding {
+    pub queue: str
+    pub exchange: str
+    pub key: str = ""
+    pub arguments: Vec<Field> = []
+}
+
+@derive(Eq, Show)
+pub struct QueueInfo {
+    pub name: str
+    /// Ready to be delivered, so without those that wait for an acknowledgement.
+    pub messages: u32
+    pub consumers: u32
+}

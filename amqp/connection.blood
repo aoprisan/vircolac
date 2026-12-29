@@ -1,0 +1,161 @@
+namespace vircolac.amqp
+
+const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "amqp", tls: "amqps", port: 5672, tls_port: vircolac.Port.check(5671) }
+
+/// What every broker has to accept, and we too.
+const LEAST_FRAME: u32 = 4_096
+
+pub struct Options {
+    /// Used unless the URL names one.
+    pub vhost: str = "/"
+    /// Used unless the URL has credentials of its own.
+    pub user: str = "guest"
+    pub password: str = "guest"
+    /// A broker that sends nothing for twice this long is given up. The broker may ask for less.
+    pub heartbeat: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// For the TCP connection and, again, for the handshake.
+    pub connect_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// How long closing waits for what is queued to go out.
+    pub close_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// `publish` waits once this many bytes are queued or unconfirmed.
+    pub max_pending: u64 = 8_388_608
+    /// Messages sent before the first is confirmed.
+    pub max_unconfirmed: u64 = 1_000
+    /// A consumer that gets a larger message ends.
+    pub max_message: u64 = 134_217_728
+    /// The largest frame to accept, in bytes. The broker may ask for less.
+    pub max_frame: u32 = 131_072
+    /// How to come back after losing a broker. Set `attempts: 0` to stop instead.
+    pub reconnect: vircolac.Reconnect = vircolac.Reconnect {}
+}
+
+/// An open connection, ready for channels.
+priv linear struct Connection {
+    fd: std.os.Fd
+    frames: vircolac.FrameBuffer
+    limits: Limits
+}
+
+/// Takes the virtual host off the URLs, because only this protocol has one there.
+priv fn split_urls(urls: str, fallback: str) -> (str, str) fails { Error } {
+    let bare: Vec<str> = []
+    let found: Option<str> = .None
+    for url in urls.split(",") {
+        let from = (url.find("://") ?? 0)
+        let start = if from == 0 { 0 } else { from + 3 }
+        let slash = url[start..].find("/") catch {
+            std.NotFound { .. } => {
+                bare.push(url.clone())
+                continue
+            }
+        }
+        bare.push(url[..start + slash].clone())
+        let path = url[start + slash + 1..]
+        if path.is_empty() { continue }
+        if path.contains("/") || path.contains("?") { fail .Invalid(.Vhost) }
+        let name = vircolac.unescape(path) catch { _ => fail .Invalid(.Vhost) }
+        if found is .Some(other) && other != name { fail .Invalid(.Vhost) }
+        found = .Some(name)
+    }
+    (std.text.join(bare, ","), found ?? fallback.clone())
+}
+
+/// Connects and shakes hands.
+priv fn connect(to: vircolac.Endpoint, vhost: str, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let (user, password) = login_of(to.userinfo, options) catch { e => fail .Conn(e) }
+    let login = start_ok(user, password) catch { e => fail .Invalid(e) }
+    let where_to = open(vhost) catch { e => fail .Invalid(e) }
+    let fd = vircolac.Transport.connect(to, options.connect_timeout) catch { e => fail .Conn(e) }
+    let shaken: Result<(Limits, vircolac.FrameBuffer), Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(shake_hands(fd, to, login, where_to, options)?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    match move shaken {
+        .Ok((limits, frames)) => Connection { fd, frames, limits },
+        .Err(e) => {
+            vircolac.Transport.close(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn disconnect(move c: Connection) needs { vircolac.Transport } {
+    let Connection { fd, .. } = move c
+    vircolac.Transport.close(move fd)
+}
+
+priv fn shake_hands(
+    fd: std.os.Fd,
+    to: vircolac.Endpoint,
+    login: std.bytes.Bytes,
+    where_to: std.bytes.Bytes,
+    options: Options,
+) -> (Limits, vircolac.FrameBuffer) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    if to.tls { vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) } }
+    let most = std.num.max(options.max_frame, LEAST_FRAME)
+    let frames = vircolac.FrameBuffer.new()
+    let out = std.bytes.Bytes.new()
+    write_greeting(mut out)
+    vircolac.write_all(fd, out) catch { e => fail .Conn(e) }
+    match reply_to_us(fd, mut frames, most)? {
+        .Start { mechanisms } => {
+            let known = false
+            for m in mechanisms.split(" ") { if m == "PLAIN" { known = true } }
+            if !known { fail .Refused(Refusal { code: 0, text: "it only takes logins by $mechanisms" }) }
+        }
+        _ => fail .Protocol(.BadMethod),
+    }
+    out.clear()
+    write_method(mut out, 0, START_OK, login)
+    vircolac.write_all(fd, out) catch { e => fail .Conn(e) }
+    let limits: Limits = match reply_to_us(fd, mut frames, most)? {
+        .Tune { channel_max, frame_max, heartbeat } => {
+            if frame_max != 0 && frame_max < LEAST_FRAME { fail .Protocol(.BadMethod) }
+            let ours = std.num.max(std.num.min(vircolac.whole_seconds(options.heartbeat), 65_535), 1).to_u32()
+            Limits { channel_max: lower(channel_max.to_u32(), 65_535).to_u16(), frame_max: lower(frame_max, most).to_u64(), heartbeat: lower(heartbeat.to_u32(), ours).to_u16() }
+        }
+        _ => fail .Protocol(.BadMethod),
+    }
+    out.clear()
+    write_method(mut out, 0, TUNE_OK, tune_ok(limits.channel_max, limits.frame_max.to_u32(), limits.heartbeat))
+    write_method(mut out, 0, OPEN, where_to)
+    vircolac.write_all(fd, out) catch { e => fail .Conn(e) }
+    match reply_to_us(fd, mut frames, most)? {
+        .Reply { id, .. } => if id != OPEN_OK { fail .Protocol(.BadMethod) },
+        _ => fail .Protocol(.BadMethod),
+    }
+    (limits, move frames)
+}
+
+/// To the broker, zero means that it has no limit.
+priv fn lower(theirs: u32, ours: u32) -> u32 { if theirs == 0 { ours } else { std.num.min(theirs, ours) } }
+
+/// The next step of the handshake.
+priv fn reply_to_us(fd: std.os.Fd, mut frames: vircolac.FrameBuffer, most: u32) -> Method needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    loop {
+        match move read_frame(fd, mut frames, most.to_u64())? {
+            .Method { channel: 0, method: .Close(why) } => fail .Refused(why.clone()),
+            .Method { channel: 0, method } => return method.clone(),
+            .Heartbeat => {}
+            _ => fail .Protocol(.BadFrame),
+        }
+    }
+}
+
+/// The next frame, waiting for one.
+priv fn read_frame(fd: std.os.Fd, mut frames: vircolac.FrameBuffer, most: u64) -> Frame needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    loop {
+        let found: Option<Frame> = frames.next<Frame, ProtocolError>({ raw => decode(raw, most)? }) catch { e => fail .Protocol(e) }
+        if move found is .Some(f) { return f }
+        frames.read_more(fd) catch { e => fail .Conn(e) }
+    }
+}
+
+/// Credentials in the URL win: `user:password@` or `user@`.
+priv fn login_of(userinfo: str, o: Options) -> (str, str) fails { vircolac.ConnError } {
+    if userinfo.is_empty() { return (o.user.clone(), o.password.clone()) }
+    let colon = userinfo.find(":") catch { std.NotFound { .. } => return (vircolac.unescape(userinfo)?, o.password.clone()) }
+    (vircolac.unescape(userinfo[..colon])?, vircolac.unescape(userinfo[colon + 1..])?)
+}

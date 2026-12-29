@@ -1,0 +1,223 @@
+namespace vircolac.amqp
+
+priv fn to(key: str, body: str) -> Message { Message { key: key.clone(), body: std.bytes.of_str(body) } }
+
+/// What opening a client fails with.
+priv fn open_fails(script: Script, options: Options) -> Option<Error> needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    let r: Result<(str, u64, Vec<str>), Error> = try { .Ok(with_client<Error>([script.clone()], options) { _c => {} }?) } catch {
+        std.sys.IoError { .. } => return .None
+        e => .Err(e)
+    }
+    r.err()
+}
+
+priv fn url_of(urls: str) -> Result<(str, str), Error> { try split_urls(urls, "/") }
+
+test "a URL can name the virtual host" {
+    assert url_of("amqp://a") == .Ok(("amqp://a", "/"))
+    assert url_of("a:1") == .Ok(("a:1", "/"))
+    assert url_of("amqp://a/") == .Ok(("amqp://a", "/"))
+    assert url_of("amqp://u:p@a:1/x%2Fy") == .Ok(("amqp://u:p@a:1", "x/y"))
+    assert url_of("amqp://a/v,b,amqps://c/v") == .Ok(("amqp://a,b,amqps://c", "v"))
+    for bad in ["amqp://a/v,amqp://b/w", "amqp://a/v/w", "amqp://a/v?x=1", "amqp://a/%zz"] { assert url_of(bad) == .Err(.Invalid(.Vhost)) }
+}
+
+test "sim: handshakes that fail say why" {
+    provide { Sim } {
+        assert open_fails(Script { refuse: true }, Options {}) == .Some(.Refused(Refusal { code: 403, text: "gone" }))
+        assert open_fails(Script { babble: b"AMQP\x00\x01\x00\x00" }, Options {}) == .Some(.Protocol(.BadVersion))
+        assert open_fails(Script { babble: b"HTTP/1.1 400" }, Options {}) == .Some(.Protocol(.BadFrame))
+        assert open_fails(Script { mute: true }, Options { connect_timeout: std.time.millis(50) }) == .Some(.Conn(.Timeout))
+        assert open_fails(Script {}, Options { vhost: "x".repeat(256) }) == .Some(.Invalid(.Text))
+    }
+}
+
+test "sim: declares, publishes, consumes and settles" {
+    provide { Sim } {
+        let (broken, _, settled) = with_client<Error>([Script {}], Options {}) { c =>
+            let q = c.declare_queue(Queue { name: "" }, HALF)?
+            assert q.name.starts_with("vc-") && q.messages == 0
+            c.declare_exchange(Exchange { name: "e", kind: .Direct }, HALF)?
+            c.bind(Binding { queue: q.name.clone(), exchange: "e", key: "k" }, HALF)?
+            c.publish("e", "k", b"one")?
+            c.publish("", q.name, b"two")?
+            c.flush(HALF)?
+            assert c.check_queue(q.name, HALF)?.messages == 2
+            let x = c.consume(q.name, ConsumeOptions { prefetch: 1 }, HALF)?
+            defer c.cancel(move x)
+            let first = c.next(x)
+            assert first is .Some(_)
+            if first is .Some(d) {
+                assert d.message.body == b"one" && d.message.exchange == "e" && d.message.persistent
+                assert c.ack(d) && !c.ack(d)
+            }
+            if c.next(x) is .Some(d) { assert d.message.body == b"two" && c.reject(d) }
+        }?
+        assert broken == "" && settled == ["one", "two"]
+    }
+}
+
+test "sim: refusals reach whoever asked, and only them" {
+    provide { Sim } {
+        let (broken, _, _) = with_client<Error>([Script {}], Options {}) { c =>
+            assert (try c.check_queue("a", HALF)) is .Err(.Refused(Refusal { code: 404, .. }))
+            assert (try c.declare_queue(Queue { name: "odd" }, HALF)) is .Err(.Refused(Refusal { code: 406, .. }))
+            assert refused_consumer(c)
+            let lost = to("a", "x")
+            lost.mandatory = true
+            assert (try c.send_confirmed(lost, HALF)) is .Err(.Returned(Refusal { code: 312, .. }))
+            lost.exchange = "nowhere"
+            c.send(lost)?
+            assert (try c.flush(HALF)) is .Err(.Refused(Refusal { code: 404, .. }))
+            c.flush(HALF)?
+            assert c.refused().0 == 2
+            let _ = c.declare_queue(Queue { name: "a" }, HALF)?
+            c.send_confirmed(to("a", "x"), HALF)?
+            assert c.status() is .Connected
+        }?
+        assert broken == ""
+    }
+}
+
+priv fn refused_consumer(c: Client) -> bool {
+    match move (try c.consume("a", ConsumeOptions {}, HALF)) {
+        .Ok(x) => {
+            c.cancel(move x)
+            false
+        }
+        .Err(e) => e is .Refused(Refusal { code: 404, .. }),
+    }
+}
+
+test "sim: comes back, sets everything up again and repeats what had no confirm" {
+    provide { Sim } {
+        let (broken, connects, settled) = with_client<Error>([Script {}, Script {}], Options {}) { c =>
+            let q = c.declare_queue(Queue { name: "", exclusive: true }, HALF)?.name
+            let x = c.consume(q, ConsumeOptions {}, HALF)?
+            defer c.cancel(move x)
+            c.publish("", HUSH, b"")?
+            c.publish("", q, b"kept")?
+            c.publish("", QUIT, b"")?
+            assert returned(c, 1)
+            // The exclusive queue went away with the connection, and is there again by its old name.
+            let got = c.next(x)
+            assert got is .Some(_)
+            if got is .Some(d) { assert d.message.body == b"kept" && c.ack(d) }
+            c.flush(HALF)?
+        }?
+        assert broken == "" && connects == 2 && settled == ["kept"]
+    }
+}
+
+test "sim: a message read before a break can't be settled after it, and comes again" {
+    provide { Sim } {
+        let (broken, _, settled) = with_client<Error>([Script {}, Script {}], Options {}) { c =>
+            let _ = c.declare_queue(Queue { name: "q" }, HALF)?
+            c.send_confirmed(to("q", "x"), HALF)?
+            let x = c.consume("q", ConsumeOptions {}, HALF)?
+            defer c.cancel(move x)
+            let early = c.next(x)
+            assert early is .Some(_)
+            c.publish("", KICK, b"")?
+            assert returned(c, 1)
+            let late = c.next(x)
+            if early is .Some(d) { assert !c.ack(d) }
+            assert late is .Some(_)
+            if late is .Some(d) { assert d.redelivered && c.ack(d) }
+        }?
+        assert broken == "" && settled == ["x"]
+    }
+}
+
+test "sim: a silent broker is left, one that only sends heartbeats is not" {
+    provide { Sim } {
+        let _ = with_client<Error>([Script {}, Script {}], Options { heartbeat: std.time.millis(20) }) { c =>
+            std.tasks.sleep(std.time.millis(120)) ?? ()
+            assert c.reconnects() == 0 && c.stopped() is .None
+        }?
+        let _ = with_client<Error>([Script {}, Script {}], Options { heartbeat: std.time.millis(40) }) { c =>
+            c.publish("", HUSH, b"")?
+            assert returned(c, 1)
+            assert c.refused().0 == 0
+        }?
+    }
+}
+
+test "sim: gives up when no broker is left, and wakes whoever waits" {
+    provide { Sim } {
+        let o = Options { max_pending: 1, heartbeat: std.time.millis(40), reconnect: vircolac.Reconnect { attempts: 0 } }
+        let _ = with_client<Error>([Script {}], o) { c =>
+            c.publish("", HUSH, b"")?
+            assert (try c.publish("", "a", b"")) == .Err(.Conn(.Timeout))
+            assert c.stopped() == .Some(.Conn(.Timeout))
+            assert (try c.declare_queue(Queue { name: "a" }, HALF)) == .Err(.Conn(.Timeout))
+            assert (try c.flush(HALF)) == .Err(.Conn(.Timeout))
+        }?
+    }
+}
+
+/// Reads until the consumer ends, and says how many messages there were.
+priv fn read_all(c: Client, x: Consumer) -> u64 needs { std.tasks.Tasks } {
+    let n: u64 = 0
+    while c.next(x) is .Some(d) {
+        n += 1
+        // Slowly, so that one reader alone would be too late.
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+        let _ = c.ack(d)
+    }
+    n
+}
+
+priv fn shared(c: Client, x: Consumer) -> bool needs { std.tasks.Tasks } {
+    scope {
+        let one = fork { read_all(c, x) }
+        let two = fork { read_all(c, x) }
+        settle_down()
+        for _i in 0u64..6 { c.publish("", "q", b"x") ?? () }
+        std.tasks.sleep(std.time.millis(75)) ?? ()
+        let _ = c.delete_queue("q", HALF) ?? 0
+        let a = std.tasks.Task.join(move one)
+        let b = std.tasks.Task.join(move two)
+        a is .Ok(3) && b is .Ok(3)
+    }
+}
+
+test "sim: readers share a consumer, and all of them hear that it ends" {
+    provide { Sim } {
+        let (broken, _, settled) = with_client<Error>([Script {}], Options {}) { c =>
+            let _ = c.declare_queue(Queue { name: "q" }, HALF)?
+            let x = c.consume("q", ConsumeOptions {}, HALF)?
+            defer c.cancel(move x)
+            assert shared(c, x)
+            assert c.ended(x) is .Some(_)
+        }?
+        assert broken == "" && settled.len() == 6
+    }
+}
+
+test "sim: every acknowledgement arrives before the goodbye" {
+    provide { Sim } {
+        let (broken, _, settled) = with_client<Error>([Script {}], Options {}) { c =>
+            let _ = c.declare_queue(Queue { name: "q" }, HALF)?
+            for _i in 0u64..20 { c.publish("", "q", b"x")? }
+            c.flush(HALF)?
+            let x = c.consume("q", ConsumeOptions { auto_ack: true, prefetch: 3 }, HALF)?
+            defer c.cancel(move x)
+            for _i in 0u64..20 { assert c.next(x) is .Some(_) }
+        }?
+        assert broken == "" && settled.len() == 20
+    }
+}
+
+test "sim: checks before it sends" {
+    provide { Sim } {
+        let (broken, _, _) = with_client<Error>([Script {}], Options {}) { c =>
+            assert (try c.publish("", "x".repeat(300), b"")) == .Err(.Invalid(.Text))
+            let wide = to("a", "")
+            for _i in 0u64..30 { wide.headers.push(Field { name: "h", value: .Text("x".repeat(200)) }) }
+            assert (try c.send(wide)) is .Err(.TooLarge { max: 4096, .. })
+            assert (try c.declare_queue(Queue { name: "a", arguments: wide.headers.clone() }, HALF)) is .Err(.TooLarge { .. })
+        }?
+        assert broken == ""
+    }
+}

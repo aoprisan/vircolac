@@ -1,0 +1,261 @@
+/// What a broker sends.
+namespace vircolac.amqp
+
+// Class and method id in one number. The answer to a method is one above it.
+
+const START: u32 = 0x000A_000A
+const START_OK: u32 = 0x000A_000B
+const TUNE: u32 = 0x000A_001E
+const TUNE_OK: u32 = 0x000A_001F
+const OPEN: u32 = 0x000A_0028
+const OPEN_OK: u32 = 0x000A_0029
+const CLOSE: u32 = 0x000A_0032
+const CLOSE_OK: u32 = 0x000A_0033
+const BLOCKED: u32 = 0x000A_003C
+const UNBLOCKED: u32 = 0x000A_003D
+const CHANNEL_OPEN: u32 = 0x0014_000A
+const CHANNEL_OPEN_OK: u32 = 0x0014_000B
+const CHANNEL_FLOW: u32 = 0x0014_0014
+const CHANNEL_FLOW_OK: u32 = 0x0014_0015
+const CHANNEL_CLOSE: u32 = 0x0014_0028
+const CHANNEL_CLOSE_OK: u32 = 0x0014_0029
+const EXCHANGE_DECLARE: u32 = 0x0028_000A
+const EXCHANGE_DELETE: u32 = 0x0028_0014
+const QUEUE_DECLARE: u32 = 0x0032_000A
+const QUEUE_BIND: u32 = 0x0032_0014
+const QUEUE_PURGE: u32 = 0x0032_001E
+const QUEUE_DELETE: u32 = 0x0032_0028
+const QUEUE_UNBIND: u32 = 0x0032_0032
+const QOS: u32 = 0x003C_000A
+const QOS_OK: u32 = 0x003C_000B
+const CONSUME: u32 = 0x003C_0014
+const CONSUME_OK: u32 = 0x003C_0015
+const CANCEL: u32 = 0x003C_001E
+const PUBLISH: u32 = 0x003C_0028
+const RETURN: u32 = 0x003C_0032
+const DELIVER: u32 = 0x003C_003C
+const ACK: u32 = 0x003C_0050
+const NACK: u32 = 0x003C_0078
+const SELECT: u32 = 0x0055_000A
+const SELECT_OK: u32 = 0x0055_000B
+
+const FRAME_END: u8 = 0xCE
+/// The bytes around the payload of a frame.
+const FRAME_EXTRA: u64 = 8
+
+const DEEPEST: u64 = 32
+
+@derive(Eq, Show)
+pub enum Frame {
+    Method { channel: u16, method: Method }
+    /// The start of a message: its properties, without exchange, key and body.
+    Header { channel: u16, size: u64, message: Message }
+    Body { channel: u16, bytes: Vec<u8> }
+    Heartbeat
+}
+
+@derive(Eq, Show)
+pub enum Method {
+    Start { mechanisms: str }
+    Tune { channel_max: u16, frame_max: u32, heartbeat: u16 }
+    Close(Refusal)
+    Blocked(str)
+    ChannelFlow(bool)
+    ChannelClose(Refusal)
+    /// The broker ended a consumer, for example because its queue was deleted.
+    Cancel
+    Return { refusal: Refusal, exchange: str, key: str }
+    Deliver { tag: u64, redelivered: bool, exchange: str, key: str }
+    Ack { tag: u64, multiple: bool }
+    Nack { tag: u64, multiple: bool }
+    /// Any method that only answers one of ours. The counts are zero where it has none.
+    Reply { id: u32, messages: u32, consumers: u32 }
+}
+
+/// Reads the first frame. `frame_max` includes the eight bytes around the payload.
+pub fn decode(raw: [u8], frame_max: u64) -> vircolac.Step<Frame> fails { ProtocolError } {
+    if raw.is_empty() { return .More }
+    // Before waiting for the rest, which something that isn't a broker may never send.
+    let kind = raw[0]
+    // A broker that doesn't like our version answers "AMQP" and its own.
+    if kind == 'A' { fail .BadVersion }
+    if kind != 1 && kind != 2 && kind != 3 && kind != 8 { fail .BadFrame }
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.u8()
+    let channel = r.u16_be() ?? { return .More }
+    let size = (r.u32_be() ?? { return .More }).to_u64()
+    if size + FRAME_EXTRA > frame_max { fail .TooLarge }
+    let body = r.take(size) ?? { return .More }
+    let end = r.u8() ?? { return .More }
+    if end != FRAME_END { fail .BadFrame }
+    let used = size + FRAME_EXTRA
+    let value: Frame = match kind {
+        1 => .Method { channel, method: method(body)? },
+        2 => header(channel, body)?,
+        3 => .Body { channel, bytes: body.to_vec() },
+        _ => {
+            if channel != 0 || size != 0 { fail .BadFrame }
+            .Heartbeat
+        }
+    }
+    .Frame { value, used }
+}
+
+priv fn method(body: [u8]) -> Method fails { ProtocolError } {
+    let r = std.bytes.Reader.new(body)
+    let id = r.u32_be() ?? { fail .BadLength }
+    if id == START {
+        let major = r.u8() ?? { fail .BadLength }
+        let minor = r.u8() ?? { fail .BadLength }
+        if major != 0 || minor != 9 { fail .BadVersion }
+        let _ = long(mut r)?
+        let mechanisms = std.text.from_utf8_lossy(long(mut r)?)
+        let _ = long(mut r)?
+        return .Start { mechanisms }
+    }
+    if id == TUNE {
+        let channel_max = r.u16_be() ?? { fail .BadLength }
+        let frame_max = r.u32_be() ?? { fail .BadLength }
+        let heartbeat = r.u16_be() ?? { fail .BadLength }
+        return .Tune { channel_max, frame_max, heartbeat }
+    }
+    if id == CLOSE { return .Close(refusal(mut r)?) }
+    if id == CHANNEL_CLOSE { return .ChannelClose(refusal(mut r)?) }
+    if id == BLOCKED { return .Blocked(short(mut r)?) }
+    if id == CHANNEL_FLOW { return .ChannelFlow(bits(mut r)? & 1 != 0) }
+    if id == CANCEL {
+        let _ = short(mut r)?
+        return .Cancel
+    }
+    if id == RETURN {
+        let why = refusal(mut r)?
+        let exchange = short(mut r)?
+        return .Return { refusal: why, exchange, key: short(mut r)? }
+    }
+    if id == DELIVER {
+        let _ = short(mut r)?
+        let tag = r.u64_be() ?? { fail .BadLength }
+        let redelivered = bits(mut r)? & 1 != 0
+        let exchange = short(mut r)?
+        return .Deliver { tag, redelivered, exchange, key: short(mut r)? }
+    }
+    if id == ACK || id == NACK {
+        let tag = r.u64_be() ?? { fail .BadLength }
+        let multiple = bits(mut r)? & 1 != 0
+        return if id == ACK { .Ack { tag, multiple } } else { .Nack { tag, multiple } }
+    }
+    // What is left only answers us. The consumers' tags in it are our own.
+    if id == QUEUE_DECLARE + 1 {
+        let _ = short(mut r)?
+        let messages = r.u32_be() ?? { fail .BadLength }
+        let consumers = r.u32_be() ?? { fail .BadLength }
+        return .Reply { id, messages, consumers }
+    }
+    if id == QUEUE_PURGE + 1 || id == QUEUE_DELETE + 1 {
+        let messages = r.u32_be() ?? { fail .BadLength }
+        return .Reply { id, messages, consumers: 0 }
+    }
+    let known = [OPEN_OK, CLOSE_OK, UNBLOCKED, CHANNEL_OPEN_OK, CHANNEL_CLOSE_OK, EXCHANGE_DECLARE + 1, EXCHANGE_DELETE + 1, QUEUE_BIND + 1, QUEUE_UNBIND + 1, QOS_OK, CONSUME_OK, SELECT_OK]
+    for k in known { if k == id { return .Reply { id, messages: 0, consumers: 0 } } }
+    fail .BadMethod
+}
+
+priv fn refusal(mut r: std.bytes.Reader) -> Refusal fails { ProtocolError } {
+    let code = r.u16_be() ?? { fail .BadLength }
+    Refusal { code, text: short(mut r)? }
+}
+
+priv fn header(channel: u16, body: [u8]) -> Frame fails { ProtocolError } {
+    let r = std.bytes.Reader.new(body)
+    let class = r.u16_be() ?? { fail .BadLength }
+    let _ = r.u16_be() ?? { fail .BadLength }
+    let size = r.u64_be() ?? { fail .BadLength }
+    if class != 60 { fail .BadFrame }
+    // Another client wrote what follows, and the broker needn't have checked it. If we failed here,
+    // the message would come back after the reconnect and break that connection too.
+    let message = (try properties(mut r)).ok() ?? Message { key: "", body: [], persistent: false, malformed: true }
+    .Header { channel, size, message }
+}
+
+priv fn properties(mut r: std.bytes.Reader) -> Message fails { ProtocolError } {
+    let flags = r.u16_be() ?? { fail .BadLength }
+    // The lowest bit announces more flags, but no version of the protocol has any.
+    if flags & 1 != 0 { fail .BadFrame }
+    let m = Message { key: "", body: [], persistent: false }
+    if flags & 0x8000 != 0 { m.content_type = .Some(short(mut r)?) }
+    if flags & 0x4000 != 0 { m.content_encoding = .Some(short(mut r)?) }
+    if flags & 0x2000 != 0 { m.headers = table(mut r, 0)? }
+    if flags & 0x1000 != 0 { m.persistent = (r.u8() ?? { fail .BadLength }) == 2 }
+    if flags & 0x0800 != 0 { m.priority = .Some(r.u8() ?? { fail .BadLength }) }
+    if flags & 0x0400 != 0 { m.correlation_id = .Some(short(mut r)?) }
+    if flags & 0x0200 != 0 { m.reply_to = .Some(short(mut r)?) }
+    if flags & 0x0100 != 0 { m.expiration = .Some(short(mut r)?) }
+    if flags & 0x0080 != 0 { m.message_id = .Some(short(mut r)?) }
+    if flags & 0x0040 != 0 { m.timestamp = .Some(r.u64_be() ?? { fail .BadLength }) }
+    if flags & 0x0020 != 0 { m.kind = .Some(short(mut r)?) }
+    if flags & 0x0010 != 0 { m.user_id = .Some(short(mut r)?) }
+    if flags & 0x0008 != 0 { m.app_id = .Some(short(mut r)?) }
+    if flags & 0x0004 != 0 { let _ = short(mut r)? }
+    if !r.is_empty() { fail .BadLength }
+    m
+}
+
+priv fn table(mut r: std.bytes.Reader, depth: u64) -> Vec<Field> fails { ProtocolError } {
+    if depth > DEEPEST { fail .TooLarge }
+    let t = std.bytes.Reader.new(long(mut r)?)
+    let fields: Vec<Field> = []
+    while !t.is_empty() {
+        let name = short(mut t)?
+        fields.push(Field { name, value: value(mut t, depth)? })
+    }
+    fields
+}
+
+priv fn value(mut r: std.bytes.Reader, depth: u64) -> Value fails { ProtocolError } {
+    let kind = r.u8() ?? { fail .BadLength }
+    match kind {
+        'V' => .Void,
+        't' => .Bool((r.u8() ?? { fail .BadLength }) != 0),
+        'b' => .I8(r.i8() ?? { fail .BadLength }),
+        'B' => .U8(r.u8() ?? { fail .BadLength }),
+        's' => .I16(r.i16_be() ?? { fail .BadLength }),
+        'u' => .U16(r.u16_be() ?? { fail .BadLength }),
+        'I' => .I32(r.i32_be() ?? { fail .BadLength }),
+        'i' => .U32(r.u32_be() ?? { fail .BadLength }),
+        'l' | 'L' => .I64(r.i64_be() ?? { fail .BadLength }),
+        'f' => .F32(std.f32.from_bits(r.u32_be() ?? { fail .BadLength })),
+        'd' => .F64(std.f64.from_bits(r.u64_be() ?? { fail .BadLength })),
+        'D' => {
+            let scale = r.u8() ?? { fail .BadLength }
+            .Decimal { scale, value: r.u32_be() ?? { fail .BadLength } }
+        }
+        'S' => {
+            let raw = long(mut r)?
+            match (try std.text.from_utf8_slice(raw)) { .Ok(s) => .Text(s.clone()), .Err(_) => .Bytes(raw) }
+        }
+        'x' => .Bytes(long(mut r)?),
+        'T' => .Time(r.u64_be() ?? { fail .BadLength }),
+        'A' => {
+            if depth >= DEEPEST { fail .TooLarge }
+            let a = std.bytes.Reader.new(long(mut r)?)
+            let list: Vec<Value> = []
+            while !a.is_empty() { list.push(value(mut a, depth + 1)?) }
+            .List(list)
+        }
+        'F' => .Table(table(mut r, depth + 1)?),
+        _ => fail .BadFrame,
+    }
+}
+
+/// Text of up to 255 bytes. Whatever isn't UTF-8 in it is replaced.
+priv fn short(mut r: std.bytes.Reader) -> str fails { ProtocolError } {
+    let n = (r.u8() ?? { fail .BadLength }).to_u64()
+    std.text.from_utf8_lossy(r.take(n) ?? { fail .BadLength })
+}
+
+priv fn long(mut r: std.bytes.Reader) -> Vec<u8> fails { ProtocolError } {
+    let n = (r.u32_be() ?? { fail .BadLength }).to_u64()
+    (r.take(n) ?? { fail .BadLength }).to_vec()
+}
+
+priv fn bits(mut r: std.bytes.Reader) -> u8 fails { ProtocolError } { r.u8() ?? { fail .BadLength } }

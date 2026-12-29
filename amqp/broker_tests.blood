@@ -1,0 +1,406 @@
+/// A broker as a pure function of the bytes it gets. It keeps to the rules of AMQP and closes a
+/// channel for the same mistakes as RabbitMQ. What a client must never do ends up in `broken`.
+namespace vircolac.amqp
+
+priv struct Stored { exchange: str, key: str, header: Vec<u8>, body: Vec<u8>, redelivered: bool }
+
+priv struct Broker {
+    /// These survive a connection.
+    queues: Map<str, Vec<Stored>>
+    exclusive: Vec<str> = []
+    /// Exchange, queue and key.
+    exchanges: Vec<str> = []
+    bindings: Vec<(str, str, str)> = []
+    /// Bodies that reached a queue, and those a consumer settled for good.
+    accepted: Vec<str> = []
+    settled: Vec<str> = []
+    connects: u64 = 0
+    goodbyes: u64 = 0
+    broken: str = ""
+    /// Queues that belong to a connection it still believes in.
+    locked: Vec<str> = []
+
+    // This connection.
+    greeted: bool = false
+    inbox: std.bytes.Bytes
+    channels: Map<u16, Chan>
+    partial: Option<(u16, Stored, bool, u64, bool)> = .None
+    /// Methods in the order they came.
+    log: Vec<u32> = []
+    bye: bool = false
+    /// The routing key of a message that starts with `!`, which tells `serve` to misbehave.
+    cue: str = ""
+    /// Each works once. When the client repeats it, it is a message like any other.
+    cued: Vec<str> = []
+    /// Confirms are held back until `confirm_all`.
+    lazy: bool = false
+}
+
+priv struct Chan {
+    /// The broker closed it, and waits for the client to agree.
+    closing: bool = false
+    confirming: bool = false
+    published: u64 = 0
+    unconfirmed: Vec<u64> = []
+    queue: str = ""
+    prefetch: u64 = 0
+    tag: u64 = 0
+    unacked: Vec<(u64, str, Stored)> = []
+}
+
+priv fn broker() -> Broker { Broker { queues: Map.new(), inbox: std.bytes.Bytes.new(), channels: Map.new() } }
+
+/// The connection is gone. What wasn't acknowledged goes back.
+priv fn hang_up(mut b: Broker) {
+    b.channels.for_each { _n, c => for i in 0..c.unacked.len() { put_back(mut b.queues, c.unacked[c.unacked.len() - 1 - i]) } }
+    for q in b.exclusive { let _ = b.queues.remove(q) }
+    b.exclusive = []
+    b.channels = Map.new()
+    b.inbox.clear()
+    b.partial = .None
+    b.greeted = false
+    b.log = []
+    b.bye = false
+    b.cue = ""
+}
+
+priv fn put_back(mut queues: Map<str, Vec<Stored>>, held: (u64, str, Stored)) {
+    let again = held.2.clone()
+    again.redelivered = true
+    let _ = queues.modify(held.1) { mut q => q.insert(0, again.clone()) ?? () }
+}
+
+/// Takes in bytes and answers.
+priv fn hear(mut b: Broker, raw: [u8], mut out: std.bytes.Bytes) {
+    b.inbox.push_bytes(raw)
+    if !b.greeted {
+        if b.inbox.len() < 8 { return }
+        if b.inbox.view_range(0, 8) != b"AMQP\x00\x00\x09\x01" { b.broken = "greeting" }
+        b.inbox.consume(8)
+        b.greeted = true
+        b.connects += 1
+        let start = std.bytes.Bytes.new()
+        start.push_bytes(b"\x00\x09\x00\x00\x00\x00\x00\x00\x00\x05PLAIN\x00\x00\x00\x05en_US")
+        write_method(mut out, 0, START, start)
+    }
+    while b.inbox.len() >= 7 {
+        let r = std.bytes.Reader.new(b.inbox)
+        let kind = r.u8() ?? 0
+        let channel = r.u16_be() ?? 0
+        let size = (r.u32_be() ?? 0).to_u64()
+        if b.inbox.len() < size + 8 { break }
+        let body = b.inbox.view_range(7, 7 + size).to_vec()
+        if b.inbox.byte(7 + size) != FRAME_END { b.broken = "frame end" }
+        b.inbox.consume(size + 8)
+        match kind {
+            1 => understand(mut b, channel, body, mut out),
+            8 => write_heartbeat(mut out),
+            2 | 3 => content(mut b, channel, kind == 2, body, mut out),
+            _ => {}
+        }
+        if !(b.broken == "") { return }
+    }
+    deliver(mut b, mut out)
+}
+
+priv fn word(mut r: std.bytes.Reader) -> str { (try short(mut r)).ok() ?? "?" }
+
+/// Closes a channel for a mistake made on it.
+priv fn scold(mut b: Broker, n: u16, code: u16, text: str, mut out: std.bytes.Bytes) {
+    let back: Vec<(u64, str, Stored)> = []
+    let _ = b.channels.modify(n) { mut c =>
+        c.closing = true
+        c.unconfirmed = []
+        c.queue = ""
+        back = std.mem.replace(mut c.unacked, [])
+    }
+    for i in 0..back.len() { put_back(mut b.queues, back[back.len() - 1 - i]) }
+    let why = std.bytes.Bytes.new()
+    why.push_u16_be(code)
+    why.push_byte(text.len().to_u8())
+    why.push_str(text)
+    why.push_u32_be(0)
+    write_method(mut out, n, CHANNEL_CLOSE, why)
+}
+
+priv fn understand(mut b: Broker, n: u16, body: Vec<u8>, mut out: std.bytes.Bytes) {
+    let r = std.bytes.Reader.new(body)
+    let id = r.u32_be() ?? 0
+    b.log.push(id)
+    if n == 0 {
+        if id == START_OK { write_method(mut out, 0, TUNE, tune_ok(20, 4_096, 60)) }
+        if id == OPEN { write_method(mut out, 0, OPEN_OK, [0u8]) }
+        if id == CLOSE {
+            write_method(mut out, 0, CLOSE_OK, [])
+            b.bye = true
+            b.goodbyes += 1
+        }
+        return
+    }
+    if id == CHANNEL_OPEN {
+        if b.channels.contains(n) || n > 20 { b.broken = "channel $n is open already" }
+        b.channels.insert(n, Chan {})
+        write_method(mut out, n, CHANNEL_OPEN_OK, b"\x00\x00\x00\x00")
+        return
+    }
+    let .Some(c) = b.channels.lookup(n) else {
+        b.broken = "channel $n isn't open"
+        return
+    }
+    if id == CHANNEL_CLOSE_OK {
+        if !c.closing { b.broken = "close-ok for nothing" }
+        let _ = b.channels.remove(n)
+        return
+    }
+    if id == CHANNEL_CLOSE {
+        for i in 0..c.unacked.len() { put_back(mut b.queues, c.unacked[c.unacked.len() - 1 - i]) }
+        if c.closing { let _ = b.channels.modify(n) { mut x => x.unacked = [] } } else { let _ = b.channels.remove(n) }
+        write_method(mut out, n, CHANNEL_CLOSE_OK, [])
+        return
+    }
+    // Sent before the client knew.
+    if c.closing { return }
+    if id == SELECT {
+        let _ = b.channels.modify(n) { mut x => x.confirming = true }
+        write_method(mut out, n, SELECT_OK, [])
+        return
+    }
+    if id == ACK || id == NACK {
+        settle_one(mut b, n, r.u64_be() ?? 0, id == NACK && (r.u8() ?? 0) & 2 != 0, mut out)
+        return
+    }
+    if id == QOS {
+        let _ = r.u32_be()
+        let most = (r.u16_be() ?? 0).to_u64()
+        let _ = b.channels.modify(n) { mut x => x.prefetch = most }
+        write_method(mut out, n, QOS_OK, [])
+        return
+    }
+    let _ = r.u16_be()
+    let name = word(mut r)
+    if id == PUBLISH {
+        let key = word(mut r)
+        let mandatory = (r.u8() ?? 0) & 1 != 0
+        if !(b.partial is .None) { b.broken = "a message inside another" }
+        b.partial = .Some((n, Stored { exchange: name, key, header: [], body: [], redelivered: false }, mandatory, 0, false))
+        return
+    }
+    if id == CONSUME {
+        if !b.queues.contains(name) {
+            scold(mut b, n, 404, "no queue", mut out)
+            return
+        }
+        let _ = b.channels.modify(n) { mut x => x.queue = name.clone() }
+        write_method(mut out, n, CONSUME_OK, b"\x01c")
+        return
+    }
+    if id == EXCHANGE_DECLARE {
+        let known = b.exchanges.any({ x => x == name })
+        let _ = word(mut r)
+        let passive = (r.u8() ?? 0) & 1 != 0
+        if passive && !known {
+            scold(mut b, n, 404, "no exchange", mut out)
+            return
+        }
+        if !known { b.exchanges.push(name.clone()) }
+    } else if id == QUEUE_DECLARE {
+        let flags = r.u8() ?? 0
+        if b.locked.any({ x => x == name }) {
+            scold(mut b, n, 405, "locked", mut out)
+            return
+        }
+        if name == "odd" {
+            scold(mut b, n, 406, "other settings", mut out)
+            return
+        }
+        if !b.queues.contains(name) {
+            if flags & 1 != 0 {
+                scold(mut b, n, 404, "no queue", mut out)
+                return
+            }
+            b.queues.insert(name.clone(), [])
+            if flags & 4 != 0 { b.exclusive.push(name.clone()) }
+        }
+        let ok = std.bytes.Bytes.new()
+        ok.push_byte(name.len().to_u8())
+        ok.push_str(name)
+        ok.push_u32_be((b.queues.lookup(name) ?? []).len().to_u32())
+        ok.push_u32_be(0)
+        write_method(mut out, n, id + 1, ok)
+        return
+    } else if id == QUEUE_BIND {
+        let exchange = word(mut r)
+        let key = word(mut r)
+        if !b.queues.contains(name) || !b.exchanges.any({ x => x == exchange }) {
+            scold(mut b, n, 404, "nothing to bind", mut out)
+            return
+        }
+        b.bindings.push((exchange, name.clone(), key))
+    } else if id == QUEUE_UNBIND {
+        let exchange = word(mut r)
+        let key = word(mut r)
+        b.bindings.retain({ x => x.0 != exchange || x.1 != name || x.2 != key })
+    } else if id == QUEUE_DELETE || id == QUEUE_PURGE {
+        let gone = (b.queues.lookup(name) ?? []).len().to_u32()
+        if id == QUEUE_DELETE { drop_queue(mut b, name, mut out) } else { b.queues.insert(name.clone(), []) }
+        let count = std.bytes.Bytes.new()
+        count.push_u32_be(gone)
+        write_method(mut out, n, id + 1, count)
+        return
+    } else if id == EXCHANGE_DELETE {
+        b.exchanges.retain({ x => x != name })
+        b.bindings.retain({ x => x.0 != name })
+    } else {
+        b.broken = "method $id"
+        return
+    }
+    write_method(mut out, n, id + 1, [])
+}
+
+/// Its consumers are told.
+priv fn drop_queue(mut b: Broker, name: str, mut out: std.bytes.Bytes) {
+    let _ = b.queues.remove(name)
+    b.bindings.retain({ x => x.1 != name })
+    for n in 3u16..20 {
+        let hit = false
+        let _ = b.channels.modify(n) { mut c =>
+            if c.queue == name {
+                c.queue = ""
+                hit = true
+            }
+        }
+        if hit { write_method(mut out, n, CANCEL, b"\x01c\x00") }
+    }
+}
+
+priv fn settle_one(mut b: Broker, n: u16, tag: u64, requeue: bool, mut out: std.bytes.Bytes) {
+    let found: Option<(u64, str, Stored)> = .None
+    let _ = b.channels.modify(n) { mut c =>
+        let .Some(at) = c.unacked.find_index({ u => u.0 == tag }) else { return }
+        found = (try c.unacked.remove(at)).ok()
+    }
+    match found {
+        .Some(held) => if requeue { put_back(mut b.queues, held) } else { b.settled.push(std.text.from_utf8_lossy(held.2.body)) },
+        .None => {
+            b.broken = "unknown delivery tag $tag"
+            scold(mut b, n, 406, "unknown delivery tag", mut out)
+        }
+    }
+}
+
+priv fn content(mut b: Broker, n: u16, is_header: bool, bytes: Vec<u8>, mut out: std.bytes.Bytes) {
+    let closing = b.channels.lookup(n) is .Some(c) && c.closing
+    let .Some((channel, message, mandatory, size, started)) = b.partial else {
+        if !closing { b.broken = "content out of place" }
+        return
+    }
+    if channel != n || is_header == started {
+        b.broken = "content out of order"
+        return
+    }
+    let m = message.clone()
+    let total = size
+    if is_header {
+        let r = std.bytes.Reader.new(bytes)
+        let _ = r.u32_be()
+        total = r.u64_be() ?? 0
+        m.header = bytes.clone()
+    } else {
+        m.body.append_cloned(bytes)
+    }
+    if m.body.len() < total {
+        b.partial = .Some((n, m, mandatory, total, true))
+        return
+    }
+    b.partial = .None
+    if m.key.starts_with("!") && !b.cued.contains(m.key) {
+        b.cued.push(m.key.clone())
+        b.cue = m.key.clone()
+        return
+    }
+    arrive(mut b, n, m, mandatory, mut out)
+}
+
+priv fn arrive(mut b: Broker, n: u16, m: Stored, mandatory: bool, mut out: std.bytes.Bytes) {
+    if m.exchange != "" && !b.exchanges.any({ x => x == m.exchange }) {
+        scold(mut b, n, 404, "no exchange", mut out)
+        return
+    }
+    let to: Vec<str> = []
+    if m.exchange == "" { to.push(m.key.clone()) }
+    for (e, q, k) in b.bindings { if e == m.exchange && k == m.key { to.push(q.clone()) } }
+    let taken = false
+    for q in to {
+        if b.queues.contains(q) {
+            taken = true
+            let _ = b.queues.modify(q) { mut x => x.push(m.clone()) }
+        }
+    }
+    if taken { b.accepted.push(std.text.from_utf8_lossy(m.body)) }
+    if !taken && mandatory {
+        let why = std.bytes.Bytes.new()
+        why.push_bytes(b"\x01\x38\x08NO_ROUTE")
+        push_names(mut why, m)
+        write_method(mut out, n, RETURN, why)
+        write_stored(mut out, n, m)
+    }
+    let tag: u64 = 0
+    let _ = b.channels.modify(n) { mut c =>
+        if !c.confirming { return }
+        c.published += 1
+        tag = c.published
+        c.unconfirmed.push(tag)
+    }
+    if tag == 0 { b.broken = "a message before confirms were on" }
+    if !b.lazy { confirm_all(mut b, false, mut out) }
+}
+
+/// Answers for what it has taken, at once or one by one.
+priv fn confirm_all(mut b: Broker, multiple: bool, mut out: std.bytes.Bytes) {
+    let _ = b.channels.modify(PUBLISHER) { mut c =>
+        let all = std.mem.replace(mut c.unconfirmed, [])
+        if multiple {
+            if !all.is_empty() { write_method(mut out, PUBLISHER, ACK, settle(all[all.len() - 1], 1)) }
+        } else {
+            // Newest first, which is allowed.
+            for i in 0..all.len() { write_method(mut out, PUBLISHER, ACK, settle(all[all.len() - 1 - i], 0)) }
+        }
+    }
+}
+
+/// Fills up every consumer.
+priv fn deliver(mut b: Broker, mut out: std.bytes.Bytes) {
+    for n in 3u16..20 {
+        loop {
+            let .Some(c) = b.channels.lookup(n) else { break }
+            if c.queue == "" || c.closing || c.unacked.len() >= c.prefetch { break }
+            let next: Option<Stored> = .None
+            let _ = b.queues.modify(c.queue) { mut q => next = (try q.remove(0)).ok() }
+            let .Some(m) = next else { break }
+            let tag = c.tag + 1
+            let _ = b.channels.modify(n) { mut x =>
+                x.tag = tag
+                x.unacked.push((tag, c.queue.clone(), m.clone()))
+            }
+            let how = std.bytes.Bytes.new()
+            how.push_bytes(b"\x01c")
+            how.push_u64_be(tag)
+            how.push_byte(if m.redelivered { 1 } else { 0 })
+            push_names(mut how, m)
+            write_method(mut out, n, DELIVER, how)
+            write_stored(mut out, n, m)
+        }
+    }
+}
+
+priv fn push_names(mut out: std.bytes.Bytes, m: Stored) {
+    out.push_byte(m.exchange.len().to_u8())
+    out.push_str(m.exchange)
+    out.push_byte(m.key.len().to_u8())
+    out.push_str(m.key)
+}
+
+priv fn write_stored(mut out: std.bytes.Bytes, n: u16, m: Stored) {
+    let l = Letter { method: std.bytes.Bytes.new(), header: std.bytes.Bytes.from_vec(m.header.clone()), body: std.bytes.Bytes.from_vec(m.body.clone()) }
+    write_content(mut out, n, l, 4_096)
+}

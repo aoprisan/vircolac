@@ -1,6 +1,6 @@
 # vircolac
 
-Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `tls` a TLS layer for any transport. AMQP and Kafka come later.
+Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `amqp` the AMQP 0-9-1 client, `tls` a TLS layer for any transport. Kafka comes later.
 
 ## Ground rules for Blood
 
@@ -13,7 +13,7 @@ Message-broker clients for the Blood language: one repository, one package per p
 
 - **Pure codec in the middle.** No `needs`. Untrusted input fails and never traps: check lengths before indexing. Encoders check their arguments, so a subject can't smuggle in a second command.
 - **I/O behind services.** Libraries declare `needs` and never provide a host layer. Only `examples` may.
-- **No generic broker API.** Share plumbing, keep each protocol's API native. NATS and MQTT each have their own `Message`: their fields differ.
+- **No generic broker API.** Share plumbing, keep each protocol's API native. NATS, MQTT and AMQP each have their own `Message`: their fields differ.
 - **Core may grow, but not break `nats`.** Add to it only what a second protocol will need too.
 - **Refinement types** for ranges the protocol fixes. A limit the server announces at run time, such as `max_payload`, needs a run-time check.
 - **Long-lived work is a loop**, run by a task inside a `scope`. Stored closures can't capture.
@@ -40,6 +40,12 @@ Message-broker clients for the Blood language: one repository, one package per p
 - Mosquitto passes a message of `ExactlyOnce` on only when it is released, so a PUBREC doesn't mean that it is safe. Never finish such a message before its PUBCOMP.
 - Mosquitto 2.0.18 stalls when many messages of `ExactlyOnce` wait beyond its window of 20. Paho sees the same, so keep fewer on the way in self-checks. It also drops messages for a client once too many wait.
 - In MQTT a message of `AtMostOnce` can be overtaken by others. Tests that rely on the order need a pause.
+- RabbitMQ closes a channel for any mistake on it, and says nothing about which message it was. `amqp/session.blood` sends the suspects one at a time to find out.
+- After a break, RabbitMQ may still believe in the old connection: exclusive queues and consumers then answer 405 or 403. That isn't a refusal to give up on.
+- Commands that make the fake AMQP broker misbehave are messages, and the client repeats unconfirmed ones. Each cue works once.
+- A closure given to a test's `with_client` can't contain a `scope` that forks. Put that in a function.
+- `Task.join` doesn't fail, it returns a `Result`: `is .Ok(3)`.
+- Check that a test which kills a broker really did: the client's `reconnects()` has to go up.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 
 ## Where things stand

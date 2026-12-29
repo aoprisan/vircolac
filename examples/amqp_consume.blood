@@ -1,0 +1,42 @@
+/// Manual: amqp_consume QUEUE [URL]. Prints messages until it is interrupted.
+namespace vircolac.examples.amqp_consume
+
+priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { vircolac.amqp.Error } {
+    let url = if args.len() > 1 { args[1].clone() } else { "amqp://127.0.0.1" }
+    let client = vircolac.amqp.Client.open(url, vircolac.amqp.Options {})?
+    defer vircolac.amqp.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        let limit = std.time.seconds(5)
+        let _ = client.declare_queue(vircolac.amqp.Queue { name: args[0].clone() }, limit)?
+        let consumer = client.consume(args[0], vircolac.amqp.ConsumeOptions {}, limit)?
+        defer client.cancel(move consumer)
+        while client.next(consumer) is .Some(d) {
+            std.sys.Stdio.write_out("${std.text.from_utf8_lossy(d.message.body)}\n") catch { std.sys.IoError { .. } => return }
+            // Only now is it done. Had we stopped before, someone else would get it.
+            let _ = client.ack(d)
+        }
+        if client.ended(consumer) is .Some(why) { fail .Refused(why) }
+        if client.stopped() is .Some(why) { fail why.clone() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: amqp_consume QUEUE [URL]")
+            return 2
+        }
+        try {
+            run(args)?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("amqp_consume: $e")
+                1
+            }
+        }
+    }
+}

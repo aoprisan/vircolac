@@ -579,9 +579,9 @@ priv fn write_loop(c: Client, fd: std.os.Fd, over: std.sync.Channel<Error>) need
         // Once `work` is closed, one last look at the outbox catches what came before the close.
         more = (try c.work.recv()) is .Ok(_)
         let batch = c.out.with { mut o => next_batch(c, mut o) }
-        write_all(fd, batch) catch {
+        vircolac.write_all(fd, batch) catch {
             e => {
-                let _ = over.try_send(e)
+                let _ = over.try_send(.Conn(e))
                 return
             }
         }

@@ -1,0 +1,286 @@
+/// What the client sends. Functions that return arguments check them, and those that write frames
+/// take only what was checked.
+namespace vircolac.amqp
+
+/// The very first bytes on a connection.
+pub fn write_greeting(mut out: std.bytes.Bytes) { out.push_bytes(b"AMQP\x00\x00\x09\x01") }
+
+pub fn write_method(mut out: std.bytes.Bytes, channel: u16, id: u32, arguments: [u8]) {
+    out.push_byte(1)
+    out.push_u16_be(channel)
+    out.push_u32_be((arguments.len() + 4).to_u32())
+    out.push_u32_be(id)
+    out.push_bytes(arguments)
+    out.push_byte(FRAME_END)
+}
+
+pub fn write_heartbeat(mut out: std.bytes.Bytes) { out.push_bytes(b"\x08\x00\x00\x00\x00\x00\x00\xCE") }
+
+/// A message, ready to be sent on any channel.
+pub struct Letter {
+    /// The arguments of its `basic.publish`.
+    pub method: std.bytes.Bytes
+    pub header: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+}
+
+pub fn Letter.size(l: Letter) -> u64 { l.method.len() + l.header.len() + l.body.len() }
+
+/// The frame its properties need. This can't be split, so it has to fit.
+pub fn Letter.widest(l: Letter) -> u64 { std.num.max(l.header.len(), l.method.len() + 4) + FRAME_EXTRA }
+
+pub fn letter(m: Message) -> Letter fails { Invalid } {
+    let method = std.bytes.Bytes.new()
+    method.push_u16_be(0)
+    push_short(mut method, m.exchange)?
+    push_short(mut method, m.key)?
+    method.push_byte(if m.mandatory { 1 } else { 0 })
+    let flags: u16 = 0x1000
+    let p = std.bytes.Bytes.new()
+    if push_some(mut p, m.content_type)? { flags = flags | 0x8000 }
+    if push_some(mut p, m.content_encoding)? { flags = flags | 0x4000 }
+    if !m.headers.is_empty() {
+        push_table(mut p, m.headers, 0)?
+        flags = flags | 0x2000
+    }
+    p.push_byte(if m.persistent { 2 } else { 1 })
+    if m.priority is .Some(n) {
+        p.push_byte(n)
+        flags = flags | 0x0800
+    }
+    if push_some(mut p, m.correlation_id)? { flags = flags | 0x0400 }
+    if push_some(mut p, m.reply_to)? { flags = flags | 0x0200 }
+    if push_some(mut p, m.expiration)? { flags = flags | 0x0100 }
+    if push_some(mut p, m.message_id)? { flags = flags | 0x0080 }
+    if m.timestamp is .Some(t) {
+        p.push_u64_be(t)
+        flags = flags | 0x0040
+    }
+    if push_some(mut p, m.kind)? { flags = flags | 0x0020 }
+    if push_some(mut p, m.user_id)? { flags = flags | 0x0010 }
+    if push_some(mut p, m.app_id)? { flags = flags | 0x0008 }
+    let header = std.bytes.Bytes.new()
+    header.push_u16_be(60)
+    header.push_u16_be(0)
+    header.push_u64_be(m.body.len())
+    header.push_u16_be(flags)
+    header.push_bytes(p)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(m.body)
+    Letter { method, header, body }
+}
+
+/// `frame_max` has to be at least `widest`.
+pub fn write_letter(mut out: std.bytes.Bytes, channel: u16, l: Letter, frame_max: u64) {
+    write_method(mut out, channel, PUBLISH, l.method)
+    write_content(mut out, channel, l, frame_max)
+}
+
+priv fn write_content(mut out: std.bytes.Bytes, channel: u16, l: Letter, frame_max: u64) {
+    push_frame(mut out, 2, channel, l.header)
+    let most = std.num.max(frame_max, FRAME_EXTRA + 1) - FRAME_EXTRA
+    let at: u64 = 0
+    while at < l.body.len() {
+        let to = std.num.min(at + most, l.body.len())
+        push_frame(mut out, 3, channel, l.body.view_range(at, to))
+        at = to
+    }
+}
+
+priv fn push_frame(mut out: std.bytes.Bytes, kind: u8, channel: u16, payload: [u8]) {
+    out.push_byte(kind)
+    out.push_u16_be(channel)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    out.push_byte(FRAME_END)
+}
+
+// Arguments of methods.
+
+pub fn start_ok(user: str, password: str) -> std.bytes.Bytes fails { Invalid } {
+    // A NUL would shift the border between the two.
+    if user.contains("\u{0}") || password.contains("\u{0}") { fail .Text }
+    let yes = Value.Bool(true)
+    let b = std.bytes.Bytes.new()
+    push_table(mut b, [
+        Field { name: "product", value: .Text("vircolac") }
+        Field { name: "platform", value: .Text("Blood") }
+        Field { name: "capabilities", value: .Table([
+            Field { name: "publisher_confirms", value: yes.clone() }
+            Field { name: "basic.nack", value: yes.clone() }
+            Field { name: "consumer_cancel_notify", value: yes.clone() }
+            Field { name: "connection.blocked", value: yes.clone() }
+            // Otherwise a wrong password only shows as a closed connection.
+            Field { name: "authentication_failure_close", value: yes.clone() }
+        ]) }
+    ], 0)?
+    push_short(mut b, "PLAIN")?
+    b.push_u32_be((user.len() + password.len() + 2).to_u32())
+    b.push_byte(0)
+    b.push_str(user)
+    b.push_byte(0)
+    b.push_str(password)
+    push_short(mut b, "en_US")?
+    b
+}
+
+pub fn tune_ok(channel_max: u16, frame_max: u32, heartbeat: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(channel_max)
+    b.push_u32_be(frame_max)
+    b.push_u16_be(heartbeat)
+    b
+}
+
+pub fn open(vhost: str) -> std.bytes.Bytes fails { Invalid } {
+    let b = std.bytes.Bytes.new()
+    push_short(mut b, vhost)?
+    b.push_byte(0)
+    b.push_byte(0)
+    b
+}
+
+/// For a connection or a channel that isn't needed any more.
+pub fn goodbye() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(200)
+    b.push_byte(3)
+    b.push_str("bye")
+    b.push_u32_be(0)
+    b
+}
+
+/// `passive` only asks whether it exists.
+pub fn declare_exchange(e: Exchange, passive: bool) -> std.bytes.Bytes fails { Invalid } {
+    let kind: str = match e.kind { .Direct => "direct", .Fanout => "fanout", .Topic => "topic", .Headers => "headers", .Other(name) => name.clone() }
+    let b = named(e.name)?
+    push_short(mut b, kind)?
+    b.push_byte(flag(passive, 1) | flag(e.durable, 2) | flag(e.auto_delete, 4) | flag(e.internal, 8))
+    push_table(mut b, e.arguments, 0)?
+    b
+}
+
+/// `passive` only asks whether it exists.
+pub fn declare_queue(q: Queue, passive: bool) -> std.bytes.Bytes fails { Invalid } {
+    let b = named(q.name)?
+    b.push_byte(flag(passive, 1) | flag(q.durable, 2) | flag(q.exclusive, 4) | flag(q.auto_delete, 8))
+    push_table(mut b, q.arguments, 0)?
+    b
+}
+
+pub fn bind(x: Binding) -> std.bytes.Bytes fails { Invalid } {
+    let b = named(x.queue)?
+    push_short(mut b, x.exchange)?
+    push_short(mut b, x.key)?
+    b.push_byte(0)
+    push_table(mut b, x.arguments, 0)?
+    b
+}
+
+pub fn unbind(x: Binding) -> std.bytes.Bytes fails { Invalid } {
+    let b = named(x.queue)?
+    push_short(mut b, x.exchange)?
+    push_short(mut b, x.key)?
+    push_table(mut b, x.arguments, 0)?
+    b
+}
+
+/// What deleting an exchange or a queue, and emptying a queue, have in common.
+pub fn only_name(name: str) -> std.bytes.Bytes fails { Invalid } {
+    let b = named(name)?
+    b.push_byte(0)
+    b
+}
+
+pub fn prefetch_of(count: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0)
+    b.push_u16_be(count)
+    b.push_byte(0)
+    b
+}
+
+/// The tag can be the same everywhere, because each consumer has a channel to itself.
+pub fn consume(queue: str, exclusive: bool, arguments: Vec<Field>) -> std.bytes.Bytes fails { Invalid } {
+    let b = named(queue)?
+    push_short(mut b, "c")?
+    b.push_byte(flag(exclusive, 4))
+    push_table(mut b, arguments, 0)?
+    b
+}
+
+/// Also `basic.nack`, whose second flag is `requeue`.
+pub fn settle(tag: u64, flags: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(tag)
+    b.push_byte(flags)
+    b
+}
+
+priv fn named(name: str) -> std.bytes.Bytes fails { Invalid } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0)
+    push_short(mut b, name)?
+    b
+}
+
+priv fn flag(on: bool, bit: u8) -> u8 { if on { bit } else { 0 } }
+
+priv fn push_short(mut out: std.bytes.Bytes, s: str) fails { Invalid } {
+    if s.len() > 255 { fail .Text }
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+}
+
+priv fn push_some(mut out: std.bytes.Bytes, s: Option<str>) -> bool fails { Invalid } {
+    let .Some(text) = s else { return false }
+    push_short(mut out, text)?
+    true
+}
+
+priv fn push_long(mut out: std.bytes.Bytes, raw: [u8]) {
+    out.push_u32_be(raw.len().to_u32())
+    out.push_bytes(raw)
+}
+
+priv fn push_table(mut out: std.bytes.Bytes, fields: [Field], depth: u64) fails { Invalid } {
+    if depth > DEEPEST { fail .Table }
+    let b = std.bytes.Bytes.new()
+    for f in fields {
+        if f.name.len() > 255 { fail .Table }
+        push_short(mut b, f.name)?
+        push_value(mut b, f.value, depth)?
+    }
+    push_long(mut out, b)
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, v: Value, depth: u64) fails { Invalid } {
+    match v {
+        .Void => out.push_byte('V'),
+        .Bool(x) => { out.push_byte('t'); out.push_byte(if x { 1 } else { 0 }) }
+        .I8(x) => { out.push_byte('b'); out.push_byte(x.to_u8()) }
+        .U8(x) => { out.push_byte('B'); out.push_byte(x) }
+        .I16(x) => { out.push_byte('s'); out.push_u16_be(x.to_u16()) }
+        .U16(x) => { out.push_byte('u'); out.push_u16_be(x) }
+        .I32(x) => { out.push_byte('I'); out.push_u32_be(x.to_u32()) }
+        .U32(x) => { out.push_byte('i'); out.push_u32_be(x) }
+        .I64(x) => { out.push_byte('l'); out.push_u64_be(x.to_u64()) }
+        .F32(x) => { out.push_byte('f'); out.push_u32_be(std.f32.to_bits(x)) }
+        .F64(x) => { out.push_byte('d'); out.push_u64_be(std.f64.to_bits(x)) }
+        .Decimal { scale, value } => { out.push_byte('D'); out.push_byte(scale); out.push_u32_be(value) }
+        .Text(s) => { out.push_byte('S'); push_long(mut out, std.bytes.of_str(s)) }
+        .Bytes(x) => { out.push_byte('x'); push_long(mut out, x) }
+        .Time(x) => { out.push_byte('T'); out.push_u64_be(x) }
+        .List(items) => {
+            if depth >= DEEPEST { fail .Table }
+            let b = std.bytes.Bytes.new()
+            for i in items { push_value(mut b, i, depth + 1)? }
+            out.push_byte('A')
+            push_long(mut out, b)
+        }
+        .Table(fields) => {
+            out.push_byte('F')
+            push_table(mut out, fields, depth + 1)?
+        }
+    }
+}

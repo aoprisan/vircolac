@@ -1,0 +1,34 @@
+/// Manual: amqp_publish QUEUE TEXT [URL]. Returns once the broker has the message.
+namespace vircolac.examples.amqp_publish
+
+priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { vircolac.amqp.Error } {
+    let url = if args.len() > 2 { args[2].clone() } else { "amqp://127.0.0.1" }
+    let client = vircolac.amqp.Client.open(url, vircolac.amqp.Options {})?
+    defer vircolac.amqp.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        let limit = std.time.seconds(5)
+        let _ = client.declare_queue(vircolac.amqp.Queue { name: args[0].clone() }, limit)?
+        client.send_confirmed(vircolac.amqp.Message { key: args[0].clone(), body: std.bytes.of_str(args[1]), mandatory: true }, limit)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: amqp_publish QUEUE TEXT [URL]")
+            return 2
+        }
+        try {
+            run(args)?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("amqp_publish: $e")
+                1
+            }
+        }
+    }
+}

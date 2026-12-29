@@ -1,0 +1,40 @@
+/// What every client does with a `Transport`.
+namespace vircolac
+
+const READ_CHUNK: u64 = 65_536
+
+/// Returns once everything is written.
+pub fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { Transport, std.tasks.Tasks } fails { ConnError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Transport.write(fd, bytes, at)?
+        if n == 0 { pause()? }
+        at += n
+    }
+}
+
+/// Reads once into the buffer, or waits a moment if nothing is there.
+pub fn FrameBuffer.read_more(mut b: FrameBuffer, fd: std.os.Fd) needs { Transport, std.tasks.Tasks } fails { ConnError } {
+    let got: Read = b.fill<Read> { mut into => Transport.read(fd, mut into, READ_CHUNK)? }?
+    match got {
+        .Got(_) => {}
+        .Idle => pause()?,
+        .End => fail .Closed,
+    }
+}
+
+/// Real sockets block, so this only runs over simulated ones.
+priv fn pause() needs { std.tasks.Tasks } fails { ConnError } {
+    std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
+}
+
+/// A part of `Endpoint.userinfo` as it was before it went into a URL.
+pub fn unescape(part: str) -> str fails { ConnError } {
+    let text = ""
+    // Without the text itself: it can hold a password.
+    std.url.decode_segment(part, mut text) catch { std.Malformed { .. } => fail .BadUrl { url: "credentials" } }
+    text
+}
+
+/// Rounded up, for protocols that count in seconds.
+pub fn whole_seconds(d: std.time.Duration) -> u64 { (std.num.max(d.ns, 0).to_u64() + 999_999_999) / 1_000_000_000 }

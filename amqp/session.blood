@@ -1,0 +1,641 @@
+/// What a client remembers, pure: its channels, the messages without a confirm, the requests
+/// without an answer, the consumers, and what has to be set up again after a reconnect. Internal;
+/// not `priv` because the client calls it from another file.
+///
+/// A broker answers a mistake by closing the channel it was made on. So each job has its own:
+/// publishing, requests, and one for each consumer.
+namespace vircolac.amqp
+
+const PUBLISHER: u16 = 1
+const REQUESTS: u16 = 2
+const FIRST_CONSUMER: u16 = 3
+
+pub struct Session {
+    /// The settings of this connection.
+    limits: Limits
+    connected: bool = false
+    /// Counts connections. Acknowledgements only make sense on the one that brought the message.
+    epoch: u64 = 0
+    max_message: u64
+    /// What the client has to pass on.
+    events: Vec<Event> = []
+
+    // Outgoing messages, numbered in order from 1.
+    letters: Map<u64, Outgoing>
+    last: u64 = 0
+    /// The oldest message without a final answer, or `last + 1`.
+    low: u64 = 1
+    /// The next one to send on this channel.
+    cursor: u64 = 1
+    /// Bytes held for sending, or for sending again.
+    stored: u64 = 0
+    window: u64
+    publisher: Stage = Stage.Shut
+    /// The broker asked us to wait.
+    paused: bool = false
+    /// Which message each delivery tag of this channel stands for.
+    tags: Map<u64, u64>
+    last_tag: u64 = 0
+    /// The oldest tag without a confirm, or `last_tag + 1`.
+    low_tag: u64 = 1
+    /// Something up to this number made the broker close the channel. Until all of them have an
+    /// answer they go out one at a time, which shows which one it was.
+    suspect: u64 = 0
+
+    /// Requests, oldest first. One at a time is on its way.
+    asks: Vec<Ask> = []
+    requests: Stage = Stage.Shut
+    asking: bool = false
+    /// What we declared and bound, in order, to do it again after a reconnect.
+    topology: Vec<Ask> = []
+    /// How much of that is left to do. Nothing else happens before.
+    restoring: u64 = 0
+
+    consumers: Map<u64, Consuming>
+    /// Which consumer uses a channel, or `0` while it is closing.
+    channels: Map<u16, u64>
+    /// Messages of which not everything has arrived, by channel.
+    partial: Map<u16, Partial>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub channel_max: u16
+    /// The largest frame, in bytes.
+    pub frame_max: u64
+    /// Seconds, or `0` for none.
+    pub heartbeat: u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Shut
+    Opening
+    /// Open, and waiting for confirms to be switched on, or for the prefetch count to be set.
+    Setting
+    /// The broker is starting the consumer.
+    Starting
+    Ready
+}
+
+pub struct Outgoing {
+    letter: Letter
+    mandatory: bool
+    /// The broker gave it back. Its confirm still follows.
+    returned: Option<Refusal> = .None
+}
+
+pub struct Ask {
+    /// `0` for restoring what we had.
+    number: u64
+    method: u32
+    arguments: std.bytes.Bytes
+    change: Change
+}
+
+/// What a request does to the topology, once the broker agrees.
+@derive(Eq)
+pub enum Change {
+    None
+    Exchange(str)
+    Queue(str)
+    Bind { queue: str, exchange: str, key: str }
+    Unbind { queue: str, exchange: str, key: str }
+    NoExchange(str)
+    NoQueue(str)
+}
+
+pub struct Consuming {
+    /// The arguments of its `basic.consume`.
+    arguments: std.bytes.Bytes
+    prefetch: u16
+    exclusive: bool
+    stage: Stage = Stage.Shut
+    channel: u16 = 0
+    /// It has run before, on any connection.
+    proven: bool = false
+    inbox: std.VecDeque<Delivery>
+    /// Delivered to us and not settled, the inbox included.
+    unsettled: Map<u64, bool>
+}
+
+pub struct Partial {
+    message: Message
+    returned: Option<Refusal>
+    tag: u64
+    redelivered: bool
+    size: Option<u64> = .None
+}
+
+/// Tells one delivery from all others.
+@derive(Copy, Eq, Show)
+pub struct Ticket { consumer: u64, tag: u64, epoch: u64 }
+
+/// A message to be settled: `ack`, `reject` or `requeue`.
+@derive(Eq, Show)
+pub struct Delivery {
+    pub message: Message
+    /// The broker had delivered it before, to us or to another consumer.
+    pub redelivered: bool
+    priv ticket: Ticket
+}
+
+@derive(Copy, Eq, Show)
+pub struct Counts { pub messages: u32, pub consumers: u32 }
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The final answer to a message: `.None` if the broker has it.
+    Done { number: u64, problem: Option<Error> }
+    Answered { number: u64, answer: Result<Counts, Refusal> }
+    Started { consumer: u64 }
+    /// There is something in its inbox.
+    Arrived { consumer: u64 }
+    Ended { consumer: u64, why: Refusal }
+    /// Something couldn't be set up again.
+    Trouble(Refusal)
+    Blocked(Option<str>)
+}
+
+pub fn Session.new(max_message: u64, window: u64) -> Session {
+    Session {
+        limits: Limits { channel_max: 0, frame_max: 4_096, heartbeat: 0 }
+        max_message
+        window: std.num.max(window, 1)
+        letters: Map.new()
+        tags: Map.new()
+        consumers: Map.new()
+        channels: Map.new()
+        partial: Map.new()
+    }
+}
+
+/// Whether this connection is fully set up again. A broker that never lets us get here is no good.
+pub fn Session.proved(s: Session) -> bool {
+    if !s.connected || s.restoring > 0 || s.publisher != .Ready { return false }
+    let all = true
+    s.consumers.for_each { _key, c => if c.stage != .Ready { all = false } }
+    all
+}
+
+// Outgoing messages.
+
+/// Takes in a message and returns its number.
+pub fn Session.publish(mut s: Session, move letter: Letter, mandatory: bool) -> u64 {
+    s.last += 1
+    s.stored += letter.size()
+    s.letters.insert(s.last, Outgoing { letter, mandatory })
+    s.last
+}
+
+/// Whether everything up to this number has had its final answer.
+pub fn Session.settled(s: Session, number: u64) -> bool { s.low > number }
+
+/// Sends the messages that may go out now.
+pub fn Session.pump(mut s: Session, mut out: std.bytes.Bytes) {
+    if !s.connected || s.publisher != .Ready || s.paused { return }
+    while s.cursor <= s.last {
+        if s.tags.len() >= (if s.low <= s.suspect { 1 } else { s.window }) { return }
+        let number = s.cursor
+        s.cursor += 1
+        let .Some(o) = s.letters.get_view(number) else { continue }
+        let widest = o.letter.widest()
+        if widest > s.limits.frame_max {
+            // Only possible after moving to a broker with a lower limit.
+            finish(mut s, number, .Some(.TooLarge { size: widest, max: s.limits.frame_max }))
+            continue
+        }
+        write_letter(mut out, PUBLISHER, o.letter, s.limits.frame_max)
+        s.last_tag += 1
+        s.tags.insert(s.last_tag, number)
+        let _ = s.letters.modify(number) { mut x => x.returned = .None }
+    }
+}
+
+priv fn finish(mut s: Session, number: u64, problem: Option<Error>) {
+    let .Some(o) = s.letters.remove(number) else { return }
+    s.stored -= o.letter.size()
+    while s.low <= s.last && !s.letters.contains(s.low) { s.low += 1 }
+    s.events.push(.Done { number, problem: problem.clone() })
+}
+
+priv fn confirm(mut s: Session, tag: u64, multiple: bool, good: bool) fails { ProtocolError } {
+    if tag > s.last_tag || (tag == 0 && !multiple) { fail .BadMethod }
+    if !multiple && !s.tags.contains(tag) { fail .BadMethod }
+    let to = if tag == 0 { s.last_tag } else { tag }
+    for t in (if multiple { s.low_tag } else { tag })..to + 1 {
+        let .Some(number) = s.tags.remove(t) else { continue }
+        let .Some(o) = s.letters.get_view(number) else { continue }
+        let problem: Option<Error> = if !good { .Some(.Nacked) } else if o.returned is .Some(r) { .Some(.Returned(r.clone())) } else { .None }
+        finish(mut s, number, problem)
+    }
+    while s.low_tag <= s.last_tag && !s.tags.contains(s.low_tag) { s.low_tag += 1 }
+}
+
+/// The broker doesn't say which message it gives back. The oldest that looks the same will do: two
+/// with the same key and body only differ for whoever sent them.
+priv fn give_back(mut s: Session, p: Partial, why: Refusal) {
+    for t in s.low_tag..s.last_tag + 1 {
+        let .Some(number) = s.tags.lookup(t) else { continue }
+        let .Some(o) = s.letters.get_view(number) else { continue }
+        // This also compares the flag for `mandatory`.
+        if !(o.returned is .None) || !same(o.letter, p.message) { continue }
+        let _ = s.letters.modify(number) { mut x => x.returned = .Some(why.clone()) }
+        return
+    }
+}
+
+priv fn same(l: Letter, m: Message) -> bool {
+    let made = (try letter(Message { exchange: m.exchange.clone(), key: m.key.clone(), body: [], mandatory: true })).ok() ?? { return false }
+    l.method.view_of() == made.method.view_of() && l.body.view_of() == m.body
+}
+
+/// Everything without a confirm goes out again on a new channel.
+priv fn restart_publisher(mut s: Session, mut out: std.bytes.Bytes) {
+    s.publisher = .Opening
+    s.tags = Map.new()
+    s.last_tag = 0
+    s.low_tag = 1
+    s.cursor = s.low
+    s.paused = false
+    open_channel(mut out, PUBLISHER)
+}
+
+// Requests.
+
+/// Queues a request. Its arguments have to be valid.
+pub fn Session.ask(mut s: Session, number: u64, method: u32, move arguments: std.bytes.Bytes, move change: Change, mut out: std.bytes.Bytes) {
+    s.asks.push(Ask { number, method, arguments, change })
+    next_ask(mut s, mut out)
+}
+
+priv fn next_ask(mut s: Session, mut out: std.bytes.Bytes) {
+    if !s.connected || s.requests != .Ready || s.asking || s.asks.is_empty() { return }
+    write_method(mut out, REQUESTS, s.asks[0].method, s.asks[0].arguments)
+    s.asking = true
+}
+
+/// Ends the request that is on its way.
+priv fn conclude(mut s: Session, answer: Result<Counts, Refusal>, mut out: std.bytes.Bytes) fails { ProtocolError } {
+    let a = s.asks.remove(0) catch { std.NotFound { .. } => fail .BadMethod }
+    s.asking = false
+    if a.number != 0 {
+        if answer is .Ok(_) { remember(mut s, a) }
+        s.events.push(.Answered { number: a.number, answer: answer.clone() })
+        return
+    }
+    if answer is .Err(why) {
+        // Don't try again next time.
+        s.topology.retain({ r => r.change != a.change })
+        s.events.push(.Trouble(why.clone()))
+    }
+    s.restoring -= 1
+    if s.restoring == 0 { start_work(mut s, mut out) }
+}
+
+priv fn remember(mut s: Session, a: Ask) {
+    match a.change {
+        .None => {}
+        .Exchange(_) | .Queue(_) | .Bind { .. } => {
+            let record = Ask { number: 0, method: a.method, arguments: a.arguments.clone(), change: a.change.clone() }
+            match s.topology.find_index({ r => r.change == a.change }) {
+                .Some(at) => s.topology[at] = record,
+                .None => s.topology.push(record),
+            }
+        }
+        .Unbind { queue, exchange, key } => {
+            let gone: Change = .Bind { queue: queue.clone(), exchange: exchange.clone(), key: key.clone() }
+            s.topology.retain({ r => r.change != gone })
+        }
+        .NoExchange(name) => s.topology.retain({ r => match r.change {
+            .Exchange(x) => x != name,
+            .Bind { exchange, .. } => exchange != name,
+            _ => true,
+        } }),
+        .NoQueue(name) => s.topology.retain({ r => match r.change {
+            .Queue(x) => x != name,
+            .Bind { queue, .. } => queue != name,
+            _ => true,
+        } }),
+    }
+}
+
+// Consumers.
+
+/// Adds a consumer. `false` if the broker allows no more channels.
+pub fn Session.consume(mut s: Session, key: u64, move c: Consuming, mut out: std.bytes.Bytes) -> bool {
+    if s.connected && free_channel(s) is .None { return false }
+    s.consumers.insert(key, c)
+    if s.connected && s.restoring == 0 { start_consumer(mut s, key, mut out) }
+    true
+}
+
+/// Ends a consumer. What it hasn't settled goes back to the queue.
+pub fn Session.cancel(mut s: Session, key: u64, mut out: std.bytes.Bytes) {
+    let .Some(c) = s.consumers.remove(key) else { return }
+    if c.channel == 0 { return }
+    s.channels.insert(c.channel, 0)
+    let _ = s.partial.remove(c.channel)
+    write_method(mut out, c.channel, CHANNEL_CLOSE, goodbye())
+}
+
+priv fn start_consumer(mut s: Session, key: u64, mut out: std.bytes.Bytes) {
+    let .Some(channel) = free_channel(s) else {
+        // Only possible after moving to a broker with a lower limit.
+        let _ = s.consumers.remove(key)
+        s.events.push(.Ended { consumer: key, why: Refusal { code: 504, text: "no channel left for this consumer" } })
+        return
+    }
+    let _ = s.consumers.modify(key) { mut c =>
+        c.channel = channel
+        c.stage = .Opening
+    }
+    s.channels.insert(channel, key)
+    open_channel(mut out, channel)
+}
+
+priv fn free_channel(s: Session) -> Option<u16> {
+    for n in FIRST_CONSUMER.to_u64()..s.limits.channel_max.to_u64() + 1 { if !s.channels.contains(n.to_u16()) { return .Some(n.to_u16()) } }
+    .None
+}
+
+/// The next message for a consumer that is still ours.
+pub fn Session.take(mut s: Session, key: u64) -> Option<Delivery> {
+    let got: Option<Delivery> = .None
+    let _ = s.consumers.modify(key) { mut c => got = c.inbox.pop_front() }
+    got
+}
+
+/// How many more `take` would find.
+pub fn Session.waiting(s: Session, key: u64) -> u64 {
+    match s.consumers.get_view(key) { .Some(c) => c.inbox.len(), .None => 0 }
+}
+
+/// Tells the broker what became of a message. `false` if it has taken the message back already.
+pub fn Session.settle(mut s: Session, t: Ticket, how: Verdict, mut out: std.bytes.Bytes) -> bool {
+    if t.epoch != s.epoch || !s.connected { return false }
+    let ours = false
+    let channel: u16 = 0
+    let _ = s.consumers.modify(t.consumer) { mut c =>
+        ours = c.unsettled.remove(t.tag) is .Some(_)
+        channel = c.channel
+    }
+    if !ours { return false }
+    match how {
+        .Ack => write_method(mut out, channel, ACK, settle(t.tag, 0)),
+        .Requeue => write_method(mut out, channel, NACK, settle(t.tag, 2)),
+        .Reject => write_method(mut out, channel, NACK, settle(t.tag, 0)),
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Ack, Requeue, Reject }
+
+// What the broker sends.
+
+/// Deals with one frame. Returns the reason if it ends the connection.
+pub fn Session.arrived(mut s: Session, move frame: Frame, mut out: std.bytes.Bytes) -> Option<Error> fails { ProtocolError } {
+    match frame {
+        .Heartbeat => return .None,
+        .Header { channel, size, message } => {
+            if closing(s, channel) { return .None }
+            let .Some(p) = s.partial.get_view(channel) else { fail .BadFrame }
+            if !(p.size is .None) { fail .BadFrame }
+            // Nobody can give back more than we sent.
+            if !(p.returned is .None) && size > s.stored { fail .BadLength }
+            if size > s.max_message && p.returned is .None {
+                // If the connection ended here, the message would come again on the next one.
+                let key = s.channels.lookup(channel) ?? 0
+                s.cancel(key, mut out)
+                s.events.push(.Ended { consumer: key, why: Refusal { code: 311, text: "a message of $size bytes is over max_message" } })
+                return .None
+            }
+            let _ = s.partial.modify(channel) { mut x =>
+                let (exchange, key) = (x.message.exchange.clone(), x.message.key.clone())
+                x.message = message.clone()
+                x.message.exchange = exchange
+                x.message.key = key
+                x.size = .Some(size)
+            }
+            whole(mut s, channel)?
+        }
+        .Body { channel, bytes } => {
+            if closing(s, channel) { return .None }
+            let .Some(p) = s.partial.get_view(channel) else { fail .BadFrame }
+            let .Some(size) = p.size else { fail .BadFrame }
+            if p.message.body.len() + bytes.len() > size { fail .BadLength }
+            let _ = s.partial.modify(channel) { mut x => x.message.body.append_cloned(bytes) }
+            whole(mut s, channel)?
+        }
+        .Method { channel, method } => {
+            if channel == 0 { return control(mut s, method)? }
+            if s.partial.contains(channel) { fail .BadFrame }
+            if method is .ChannelFlow(on) {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(if on { 1 } else { 0 })
+                write_method(mut out, channel, CHANNEL_FLOW_OK, b)
+                if channel == PUBLISHER { s.paused = !on }
+                s.pump(mut out)
+                return .None
+            }
+            if method is .ChannelClose(_) { write_method(mut out, channel, CHANNEL_CLOSE_OK, []) }
+            if channel == PUBLISHER { return for_publisher(mut s, method, mut out)? }
+            if channel == REQUESTS { return for_requests(mut s, method, mut out)? }
+            return for_consumer(mut s, channel, method, mut out)?
+        }
+    }
+    .None
+}
+
+priv fn control(mut s: Session, method: Method) -> Option<Error> fails { ProtocolError } {
+    match method {
+        .Close(why) => .Some(.Refused(why.clone())),
+        .Reply { id: 0x000A_0033, .. } => .Some(.Conn(.Closed)),
+        .Blocked(why) => {
+            s.events.push(.Blocked(.Some(why.clone())))
+            .None
+        }
+        .Reply { id: 0x000A_003D, .. } => {
+            s.events.push(.Blocked(.None))
+            .None
+        }
+        _ => fail .BadMethod,
+    }
+}
+
+priv fn for_publisher(mut s: Session, method: Method, mut out: std.bytes.Bytes) -> Option<Error> fails { ProtocolError } {
+    match method {
+        .Reply { id, .. } => {
+            if s.publisher == .Opening && id == CHANNEL_OPEN_OK {
+                s.publisher = .Setting
+                write_method(mut out, PUBLISHER, SELECT, [0u8])
+            } else if s.publisher == .Setting && id == SELECT_OK {
+                s.publisher = .Ready
+            } else {
+                fail .BadMethod
+            }
+        }
+        .Ack { tag, multiple } => confirm(mut s, tag, multiple, true)?,
+        .Nack { tag, multiple } => confirm(mut s, tag, multiple, false)?,
+        .Return { refusal, exchange, key } => {
+            let message = Message { exchange: exchange.clone(), key: key.clone(), body: [] }
+            s.partial.insert(PUBLISHER, Partial { message, returned: .Some(refusal.clone()), tag: 0, redelivered: false })
+        }
+        .ChannelClose(why) => {
+            // With nothing on its way we can't have caused it, and trying again would go on for ever.
+            if s.tags.is_empty() { return .Some(.Refused(why.clone())) }
+            if s.tags.len() == 1 {
+                let number = s.tags.lookup(s.low_tag) ?? { fail .BadMethod }
+                finish(mut s, number, .Some(.Refused(why.clone())))
+            } else {
+                s.suspect = s.cursor - 1
+            }
+            restart_publisher(mut s, mut out)
+        }
+        _ => fail .BadMethod,
+    }
+    s.pump(mut out)
+    .None
+}
+
+priv fn for_requests(mut s: Session, method: Method, mut out: std.bytes.Bytes) -> Option<Error> fails { ProtocolError } {
+    match method {
+        .Reply { id, messages, consumers } => {
+            if s.requests == .Opening && id == CHANNEL_OPEN_OK {
+                s.requests = .Ready
+            } else if s.asking && id == s.asks[0].method + 1 {
+                conclude(mut s, .Ok(Counts { messages, consumers }), mut out)?
+            } else {
+                fail .BadMethod
+            }
+        }
+        .ChannelClose(why) => {
+            if !s.asking { return .Some(.Refused(why.clone())) }
+            // An exclusive queue of ours still belongs to the connection we lost, as long as the
+            // broker hasn't noticed. Try again later.
+            if s.asks[0].number == 0 && why.code == 405 { return .Some(.Refused(why.clone())) }
+            s.requests = .Opening
+            open_channel(mut out, REQUESTS)
+            conclude(mut s, .Err(why.clone()), mut out)?
+        }
+        _ => fail .BadMethod,
+    }
+    next_ask(mut s, mut out)
+    .None
+}
+
+priv fn for_consumer(mut s: Session, channel: u16, method: Method, mut out: std.bytes.Bytes) -> Option<Error> fails { ProtocolError } {
+    let .Some(key) = s.channels.lookup(channel) else { fail .BadFrame }
+    if key == 0 {
+        // Ours is closing. Whatever else comes was sent before the broker knew.
+        if method is .Reply { id, .. } && id == CHANNEL_CLOSE_OK { let _ = s.channels.remove(channel) }
+        return .None
+    }
+    let .Some(c) = s.consumers.get_view(key) else { fail .BadFrame }
+    let (stage, prefetch, exclusive, proven, unsettled) = (c.stage, c.prefetch, c.exclusive, c.proven, c.unsettled.len())
+    match method {
+        .Reply { id, .. } => {
+            let next: Stage = if stage == .Opening && id == CHANNEL_OPEN_OK {
+                write_method(mut out, channel, QOS, prefetch_of(prefetch))
+                .Setting
+            } else if stage == .Setting && id == QOS_OK {
+                write_method(mut out, channel, CONSUME, c.arguments)
+                .Starting
+            } else if stage == .Starting && id == CONSUME_OK {
+                s.events.push(.Started { consumer: key })
+                .Ready
+            } else {
+                fail .BadMethod
+            }
+            let _ = s.consumers.modify(key) { mut x =>
+                x.stage = next
+                if next == .Ready { x.proven = true }
+            }
+        }
+        .Deliver { tag, redelivered, exchange, key: routing } => {
+            if stage != .Ready { fail .BadMethod }
+            if unsettled >= prefetch.to_u64() { fail .TooMany }
+            let message = Message { exchange: exchange.clone(), key: routing.clone(), body: [] }
+            s.partial.insert(channel, Partial { message, returned: .None, tag, redelivered })
+        }
+        .Cancel => {
+            s.cancel(key, mut out)
+            s.events.push(.Ended { consumer: key, why: Refusal { code: 0, text: "the broker ended this consumer" } })
+        }
+        .ChannelClose(why) => {
+            // As with exclusive queues: we may only be in our own way.
+            if proven && stage != .Ready && (why.code == 405 || (why.code == 403 && exclusive)) { return .Some(.Refused(why.clone())) }
+            let _ = s.consumers.remove(key)
+            let _ = s.channels.remove(channel)
+            s.events.push(.Ended { consumer: key, why: why.clone() })
+        }
+        _ => fail .BadMethod,
+    }
+    .None
+}
+
+/// Passes a message on once all of it is there.
+priv fn whole(mut s: Session, channel: u16) fails { ProtocolError } {
+    let .Some(p) = s.partial.get_view(channel) else { return }
+    if p.message.body.len() != (p.size ?? std.u64.MAX) { return }
+    let .Some(done) = s.partial.remove(channel) else { return }
+    if done.returned is .Some(why) {
+        give_back(mut s, done, why)
+        return
+    }
+    let consumer = s.channels.lookup(channel) ?? { fail .BadFrame }
+    let ticket = Ticket { consumer, tag: done.tag, epoch: s.epoch }
+    let _ = s.consumers.modify(consumer) { mut c =>
+        c.unsettled.insert(done.tag, true)
+        c.inbox.push_back(Delivery { message: done.message.clone(), redelivered: done.redelivered, ticket })
+    }
+    s.events.push(.Arrived { consumer })
+}
+
+priv fn closing(s: Session, channel: u16) -> bool { s.channels.lookup(channel) == .Some(0) }
+
+// Connections.
+
+pub fn Session.lose(mut s: Session) {
+    s.connected = false
+    s.publisher = .Shut
+    s.requests = .Shut
+    s.asking = false
+    s.restoring = 0
+    s.asks.retain({ a => a.number != 0 })
+    s.channels = Map.new()
+    s.partial = Map.new()
+    s.tags = Map.new()
+    s.consumers.for_each_mut { _key, mut c =>
+        c.stage = .Shut
+        c.channel = 0
+        // The broker delivers all of these again.
+        c.inbox = std.VecDeque.new()
+        c.unsettled = Map.new()
+    }
+}
+
+/// Starts on a new connection: first what we had declared, then everything else.
+pub fn Session.join(mut s: Session, limits: Limits, mut out: std.bytes.Bytes) {
+    s.connected = true
+    s.epoch += 1
+    s.limits = limits
+    let first: Vec<Ask> = []
+    for r in s.topology { first.push(Ask { number: 0, method: r.method, arguments: r.arguments.clone(), change: r.change.clone() }) }
+    s.restoring = first.len()
+    for a in s.asks { first.push(Ask { number: a.number, method: a.method, arguments: a.arguments.clone(), change: a.change.clone() }) }
+    s.asks = first
+    s.requests = .Opening
+    open_channel(mut out, REQUESTS)
+    if s.restoring == 0 { start_work(mut s, mut out) }
+}
+
+priv fn start_work(mut s: Session, mut out: std.bytes.Bytes) {
+    restart_publisher(mut s, mut out)
+    let keys: Vec<u64> = []
+    s.consumers.for_each { key, _c => keys.push(key) }
+    for key in keys { start_consumer(mut s, key, mut out) }
+}
+
+priv fn open_channel(mut out: std.bytes.Bytes, channel: u16) { write_method(mut out, channel, CHANNEL_OPEN, [0u8]) }
