@@ -83,7 +83,7 @@ priv fn serve(
             .Ok(.Established { session, .. }) => break session,
             .Ok(.NeedMore { hs: next }) => {
                 if !more(fd, mut rx) {
-                    tls.ServerHandshake.abort(move next)
+                    let _ = tls.ServerHandshake.abort(move next)
                     std.sys.Net.close_quiet(move fd)
                     return
                 }

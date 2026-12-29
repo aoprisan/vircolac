@@ -102,7 +102,14 @@ blood pkg add github:aoprisan/vircolac@v0.1.0 --path core --name vircolac --caps
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
 ```
 
-For TLS, also:
+For TLS, add a second grant, because Blood's `tls` package needs file access, and then the package:
+
+```
+grants: [
+    Grant { via: ["vircolac", "schedule"], caps: [.Clock] }
+    Grant { via: ["vircolac.tls", "tls"], caps: [.Fs] }
+]
+```
 
 ```sh
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
