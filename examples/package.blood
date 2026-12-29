@@ -1,4 +1,4 @@
-/// Programs to run by hand against a real server. No test or CI job runs them.
+/// Programs to run by hand against a real server. CI runs the two self-checks.
 Package {
     name: "vircolac.examples"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
