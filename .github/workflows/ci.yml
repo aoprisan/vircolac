@@ -65,10 +65,13 @@ jobs:
       - name: Download Kafka
         if: steps.kafka.outputs.cache-hit != 'true'
         run: |
-          # Apache's archive sometimes stalls. Each attempt goes on where the last one stopped.
-          for _ in 1 2 3 4; do
-            curl -fsSL -C - --connect-timeout 20 --max-time 120 -o "$RUNNER_TEMP/kafka.tgz" "https://archive.apache.org/dist/kafka/$KAFKA_VERSION/kafka_2.13-$KAFKA_VERSION.tgz" && exit 0
-            sleep 5
+          # The archive has every version, but is often slow. The first address has only current ones.
+          # Each attempt goes on where the last one stopped.
+          for _ in 1 2 3; do
+            for from in https://downloads.apache.org https://archive.apache.org/dist; do
+              curl -fsSL -C - --connect-timeout 20 --max-time 120 -o "$RUNNER_TEMP/kafka.tgz" "$from/kafka/$KAFKA_VERSION/kafka_2.13-$KAFKA_VERSION.tgz" && exit 0
+              sleep 5
+            done
           done
           exit 1
       - name: Against Kafka
