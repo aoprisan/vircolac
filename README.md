@@ -85,3 +85,7 @@ just selfcheck  # needs nats-server on localhost:4222
 5. Kafka
 
 Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
+
+## Licence
+
+[MIT](LICENSE)
