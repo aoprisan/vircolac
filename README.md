@@ -119,15 +119,17 @@ blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --c
 
 ## Working on it
 
+CI runs all of this on every push, `selfcheck` against a real NATS server included.
+
 ```sh
-just          # check, test, lint; needs no server
+just          # check, test, lint; needs no server. The first run takes about two minutes
 just sim      # only the tests in virtual time
 just selfcheck  # needs nats-server on localhost:4222
 ```
 
 ## Roadmap
 
-1. MQTT 3.1.1 and 5
+1. MQTT 3.1.1 and 5. Until then there is [skeyti](https://github.com/aoprisan/skeyti), a client of its own for both
 2. AMQP 0-9-1
 3. Kafka
 

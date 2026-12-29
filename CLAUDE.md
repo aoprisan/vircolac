@@ -8,6 +8,7 @@ Message-broker clients for the Blood language: one repository, one package per p
 - Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
 - After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
 - Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).
+- CI (`.github/workflows/ci.yml`) does the same on every push, and runs `selfcheck` against a real NATS server. It pins Blood by version and checksum: change both together with `workspace.blood`.
 
 ## Design rules
 
