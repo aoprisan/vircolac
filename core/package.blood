@@ -3,5 +3,6 @@ Package {
     name: "vircolac"
     version: "0.1.0"
     caps: [.Clock, .Net, .Random, .Scheduler]
+    deps: [Dep { name: "schedule", source: .Blood, caps: [.Clock] }]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

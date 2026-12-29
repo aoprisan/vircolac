@@ -29,7 +29,10 @@ Message-broker clients for the Blood language: one repository, one package per p
 - A `linear struct` can't be shared with a `fork`, even when all its fields can. Leave `linear` off and let its linear fields enforce the clean-up.
 - `Channel.recv` fails at once in a cancelled scope while the channel is still open. A loop that waits on one must stop on failure, or it spins.
 - The VM stops a test after 64 MiB of allocations, and idle polling uses them up. Keep simulated waits under a second.
-- Don't run two `blood build`s of this workspace at the same time: one is refused as superseded.
+- A closure as the last expression of a `loop` in a function that returns a value is refused as a type mismatch. Bind it: `let _ = m.with { .. }`.
+- Core NATS ignores a second `SUB` with a known number, checked on 2.10.22. Subscribing again relies on it.
+- Every dependency of core that needs a capability costs each user a `Grant` line. Recheck the README's install steps from an outside project after adding one.
+- Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 
 ## Where things stand
 

@@ -1,0 +1,574 @@
+/// Losing servers, and coming back. The fake server serves one connection per `Script`.
+namespace vircolac.nats
+
+/// Waits until the client has come back `n` times, for at most about half a second.
+priv fn returned(c: Client, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _i in 0u64..100 {
+        if c.reconnects() >= n { return true }
+        if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { return false }
+    }
+    false
+}
+
+/// Long enough for the client to notice a lost connection, and too short to come back.
+priv fn blink() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(5)) ?? () }
+
+/// A first delay so long that the client stays down for the whole test.
+const DOWN: vircolac.Reconnect = vircolac.Reconnect { first: std.time.Duration { ns: 3_600_000_000_000 }, most: std.time.Duration { ns: 3_600_000_000_000 } }
+
+const HALF: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+test "sim: comes back, subscribes again and sends what waited" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish(QUIT, b"")?
+                blink()
+                c.publish("a", b"late")?
+                let m = s.next_within(HALF)?
+                assert m is .Some(_)
+                if m is .Some(got) { assert got.payload == b"late" }
+                assert c.reconnects() == 1 && c.status() is .Connected && c.stopped() is .None
+            }
+            settle()
+        }
+        let ops = heard(f)
+        let again: u64 = 0
+        for i in 1..ops.len() { if ops[i] is .Connect { .. } { again = i } }
+        assert ops[again + 1] == .Ping
+        assert ops[again + 2] == .Subscribe { filter: "a", queue: .None, sid: 1 }
+        assert ops[again + 3] is .Publish { .. }
+    }
+}
+
+test "sim: after a reconnect only the rest of a counted subscription is asked for" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.unsubscribe_after(s, 3)
+                c.publish("a", b"1")?
+                assert s.next_within(HALF)? is .Some(_)
+                c.publish(QUIT, b"")?
+                assert returned(c, 1)
+                for _i in 0u64..3 { c.publish("a", b"x")? }
+                assert s.next_within(HALF)? is .Some(_)
+                assert s.next_within(HALF)? is .Some(_)
+                assert s.next_within(HALF)? is .None
+            }
+            settle()
+        }
+        let ops = heard(f)
+        let rest = false
+        for op in ops { if op == (.Unsubscribe { sid: 1, after: .Some(2) }) { rest = true } }
+        assert rest
+    }
+}
+
+test "sim: an ended subscription stays ended after a reconnect" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                c.unsubscribe(move s)
+                c.publish(QUIT, b"")?
+                assert returned(c, 1)
+            }
+            settle()
+        }
+        let subs: u64 = 0
+        for op in heard(f) { if op is .Subscribe { .. } { subs += 1 } }
+        assert subs == 1
+    }
+}
+
+test "sim: a request made while down is answered later" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("svc", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                scope {
+                    let answering = fork { echo(c, s) }
+                    defer std.tasks.Task.cancel(move answering)
+                    assert asks(c, "one")
+                    c.publish(QUIT, b"")?
+                    blink()
+                    assert asks(c, "two")
+                }
+                assert c.reconnects() == 1
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: gives up after the last attempt and says why" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script { reject: "go away" }, Script { reject: "go away" }]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { reconnect: vircolac.Reconnect { first: std.time.millis(10), attempts: 2 } })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish(QUIT, b"")?
+                assert s.next() is .None
+                assert c.stopped() == .Some(.Rejected("go away"))
+                assert c.status() is .Stopped { .. }
+                assert (try c.publish("a", b"")) == .Err(.Rejected("go away"))
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a server that keeps hanging up uses up the attempts" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script { after_connect: "WHAT\r\n" }, Script { after_connect: "WHAT\r\n" }, Script { after_connect: "WHAT\r\n" }, Script { after_connect: "WHAT\r\n" }]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { reconnect: vircolac.Reconnect { first: std.time.millis(1), attempts: 3 } })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                assert c.last_error() is .None
+                for _i in 0u64..100 { if c.stopped() is .None { blink() } }
+                assert c.stopped() == .Some(.Protocol(.UnknownOp))
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: closing while down does not wait" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        let from = std.sys.Clock.now()
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { reconnect: DOWN })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(QUIT, b"")?
+                blink()
+                assert c.status() is .Reconnecting { why: .Conn(.Closed) }
+                c.publish("a", b"never sent")?
+            }
+            settle()
+        }
+        assert std.sys.Clock.now() - from < 500_000_000
+    }
+}
+
+test "sim: notices a server that went silent" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { keep_alive: vircolac.KeepAlive { every: std.time.millis(20) }, reconnect: vircolac.Reconnect { first: std.time.millis(10) } })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                assert c.reconnects() == 0
+                std.tasks.sleep(std.time.millis(100))?
+                assert c.reconnects() == 0
+                c.publish(HUSH, b"")?
+                assert returned(c, 1)
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: flush proves that the server has it all" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                for _i in 0u64..20 { c.publish("a", b"x")? }
+                c.flush(HALF)?
+                let n: u64 = 0
+                for op in heard(f) { if op is .Publish { .. } { n += 1 } }
+                assert n == 20
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: several flushes at once all return" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let ok = scope {
+                    let one = fork { (try c.flush(HALF)).is_ok() }
+                    let two = fork { (try c.flush(HALF)).is_ok() }
+                    let a = std.tasks.Task.join_ok(move one)
+                    let b = std.tasks.Task.join_ok(move two)
+                    a && b
+                }
+                assert ok
+                c.flush(HALF)?
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: flush fails when the connection breaks first" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(QUIT, b"")?
+                assert (try c.flush(HALF)) == .Err(.Conn(.Closed))
+                assert returned(c, 1)
+                c.flush(HALF)?
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: flush times out on a silent server" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(HUSH, b"")?
+                assert (try c.flush(std.time.millis(50))) == .Err(.Conn(.Timeout))
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: flush while down waits for the next connection" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(QUIT, b"")?
+                blink()
+                c.publish("a", b"late")?
+                c.flush(HALF)?
+                assert c.reconnects() == 1
+            }
+            settle()
+        }
+        let sent = false
+        for op in heard(f) { if op is .Publish { subject: "a", .. } { sent = true } }
+        assert sent
+    }
+}
+
+test "sim: closing ends a flush that waits while down" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { reconnect: DOWN })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(QUIT, b"")?
+                blink()
+                scope {
+                    let waiting = fork { (try c.flush(HALF)) is .Err(.Conn(.Closed)) }
+                    blink()
+                    stop(c, .Conn(.Closed))
+                    assert std.tasks.Task.join_ok(move waiting)
+                }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: drain keeps what has arrived and still lets readers answer" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                for _i in 0u64..3 { c.publish("a", b"x")? }
+                c.drain(HALF)?
+                c.publish("a", b"after")?
+                c.publish("answer", b"")?
+                c.flush(HALF)?
+                for _i in 0u64..3 {
+                    let m = s.next()
+                    assert m is .Some(_)
+                    if m is .Some(got) { assert got.payload == b"x" }
+                }
+                assert s.next() is .None
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a failed drain ends the subscriptions too" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish(HUSH, b"")?
+                assert (try c.drain(std.time.millis(50))) == .Err(.Conn(.Timeout))
+                assert s.next() is .None
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: leaves a server that is shutting down without losing anything" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        let g = fake_open_at(4223)?
+        defer fake_close(move g)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let other = fork { serve(g, Script {}) }
+            defer std.tasks.Task.cancel(move other)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish("a", b"0")?
+                c.publish(DUCK, b"")?
+                for i in 1u64..20 {
+                    c.publish("a", std.bytes.of_str("$i"))?
+                    if i % 4 == 0 { std.tasks.sleep(std.time.millis(2))? }
+                }
+                assert returned(c, 1)
+                c.flush(HALF)?
+                assert c.server() == "127.0.0.1:4223"
+                for i in 0u64..20 {
+                    let m = s.next_within(HALF)?
+                    assert m is .Some(_)
+                    if m is .Some(got) { assert got.payload == std.bytes.of_str("$i") }
+                }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: stays when it may not use servers it was told about" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { discover: false })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(DUCK, b"")?
+                settle()
+                c.flush(HALF)?
+                assert c.reconnects() == 0 && c.server() == "127.0.0.1:4222"
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: tries every server it was given" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open("nats://127.0.0.1:4999,nats://127.0.0.1", Options { reconnect: vircolac.Reconnect { first: std.time.millis(10) } })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                assert c.server() == "127.0.0.1:4222"
+                c.publish(QUIT, b"")?
+                assert returned(c, 1)
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a flush that meets the move to another server still succeeds" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        let g = fake_open_at(4223)?
+        defer fake_close(move g)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let other = fork { serve(g, Script {}) }
+            defer std.tasks.Task.cancel(move other)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish(DUCK, b"")?
+                let ok = scope {
+                    let one = fork { flush_often(c) }
+                    std.tasks.sleep(std.time.millis(1)) ?? ()
+                    let two = fork { flush_often(c) }
+                    let a = std.tasks.Task.join_ok(move one)
+                    let b = std.tasks.Task.join_ok(move two)
+                    a && b
+                }
+                assert ok && c.reconnects() == 1
+            }
+        }
+    }
+}
+
+priv fn flush_often(c: Client) -> bool {
+    for _i in 0u64..20 { if (try c.flush(HALF)) is .Err(_) { return false } }
+    true
+}
+
+test "sim: a drain while down does not subscribe again" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve_each(f, [Script {}, Script {}]) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish(QUIT, b"")?
+                blink()
+                c.drain(HALF)?
+                assert c.reconnects() == 1 && s.next() is .None
+            }
+            settle()
+        }
+        let subs: u64 = 0
+        for op in heard(f) { if op is .Subscribe { .. } { subs += 1 } }
+        assert subs == 1
+    }
+}

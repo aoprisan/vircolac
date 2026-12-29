@@ -1,0 +1,97 @@
+namespace vircolac
+
+/// When to try again after losing a server.
+@derive(Copy)
+pub struct Reconnect {
+    /// The first delay is random, from none up to this. The bound doubles with every failure.
+    pub first: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+    /// Delays never grow beyond this.
+    pub most: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// Attempts in a row before giving up. `0` never reconnects.
+    pub attempts: u64 = 60
+}
+
+/// The delays of one `Reconnect`. They are random so that clients which lost the same server
+/// don't all come back at the same moment.
+pub struct Backoff {
+    priv driver: schedule.Driver
+    priv rng: std.rand.Rng
+}
+
+pub fn Backoff.new(policy: Reconnect, seed: u64) -> Backoff {
+    let first = std.num.max(policy.first.ns, 0).to_u64()
+    let most = std.num.max(policy.most.ns, 0).to_u64()
+    let plan = (try grow(first, most, policy.attempts)).ok() ?? schedule.never()
+    Backoff { driver: plan.start_at(0), rng: std.rand.seeded(seed) }
+}
+
+priv fn grow(first: u64, most: u64, attempts: u64) -> schedule.Schedule fails { schedule.Error } {
+    if attempts == 0 { return schedule.never() }
+    schedule.exponential(first).capped(most)?.jittered(.Full)?.with_recurs(attempts)?
+}
+
+/// How long to wait before the next attempt, or `.None` once they are used up.
+pub fn Backoff.next(mut b: Backoff) -> Option<std.time.Duration> {
+    match b.driver.step(0, b.rng.next(), .None) {
+        .Continue { delay_ns, .. } => .Some(std.time.Duration { ns: std.num.min(delay_ns, std.i64.MAX.to_u64()).to_i64() }),
+        .Done => .None,
+    }
+}
+
+/// Starts over. Call it once a connection has proved useful, not as soon as it opens: a server
+/// that accepts and then hangs up would otherwise be tried for ever.
+pub fn Backoff.reset(mut b: Backoff) { b.driver.reset_at(0) }
+
+/// The servers to take turns with: those the user named, and those a server told us about.
+pub struct Servers {
+    priv named: Vec<Endpoint>
+    priv learned: Vec<Endpoint>
+    priv current: Endpoint
+}
+
+/// Servers a peer can make us remember.
+const MOST_LEARNED: u64 = 256
+
+/// Parses a list of URLs separated by commas. A comma inside a password has to be written `%2C`.
+pub fn Servers.parse(urls: str, scheme: Scheme) -> Servers fails { ConnError } {
+    let named: Vec<Endpoint> = []
+    for url in urls.split(",") { named.push(Endpoint.parse(url.trim(), scheme)?) }
+    let current = named[0].clone()
+    Servers { named, learned: [], current }
+}
+
+pub fn Servers.current(s: Servers) -> Endpoint { s.current.clone() }
+
+pub fn Servers.count(s: Servers) -> u64 { s.named.len() + s.learned.len() }
+
+/// Moves on to the server after the current one, and back to the first after the last.
+pub fn Servers.next(mut s: Servers) -> Endpoint {
+    let all = s.named.clone()
+    for e in s.learned { all.push(e.clone()) }
+    let at: u64 = 0
+    for i in 0..all.len() {
+        if same_place(all[i], s.current) { at = i + 1 }
+    }
+    s.current = all[at % all.len()].clone()
+    s.current.clone()
+}
+
+/// Replaces what was learned before. Addresses that don't parse are ignored.
+///
+/// The new ones take over the credentials and the TLS setting of the current server, so that a
+/// peer can't make us send a password in the clear.
+pub fn Servers.learn(mut s: Servers, urls: Vec<str>, scheme: Scheme) {
+    let found: Vec<Endpoint> = []
+    for url in urls {
+        if found.len() == MOST_LEARNED { break }
+        let .Some(e) = (try Endpoint.parse(url, scheme)).ok() else { continue }
+        let known = false
+        for n in s.named { if same_place(n, e) { known = true } }
+        for f in found { if same_place(f, e) { known = true } }
+        if known { continue }
+        found.push(Endpoint { host: e.host.clone(), port: e.port, tls: s.current.tls || e.tls, userinfo: s.current.userinfo.clone() })
+    }
+    s.learned = found
+}
+
+priv fn same_place(a: Endpoint, b: Endpoint) -> bool { a.host == b.host && a.port == b.port }

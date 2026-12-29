@@ -318,7 +318,7 @@ test "sim: a cut connection ends subscriptions and publishing" {
         scope {
             let server = fork { serve(f, Script { cut: true }) }
             defer std.tasks.Task.cancel(move server)
-            let c = Client.open(URL, Options {})?
+            let c = Client.open(URL, Options { reconnect: vircolac.Reconnect { attempts: 0 } })?
             defer Client.release(move c)
             scope {
                 let io = fork { c.run() }
@@ -366,7 +366,7 @@ test "sim: garbage from the server ends the connection" {
         scope {
             let server = fork { serve(f, Script { after_connect: "WHAT\r\n" }) }
             defer std.tasks.Task.cancel(move server)
-            let c = Client.open(URL, Options {})?
+            let c = Client.open(URL, Options { reconnect: vircolac.Reconnect { attempts: 0 } })?
             defer Client.release(move c)
             scope {
                 let io = fork { c.run() }

@@ -4,8 +4,8 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 
 | Package | What it is | State |
 |---|---|---|
-| `vircolac` (`core/`) | Endpoints, the byte transport, framing | In use by `vircolac.nats` |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply |
+| `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by `vircolac.nats` |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
 The packages share plumbing, not an interface: each client keeps its protocol's own API.
@@ -52,16 +52,33 @@ pub fn main() -> u8 {
 
 `client.run()` moves the bytes, so fork it once and close the client before its `scope` ends. After that, any number of tasks can use the client.
 
-- `publish` queues a message and waits only when `Options.max_pending` bytes are queued already. Success means it was queued, not that the server has it.
-- `next` answers `.None` when the subscription or the connection has ended; `client.stopped()` says why.
+- `publish` queues a message and waits only when `Options.max_pending` bytes are queued already. Success means it was queued, not that the server has it: `client.flush(limit)` waits until it does.
+- `next` answers `.None` when the subscription has ended or the client has stopped for good; `client.stopped()` says why.
+- For an orderly end: `drain`, wait for the tasks that read, `flush`, then `close`. `close` alone sends what is queued, but doesn't confirm it.
 - A subscription holds `SubscribeOptions.capacity` messages. If its reader falls further behind, new ones are dropped and counted in `client.dropped(sub)`.
 - `client.request(subject, payload, limit)` waits for one reply. It fails with `.NoResponders` at once when nobody is listening, and with `.Conn(.Timeout)` after `limit`. `client.respond(request, payload)` answers one.
 - To read a subscription in another task, subscribe first and `fork` in a `scope` inside, so that the subscription outlives the task.
 - Credentials go in the URL (`nats://user:password@host`, `nats://token@host`) or in `Options.auth`.
 
+### When a server goes away
+
+The client connects to the next server and subscribes again, with random, growing delays (`Options.reconnect`). It takes turns between the URLs you gave, separated by commas, and the servers the cluster announces (`Options.discover`). It gives up after 60 failures in a row and then stops; `attempts: 0` stops at once.
+
+- Publishes made meanwhile are queued, up to `max_pending`.
+- **Messages on their way when a connection breaks are lost**, in both directions, as in every core NATS client. `client.reconnects()` changes when that may have happened, and a `flush` fails if the connection breaks while it waits.
+- A server that announces its shutdown is left in good order: the client first makes sure that it has everything.
+- A server that stops answering is given up after about six minutes. `Options.keep_alive` makes that shorter.
+- `client.status()` tells whether it is connected, reconnecting or stopped, and why.
+
 ## Adding it to a project
 
-Add core first, then the protocol. In that order Blood asks for no extra `Grant`:
+Core uses Blood's own `schedule` package, which needs the clock. Allow that in your `package.blood`:
+
+```
+grants: [Grant { via: ["vircolac", "schedule"], caps: [.Clock] }]
+```
+
+Then add core first and the protocol after it. In the other order Blood asks for more grants:
 
 ```sh
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
@@ -80,7 +97,7 @@ just selfcheck  # needs nats-server on localhost:4222
 
 ## Roadmap
 
-1. NATS: reconnecting, `flush` and `drain`, a checked model of the connection states
+1. NATS: a checked model of the connection states
 2. A TLS transport in a package of its own
 3. MQTT 3.1.1 and 5
 4. AMQP 0-9-1

@@ -170,7 +170,7 @@ test "sim: a request ends when the connection does" {
         scope {
             let server = fork { serve(f, Script { cut: true }) }
             defer std.tasks.Task.cancel(move server)
-            let c = Client.open(URL, Options {})?
+            let c = Client.open(URL, Options { reconnect: vircolac.Reconnect { attempts: 0 } })?
             defer Client.release(move c)
             scope {
                 let io = fork { c.run() }

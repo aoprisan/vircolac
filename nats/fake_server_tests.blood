@@ -16,6 +16,13 @@ priv bundle Sim = {
 
 const URL: str = "nats://127.0.0.1"
 
+/// Publishing to one of these makes the fake server misbehave on cue.
+const QUIT: str = "test.quit"
+/// From here on it reads, but never says a word.
+const HUSH: str = "test.hush"
+/// It announces that it is shutting down, and that port 4223 can take over.
+const DUCK: str = "test.duck"
+
 /// How the fake server behaves. The defaults are a healthy server.
 priv struct Script {
     max_payload: u64 = 1024
@@ -44,6 +51,11 @@ priv struct FakeSub {
     left: Option<u64>
 }
 
+/// Serves one connection after the other, each by its own script.
+priv fn serve_each(f: Fake, scripts: Vec<Script>) needs { std.sys.Net, std.tasks.Tasks } {
+    for script in scripts { serve(f, script) }
+}
+
 priv fn serve(f: Fake, script: Script) needs { std.sys.Net, std.tasks.Tasks } {
     let fd = loop {
         match move (try std.sys.Net.accept_nonblocking(f.listener)) {
@@ -67,6 +79,7 @@ priv fn serve_one(
     let frames = vircolac.FrameBuffer.new()
     let subs: Vec<FakeSub> = []
     let greeted = false
+    let hushed = script.mute
     loop {
         let raw = std.bytes.Bytes.new()
         let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch {
@@ -89,19 +102,30 @@ priv fn serve_one(
                     }
                 }
                 .Ping => {
-                    if script.mute { continue }
+                    if hushed { continue }
                     out.push_str("PONG\r\n")
                     if !greeted { out.push_str(script.after_connect) }
                     greeted = true
                 }
                 .Pong => {}
-                .Subscribe { filter, queue: _, sid } => subs.push(FakeSub { sid, filter: filter.clone(), left: .None }),
+                .Subscribe { filter, queue: _, sid } => {
+                    // Like the real one, it ignores a number it knows.
+                    let known = false
+                    for s in subs { if s.sid == sid { known = true } }
+                    if !known { subs.push(FakeSub { sid, filter: filter.clone(), left: .None }) }
+                }
                 .Unsubscribe { sid, after } => {
                     for s in mut subs {
                         if s.sid == sid { s.left = .Some(after ?? 0) }
                     }
                 }
                 .Publish { subject, reply, headers, payload } => {
+                    if hushed { continue }
+                    if subject == QUIT { return }
+                    if subject == HUSH { hushed = true }
+                    if subject == DUCK {
+                        out.push_str("INFO {\"max_payload\":1024,\"headers\":true,\"ldm\":true,\"connect_urls\":[\"127.0.0.1:4223\"]}\r\n")
+                    }
                     let m = Message { subject: subject.clone(), reply: reply.clone(), headers: headers.clone(), status: .None, payload: payload.clone() }
                     for s in mut subs {
                         if s.left == .Some(0) || !filter_matches(s.filter, m.subject) { continue }
@@ -152,8 +176,10 @@ priv struct Fake {
     log: std.sync.Mutex<Log>
 }
 
-priv fn fake_open() -> Fake needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(4222), std.sys.ListenOptions {})?
+priv fn fake_open() -> Fake needs { std.sys.Net } fails { std.sys.IoError } { fake_open_at(4222)? }
+
+priv fn fake_open_at(port: vircolac.Port) -> Fake needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     Fake { listener, log: std.sync.Mutex.new(Log { ops: [] }) }
 }
 

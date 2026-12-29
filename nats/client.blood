@@ -1,15 +1,21 @@
 namespace vircolac.nats
 
-/// A live connection, shared by the caller, a reader task and a writer task.
+/// A connection that survives its servers, shared by the caller and the tasks that `run` starts.
+///
+/// When a server goes away, the client connects to the next one and subscribes again. Meanwhile
+/// publishes wait in a queue. What was on its way when the connection broke is lost, in either
+/// direction: `flush` tells what arrived, and `reconnects` whether something may be missing.
 ///
 /// Every method takes the client by reference, so several tasks can share it.
 pub struct Client {
-    priv fd: std.os.Fd
     priv options: Options
     /// Replies to this client's requests arrive under this subject.
     priv inbox: str
-    /// Holds what the handshake read ahead, until the reader takes it.
-    priv frames: std.sync.Mutex<vircolac.FrameBuffer>
+    /// The connection `open` made, until `run` takes it.
+    priv first: std.sync.Mutex<Option<Connection>>
+    priv servers: std.sync.Mutex<vircolac.Servers>
+    /// Makes the delays between attempts to reconnect differ from client to client.
+    priv seed: u64
     priv info: std.sync.Mutex<Info>
     priv out: std.sync.Mutex<Outbox>
     priv subs: std.sync.Mutex<Registry>
@@ -17,19 +23,53 @@ pub struct Client {
     priv work: std.sync.Channel<()>
     /// Rings when a waiting publisher may find room again.
     priv room: std.sync.Channel<()>
-    priv written: std.sync.WaitFlag
+    /// Never carries anything. Closed when the client stops, which ends the wait to reconnect.
+    priv halt: std.sync.Channel<()>
+    priv finished: std.sync.WaitFlag
 }
 
-/// Bytes waiting for the writer task.
-priv struct Outbox {
+pub enum Status {
+    Connected
+    /// Publishes are queued and subscriptions are quiet until a server answers.
+    Reconnecting { why: Error }
+    /// It won't come back.
+    Stopped { why: Error }
+}
+
+/// What waits for the writer task, and what the connection owes and is owed.
+priv linear struct Outbox {
     bytes: std.bytes.Bytes
     waiting: u64
+    /// Answers owed to the server's pings.
+    pongs: u64
+    /// Whether to send a ping after `bytes`.
+    ping: bool
+    heart: vircolac.Heartbeat
+    flushes: Vec<Flush>
+    /// Set while moving away from a server that is shutting down: the ping whose answer proves
+    /// that it has everything we sent. Nothing but answers goes out after that ping.
+    leaving: Option<u64>
+    /// Whether this connection has carried anything since the handshake.
+    proved: bool
+    /// Why there is no connection at the moment.
+    down: Option<Error>
+    reconnects: u64
     /// Why the client stopped, once it has.
     stopped: Option<Error>
     last_error: Option<str>
 }
 
+/// Someone waiting for the answer to a ping.
+priv linear struct Flush {
+    ping: u64
+    sink: std.sync.Sink<()>
+}
+
 priv linear struct Slot {
+    filter: str
+    queue: Option<str>
+    /// Set by `drain`: the server was told to send no more.
+    ending: bool
     sink: std.sync.Sink<Message>
     delivered: u64
     dropped: u64
@@ -47,7 +87,7 @@ priv linear struct Registry {
     stopped: bool
 }
 
-/// Messages for one subscription. Give it back with `Client.unsubscribe`.
+/// Messages for one subscription. It lives on across reconnects. Give it back with `Client.unsubscribe`.
 pub struct Subscription {
     pub sid: Sid
     priv inbox: std.sync.Channel<Message>
@@ -65,7 +105,8 @@ pub struct PublishOptions {
     pub headers: Headers = Headers { pairs: [] }
 }
 
-/// Connects and finishes the handshake. Nothing is sent or received after that until `run` runs:
+/// Connects to the first server that answers. `urls` is one URL, or several separated by commas.
+/// Nothing more is sent or received until `run` runs:
 ///
 /// ```
 /// let client = vircolac.nats.Client.open("nats://localhost", vircolac.nats.Options {})?
@@ -76,61 +117,124 @@ pub struct PublishOptions {
 ///     client.publish("greet", b"hello")?
 /// }
 /// ```
-pub fn Client.open(url: str, options: Options) -> Client needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let servers = vircolac.Servers.parse(urls, SCHEME) catch { e => fail .Conn(e) }
     let inbox = new_inbox()?
-    let Connection { fd, frames, info } = Connection.open(url, options)?
+    let seed = random_seed()?
+    let first = open_any(mut servers, options)?
+    if options.discover { servers.learn(first.info.connect_urls, SCHEME) }
+    let info = first.info.clone()
     Client {
-        fd
         options: options.clone()
         inbox
-        frames: std.sync.Mutex.new(frames)
+        first: std.sync.Mutex.new(.Some(move first))
+        servers: std.sync.Mutex.new(servers)
+        seed
         info: std.sync.Mutex.new(info)
-        out: std.sync.Mutex.new(Outbox { bytes: std.bytes.Bytes.new(), waiting: 0, stopped: .None, last_error: .None })
+        out: std.sync.Mutex.new(Outbox {
+            bytes: std.bytes.Bytes.new()
+            waiting: 0
+            pongs: 0
+            ping: false
+            heart: vircolac.Heartbeat.new()
+            flushes: []
+            leaving: .None
+            proved: false
+            down: .None
+            reconnects: 0
+            stopped: .None
+            last_error: .None
+        })
         subs: std.sync.Mutex.new(Registry { slots: std.SlotMap.new(), keys: Map.new(), last: 0, requests: std.SlotMap.new(), inbox_sid: 0, stopped: false })
         work: std.sync.Channel.new(1)
         room: std.sync.Channel.new(1)
-        written: std.sync.WaitFlag.new()
+        halt: std.sync.Channel.new(1)
+        finished: std.sync.WaitFlag.new()
     }
 }
 
-/// Moves bytes both ways until the client is closed or the connection ends. Fork it once.
-pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks } {
-    scope {
-        let reader = fork { read_loop(c) }
-        write_loop(c)
-        // If the caller cancelled us, nobody has told the subscriptions yet.
-        stop(c, .Conn(.Cancelled))
-        std.tasks.Task.cancel(move reader)
+/// Tries every server once and reports the last failure.
+priv fn open_any(mut servers: vircolac.Servers, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let left = servers.count()
+    let to = servers.current()
+    loop {
+        match move (try Connection.open_to(to, options)) {
+            .Ok(found) => return found,
+            .Err(e) => {
+                left -= 1
+                if left == 0 { fail e }
+            }
+        }
+        to = servers.next()
     }
+}
+
+/// Moves bytes both ways and reconnects when it has to, until the client is closed or runs out of
+/// attempts. Fork it once.
+pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks } {
+    let delays = vircolac.Backoff.new(c.options.reconnect, c.seed)
+    let next = c.first.with { mut f => std.mem.replace(mut f, .None) }
+    loop {
+        match move next {
+            .Some(conn) => {
+                let why = session(c, move conn)
+                if went_down(c, why) { delays.reset() }
+            }
+            .None => break,
+        }
+        next = come_back(c, mut delays)
+    }
+    // If the caller cancelled us, nobody has told the subscriptions yet.
+    stop(c, .Conn(.Cancelled))
+    c.finished.notify_all()
 }
 
 /// Sends what is still queued, for at most `close_timeout`, and ends `run`. Subscriptions end too.
-/// The bytes are handed to the operating system: this doesn't confirm that the server got them.
+///
+/// The bytes are handed to the operating system: this doesn't confirm that the server got them, and
+/// while the client is reconnecting they are dropped. Call `flush` first if they matter.
 pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
     stop(c, .Conn(.Closed))
-    let _ = c.written.wait_timeout(std.num.max(c.options.close_timeout.ns, 0).to_u64())
+    let up = c.out.with { mut o => o.down is .None }
+    if up { let _ = c.finished.wait_timeout(std.num.max(c.options.close_timeout.ns, 0).to_u64()) }
     std.tasks.Task.cancel(move io)
 }
 
-/// Closes the socket and frees everything. Call it after `close`.
+/// Frees everything. Call it after `close`.
 pub fn Client.release(move c: Client) needs { vircolac.Transport } {
-    let Client { fd, options: _, inbox: _, frames, info, out, subs, work, room, written } = move c
-    vircolac.Transport.close(move fd)
-    let _ = std.sync.Mutex.into_inner(move frames)
+    let Client { options: _, inbox: _, first, servers, seed: _, info, out, subs, work, room, halt, finished } = move c
+    if std.sync.Mutex.into_inner(move first) is .Some(conn) { Connection.close(move conn) }
+    let _ = std.sync.Mutex.into_inner(move servers)
     let _ = std.sync.Mutex.into_inner(move info)
-    let _ = std.sync.Mutex.into_inner(move out)
+    let Outbox { flushes, .. } = std.sync.Mutex.into_inner(move out)
+    end_flushes(move flushes)
     let Registry { slots, requests, .. } = std.sync.Mutex.into_inner(move subs)
     std.Vec.drain_with(std.SlotMap.into_values(move requests)) { move sink => std.sync.Sink.release(move sink) }
     std.Vec.drain_with(std.SlotMap.into_values(move slots)) { move slot => end_slot(move slot) }
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move room)
-    std.sync.WaitFlag.close(move written)
+    std.sync.Channel.release(move halt)
+    std.sync.WaitFlag.close(move finished)
 }
 
 /// What the server last said about itself.
 pub fn Client.info(c: Client) -> Info { c.info.with { mut i => i.clone() } }
 
-/// Why the connection ended, or `.None` while it is up.
+pub fn Client.status(c: Client) -> Status {
+    c.out.with { mut o =>
+        if o.stopped is .Some(why) { return .Stopped { why: why.clone() } }
+        if o.down is .Some(why) { return .Reconnecting { why: why.clone() } }
+        .Connected
+    }
+}
+
+/// The server in use, or the one tried last, as `host:port`.
+pub fn Client.server(c: Client) -> str { c.servers.with { mut s => s.current().text() } }
+
+/// How often the client has come back. If this changed, messages from around that time may be lost.
+pub fn Client.reconnects(c: Client) -> u64 { c.out.with { mut o => o.reconnects } }
+
+/// Why the client stopped, or `.None` while it is connected or still trying.
 pub fn Client.stopped(c: Client) -> Option<Error> { c.out.with { mut o => o.stopped.clone() } }
 
 /// The last complaint from the server, such as a permissions violation. It may not end the connection.
@@ -186,7 +290,7 @@ pub fn Client.subscribe(c: Client, filter: str, options: SubscribeOptions) -> Su
         if r.stopped {
             inbox.close()
         } else {
-            let slot = Slot { sink: inbox.sink(), delivered: 0, dropped: 0, after: .None }
+            let slot = Slot { filter: filter.clone(), queue: options.queue.clone(), ending: false, sink: inbox.sink(), delivered: 0, dropped: 0, after: .None }
             r.keys.insert(number, r.slots.insert(move slot))
         }
     }
@@ -225,6 +329,58 @@ pub fn Client.unsubscribe_after(c: Client, s: Subscription, count: MaxMessages) 
     }
 }
 
+/// Waits until the server has handled everything this client sent before the call.
+///
+/// Fails with `.Conn(.Closed)` if the connection breaks meanwhile, as nobody knows then what
+/// arrived. While the client is reconnecting it waits for the next connection. It can't vouch for
+/// messages from before an earlier break: compare `reconnects` if you need to know.
+pub fn Client.flush(c: Client, limit: std.time.Duration) fails { Error } {
+    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move done)
+    let stopped = c.out.with { mut o =>
+        if o.stopped is .Some(_) { return o.stopped.clone() }
+        // The writer sends one ping after all it has, whoever asked for it.
+        o.flushes.push(Flush { ping: o.heart.sent() + 1, sink: done.sink() })
+        o.ping = true
+        ring(c.work)
+        .None
+    }
+    if stopped is .Some(why) { fail why.clone() }
+    match done.recv_timeout(std.num.max(limit.ns, 0).to_u64()) {
+        .Ok(_) => {}
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Closed),
+    }
+}
+
+/// Ends all subscriptions without losing a message that the server already sent. `next` still
+/// returns what has arrived, then `.None`. Publishing goes on, so that readers can answer.
+///
+/// For an orderly end: `drain`, wait for the tasks that read, `flush`, then `close`.
+/// If it fails, the subscriptions have ended all the same, but messages may be missing.
+pub fn Client.drain(c: Client, limit: std.time.Duration) fails { Error } {
+    let ending = c.subs.with { mut r =>
+        let lines = std.bytes.Bytes.new()
+        let sids = r.keys.keys()
+        for number in sids {
+            let sid = Sid.check(number) ?? { continue }
+            let _ = change_slot(mut r, sid) { mut slot => slot.ending = true }
+            write_unsubscribe(mut lines, sid, .None)
+        }
+        send_control(c, lines)
+        sids
+    }
+    // The answer comes after the last message, on the same connection.
+    let flushed = try c.flush(limit)
+    c.subs.with { mut r =>
+        for number in ending {
+            let sid = Sid.check(number) ?? { continue }
+            let _ = drop_slot(mut r, sid)
+        }
+    }
+    if flushed is .Err(e) { fail e.clone() }
+}
+
 /// How many messages this subscription lost because its reader was too slow.
 pub fn Client.dropped(c: Client, s: Subscription) -> u64 {
     c.subs.with { mut r =>
@@ -234,7 +390,7 @@ pub fn Client.dropped(c: Client, s: Subscription) -> u64 {
     }
 }
 
-/// The next message, waiting for one. `.None` once the subscription or the connection has ended,
+/// The next message, waiting for one. `.None` once the subscription or the client has ended,
 /// or when the calling task is cancelled.
 pub fn Subscription.next(s: Subscription) -> Option<Message> { (try s.inbox.recv()).ok() }
 
@@ -247,29 +403,183 @@ pub fn Subscription.next_within(s: Subscription, limit: std.time.Duration) -> Op
 
 // The tasks.
 
-priv fn read_loop(c: Client) needs { vircolac.Transport, std.tasks.Tasks } {
-    let frames = c.frames.with { mut f => std.mem.replace(mut f, vircolac.FrameBuffer.new()) }
-    let why = try {
-        loop {
-            match move read_op(c.fd, mut frames, c.options.limits)? {
-                .Deliver { sid, message } => deliver_to(c, sid, message),
-                .Ping => {
-                    let line = std.bytes.Bytes.new()
-                    write_pong(mut line)
-                    send_control(c, line)
-                }
-                .Info(newer) => c.info.with { mut i => i = newer },
-                .Err(text) => c.out.with { mut o => o.last_error = .Some(text) },
-                .Pong | .Ok => {}
+/// Uses one connection until it ends, and says why it did.
+priv fn session(c: Client, move conn: Connection) -> Error needs { vircolac.Transport, std.tasks.Tasks } {
+    let Connection { fd, frames, info: _ } = move conn
+    let ahead = std.sync.Mutex.new(frames)
+    // Room for all three, so that none of them ever waits to report.
+    let over: std.sync.Channel<Error> = std.sync.Channel.new(3)
+    ring(c.work)
+    let why = scope {
+        let reader = fork { read_loop(c, fd, ahead, over) }
+        let writer = fork { write_loop(c, fd, over) }
+        let pulse = fork { ping_loop(c, over) }
+        let first: Error = (try over.recv()).ok() ?? .Conn(.Cancelled)
+        std.tasks.Task.cancel(move reader)
+        std.tasks.Task.cancel(move writer)
+        std.tasks.Task.cancel(move pulse)
+        first
+    }
+    let _ = std.sync.Mutex.into_inner(move ahead)
+    std.sync.Channel.release(move over)
+    vircolac.Transport.close(move fd)
+    why
+}
+
+/// Clears what belonged to the lost connection. Returns whether that connection had been useful.
+priv fn went_down(c: Client, why: Error) -> bool {
+    c.out.with { mut o =>
+        o.down = .Some(why.clone())
+        let moved = o.leaving is .Some(n) && o.heart.answered() >= n
+        let waiting = std.mem.replace(mut o.flushes, [])
+        if moved {
+            // Nothing was lost, and these pings were never sent: the next connection sends them.
+            std.Vec.drain_with(move waiting) { move f =>
+                let Flush { sink, .. } = move f
+                o.flushes.push(Flush { ping: 1, sink })
+            }
+        } else {
+            end_flushes(move waiting)
+        }
+        o.ping = !o.flushes.is_empty()
+        o.pongs = 0
+        o.heart = vircolac.Heartbeat.new()
+        o.leaving = .None
+        std.mem.replace(mut o.proved, false)
+    }
+}
+
+/// The next connection, or `.None` when the client has stopped, is cancelled or gives up.
+priv fn come_back(c: Client, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks } {
+    loop {
+        if c.stopped() is .Some(_) { return .None }
+        let .Some(wait) = delays.next() else {
+            stop(c, c.out.with { mut o => o.down.clone() } ?? .Conn(.Closed))
+            return .None
+        }
+        // Anything but a timeout means that the client stopped or this task was cancelled.
+        if !(c.halt.recv_timeout(wait.ns.to_u64()) is .Err(.Timeout)) { return .None }
+        let to = c.servers.with { mut s => s.next() }
+        let failed = match move (try Connection.open_to(to, c.options)) {
+            .Ok(conn) => {
+                came_up(c, conn.info)
+                return .Some(move conn)
+            }
+            .Err(e) => e,
+        }
+        if failed == .Conn(.Cancelled) { return .None }
+        let _ = c.out.with { mut o => o.down = .Some(failed.clone()) }
+    }
+}
+
+/// Subscribes again, ahead of whatever waited in the outbox.
+priv fn came_up(c: Client, info: Info) {
+    take_info(c, info)
+    c.subs.with { mut r =>
+        let lines = std.bytes.Bytes.new()
+        if r.inbox_sid != 0 { lines.push_str("SUB ${c.inbox}.* ${r.inbox_sid}\r\n") }
+        for number in r.keys.keys() {
+            let sid = Sid.check(number) ?? { continue }
+            let _ = change_slot(mut r, sid) { mut slot => subscribe_again(mut lines, sid, slot) }
+        }
+        // The outbox can repeat some of these lines. The server ignores a second SUB of a number.
+        c.out.with { mut o =>
+            lines.push_bytes(o.bytes)
+            o.bytes = lines.clone()
+            o.down = .None
+            o.reconnects += 1
+        }
+    }
+}
+
+priv fn subscribe_again(mut lines: std.bytes.Bytes, sid: Sid, slot: Slot) {
+    if slot.ending { return }
+    // It was valid the first time.
+    write_subscribe(mut lines, slot.filter, slot.queue, sid) catch { Invalid.Subject | Invalid.Queue | Invalid.Reply | Invalid.Header => return }
+    if slot.after is .Some(n) && n > slot.delivered {
+        if MaxMessages.check(n - slot.delivered) is .Some(left) { write_unsubscribe(mut lines, sid, .Some(left)) }
+    }
+}
+
+priv fn take_info(c: Client, info: Info) {
+    c.info.with { mut i => i = info.clone() }
+    if c.options.discover { c.servers.with { mut s => s.learn(info.connect_urls, SCHEME) } }
+    let others = c.servers.with { mut s => s.count() > 1 }
+    if info.lame_duck && others {
+        c.out.with { mut o =>
+            if o.leaving is .None {
+                o.leaving = .Some(o.heart.sent() + 1)
+                o.ping = true
+                ring(c.work)
             }
         }
+    }
+}
+
+priv fn read_loop(c: Client, fd: std.os.Fd, ahead: std.sync.Mutex<vircolac.FrameBuffer>, over: std.sync.Channel<Error>) needs { vircolac.Transport, std.tasks.Tasks } {
+    let frames = ahead.with { mut f => std.mem.replace(mut f, vircolac.FrameBuffer.new()) }
+    let complaint = ""
+    let why = try {
+        loop {
+            match move read_op(fd, mut frames, c.options.limits)? {
+                .Deliver { sid, message } => {
+                    c.out.with { mut o => o.proved = true }
+                    deliver_to(c, sid, message)
+                }
+                .Ping => c.out.with { mut o =>
+                    o.pongs += 1
+                    ring(c.work)
+                },
+                .Pong => if answered(c) { break },
+                .Info(newer) => take_info(c, newer),
+                .Err(text) => {
+                    c.out.with { mut o => o.last_error = .Some(text.clone()) }
+                    if !is_mild(text) { complaint = text }
+                }
+                .Ok => {}
+            }
+        }
+        Error.Conn(.Closed)
     } catch { e => e }
     // The server explains itself, then hangs up: the explanation is the better reason.
-    let explained: Option<str> = if why is .Conn(_) { c.last_error() } else { .None }
-    stop(c, match explained {
-        .Some(text) if !is_mild(text) => .Rejected(text.clone()),
-        _ => why.clone(),
-    })
+    let _ = over.try_send(if why is .Conn(_) && !complaint.is_empty() { .Rejected(complaint) } else { why })
+}
+
+/// Tells those who waited for this answer. Returns whether it was the last thing to wait for
+/// before moving to another server.
+priv fn answered(c: Client) -> bool {
+    c.out.with { mut o =>
+        o.proved = true
+        let n = o.heart.pong()
+        let waiting = std.mem.replace(mut o.flushes, [])
+        std.Vec.drain_with(move waiting) { move f =>
+            if f.ping <= n {
+                let Flush { sink, .. } = move f
+                let _ = sink.try_send(())
+                std.sync.Sink.release(move sink)
+            } else {
+                o.flushes.push(move f)
+            }
+        }
+        o.leaving is .Some(last) && n >= last
+    }
+}
+
+/// Notices a server that has gone silent without closing the connection.
+priv fn ping_loop(c: Client, over: std.sync.Channel<Error>) needs { std.tasks.Tasks } {
+    let every = std.time.Duration { ns: std.num.max(c.options.keep_alive.every.ns, 1_000_000) }
+    loop {
+        if (try std.tasks.sleep(every)) is .Err(_) { return }
+        let alive = c.out.with { mut o =>
+            o.ping = true
+            ring(c.work)
+            o.heart.tick(c.options.keep_alive.misses)
+        }
+        if !alive {
+            let _ = over.try_send(.Conn(.Timeout))
+            return
+        }
+    }
 }
 
 /// Complaints after which the server keeps the connection open.
@@ -297,31 +607,50 @@ priv fn deliver_to(c: Client, sid: Sid, move message: Message) {
     }
 }
 
-priv fn write_loop(c: Client) needs { vircolac.Transport, std.tasks.Tasks } {
+priv fn write_loop(c: Client, fd: std.os.Fd, over: std.sync.Channel<Error>) needs { vircolac.Transport, std.tasks.Tasks } {
     let more = true
     while more {
         // Once `work` is closed, one last look at the outbox catches what came before the close.
         more = (try c.work.recv()) is .Ok(_)
-        let batch = c.out.with { mut o =>
-            let taken = std.mem.replace(mut o.bytes, std.bytes.Bytes.new())
-            if o.waiting > 0 { ring(c.room) }
-            taken
-        }
-        write_all(c.fd, batch) catch {
+        let batch = c.out.with { mut o => next_batch(c, mut o) }
+        write_all(fd, batch) catch {
             e => {
-                stop(c, e)
-                break
+                let _ = over.try_send(e)
+                return
             }
         }
     }
-    c.written.notify_all()
+    let _ = over.try_send(.Conn(.Closed))
+}
+
+/// Takes what is due: answers first, then what is queued, then a ping.
+priv fn next_batch(c: Client, mut o: Outbox) -> std.bytes.Bytes {
+    let batch = std.bytes.Bytes.new()
+    for _i in 0..o.pongs { write_pong(mut batch) }
+    o.pongs = 0
+    // Once the client is closing, this is the last chance for what is queued.
+    if o.stopped is .None && o.leaving is .Some(n) && o.heart.sent() >= n { return batch }
+    let queued = std.mem.replace(mut o.bytes, std.bytes.Bytes.new())
+    if batch.is_empty() { batch = queued } else { batch.push_bytes(queued) }
+    if o.waiting > 0 { ring(c.room) }
+    if o.ping {
+        write_ping(mut batch)
+        let _ = o.heart.ping()
+        o.ping = false
+    }
+    batch
 }
 
 /// Marks the client as stopped and wakes everyone who waits on it. The first reason stays.
 priv fn stop(c: Client, why: Error) {
-    c.out.with { mut o => if o.stopped is .None { o.stopped = .Some(why.clone()) } }
+    c.out.with { mut o =>
+        if o.stopped is .None { o.stopped = .Some(why.clone()) }
+        // While connected, the last batch still goes out and its ping may be answered.
+        if !(o.down is .None) { end_flushes(std.mem.replace(mut o.flushes, [])) }
+    }
     c.work.close()
     c.room.close()
+    c.halt.close()
     c.subs.with { mut r =>
         r.stopped = true
         r.keys = Map.new()
@@ -361,6 +690,14 @@ priv fn drop_slot(mut r: Registry, sid: Sid) -> bool {
             true
         }
         .None => false,
+    }
+}
+
+/// Without its sink, a waiting `flush` finds its channel closed.
+priv fn end_flushes(move all: Vec<Flush>) {
+    std.Vec.drain_with(move all) { move f =>
+        let Flush { sink, .. } = move f
+        std.sync.Sink.release(move sink)
     }
 }
 

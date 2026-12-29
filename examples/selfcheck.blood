@@ -89,6 +89,17 @@ priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rando
         let _ = std.tasks.Task.join(move sender)
         assert n == COUNT && client.dropped(load) == 0
         std.sys.Stdio.eprintln("$n messages out and back in $ms ms, none lost: ok")
+
+        let last = client.subscribe("check.last", vircolac.nats.SubscribeOptions {})?
+        defer client.unsubscribe(move last)
+        for _i in 0u64..100 { client.publish("check.last", b"")? }
+        client.drain(limit)?
+        let kept: u64 = 0
+        while last.next() is .Some(_) { kept += 1 }
+        assert kept == 100
+        client.flush(limit)?
+        assert client.reconnects() == 0
+        std.sys.Stdio.eprintln("drain and flush: ok")
     }
 }
 

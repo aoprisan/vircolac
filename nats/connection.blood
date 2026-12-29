@@ -18,6 +18,11 @@ pub struct Options {
     /// `publish` waits once this many bytes are queued.
     pub max_pending: u64 = 8_388_608
     pub limits: Limits = Limits {}
+    /// How to come back after losing a server. Set `attempts: 0` to stop instead.
+    pub reconnect: vircolac.Reconnect = vircolac.Reconnect {}
+    pub keep_alive: vircolac.KeepAlive = vircolac.KeepAlive {}
+    /// Whether to also use the servers of the cluster that a server tells us about.
+    pub discover: bool = true
 }
 
 /// An open connection that has finished its handshake.
@@ -30,6 +35,10 @@ pub linear struct Connection {
 /// Connects and shakes hands: reads `INFO`, sends `CONNECT`, and waits until the server accepts it.
 pub fn Connection.open(url: str, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
     let to = vircolac.Endpoint.parse(url, SCHEME) catch { e => fail .Conn(e) }
+    Connection.open_to(to, options)?
+}
+
+pub fn Connection.open_to(to: vircolac.Endpoint, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
     let auth = auth_of(to.userinfo, options.auth)?
     let fd = vircolac.Transport.connect(to, options.connect_timeout) catch { e => fail .Conn(e) }
     let shaken: Result<(Info, vircolac.FrameBuffer), Error> = try {

@@ -1,0 +1,73 @@
+namespace vircolac
+
+const TEST_SCHEME: Scheme = Scheme { plain: "nats", tls: "tls", port: 4222 }
+
+test "delays grow up to a limit, then run out" {
+    verify.property(seed: 5, trials: 100) { mut t =>
+        let b = Backoff.new(Reconnect { first: std.time.millis(100), most: std.time.millis(1000), attempts: 6 }, t.draw<u64>())
+        let ok = true
+        for bound in [100i64, 200, 400, 800, 1000, 1000] {
+            let d = b.next()
+            if d is .Some(wait) { ok = ok && wait.ns >= 0 && wait.ns <= bound * 1_000_000 } else { ok = false }
+        }
+        ok && b.next() is .None
+    }
+}
+
+test "a reset starts the delays over" {
+    let b = Backoff.new(Reconnect { attempts: 1 }, 1)
+    assert b.next() is .Some(_)
+    assert b.next() is .None
+    b.reset()
+    assert b.next() is .Some(_)
+}
+
+test "zero attempts never reconnects, and odd durations do not trap" {
+    let never = Backoff.new(Reconnect { attempts: 0 }, 1)
+    assert never.next() is .None
+    let odd = Backoff.new(Reconnect { first: std.time.Duration { ns: -5 }, most: std.time.Duration { ns: -5 } }, 1)
+    assert odd.next() == .Some(std.time.Duration { ns: 0 })
+    let huge = Backoff.new(Reconnect { first: std.time.Duration { ns: std.i64.MAX }, most: std.time.Duration { ns: std.i64.MAX } }, 1)
+    for _i in 0u64..60 { assert huge.next() is .Some(_) }
+}
+
+test "servers take turns" {
+    let s = Servers.parse("nats://a, nats://b:1", TEST_SCHEME)?
+    assert s.current().text() == "a:4222"
+    assert s.next().text() == "b:1"
+    s.learn(["c:2", "b:1", "c:2", "not a url", ""], TEST_SCHEME)
+    assert s.count() == 3
+    assert s.next().text() == "c:2"
+    // The current server is forgotten: start again from the first.
+    s.learn([], TEST_SCHEME)
+    assert s.count() == 2
+    assert s.next().text() == "a:4222"
+    assert (try Servers.parse("nats://a,,b", TEST_SCHEME)) is .Err(.BadUrl { .. })
+}
+
+test "learned servers inherit credentials and never lose TLS" {
+    let s = Servers.parse("tls://me:pw@a", TEST_SCHEME)?
+    s.learn(["b:1", "nats://c:1"], TEST_SCHEME)
+    for _i in 0u64..2 {
+        let e = s.next()
+        assert e.tls && e.userinfo == "me:pw"
+    }
+}
+
+test "a heartbeat matches answers to pings" {
+    let h = Heartbeat {}
+    assert h.pong() == 0
+    assert h.ping() == 1 && h.ping() == 2
+    assert h.pong() == 1 && h.pong() == 2 && h.pong() == 2
+}
+
+test "a heartbeat gives up after the allowed misses" {
+    let h = Heartbeat {}
+    assert h.tick(2)
+    let _ = h.ping()
+    let _ = h.pong()
+    assert h.tick(2)
+    // From here on nothing is answered.
+    assert h.tick(2)
+    assert !h.tick(2)
+}

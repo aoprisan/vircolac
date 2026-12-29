@@ -1,0 +1,46 @@
+namespace vircolac
+
+/// When to ask a quiet server whether it is still there.
+@derive(Copy)
+pub struct KeepAlive {
+    pub every: std.time.Duration = std.time.Duration { ns: 120_000_000_000 }
+    /// Pings in a row that may go unanswered before the connection counts as lost.
+    pub misses: u64 = 2
+}
+
+/// Matches the pings of one connection with their answers, which carry no number but keep their order.
+@derive(Eq, Show)
+pub struct Heartbeat {
+    priv sent: u64 = 0
+    priv answered: u64 = 0
+    /// What `answered` was at the last tick, and `.None` before the first.
+    priv seen: Option<u64> = .None
+    priv missed: u64 = 0
+}
+
+pub fn Heartbeat.new() -> Heartbeat { Heartbeat {} }
+
+/// Notes a ping and returns its number, counted from 1.
+pub fn Heartbeat.ping(mut h: Heartbeat) -> u64 {
+    h.sent += 1
+    h.sent
+}
+
+/// Notes an answer and returns the number of the ping it answers. One nobody asked for is ignored.
+pub fn Heartbeat.pong(mut h: Heartbeat) -> u64 {
+    if h.answered < h.sent { h.answered += 1 }
+    h.answered
+}
+
+/// The number of the last ping that was answered.
+pub fn Heartbeat.answered(h: Heartbeat) -> u64 { h.answered }
+
+pub fn Heartbeat.sent(h: Heartbeat) -> u64 { h.sent }
+
+/// Call it every `KeepAlive.every`, and send a ping if it answers `true`. `false` means the server
+/// is gone. A ping that could not even be sent counts as unanswered too.
+pub fn Heartbeat.tick(mut h: Heartbeat, misses: u64) -> bool {
+    if h.seen == .Some(h.answered) { h.missed += 1 } else { h.missed = 0 }
+    h.seen = .Some(h.answered)
+    h.missed == 0 || h.missed < misses
+}
