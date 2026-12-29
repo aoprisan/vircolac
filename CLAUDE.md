@@ -4,7 +4,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 
 ## Ground rules for Blood
 
-- Blood is pre-alpha and changes every release. Don't write it from memory. The pin is in `workspace.blood`; the docs that match it are in `~/.blood/toolchains/v0.0.25/share/skill/` (`SKILL.md`, `references/`).
+- Blood is pre-alpha and changes every release. Don't write it from memory. The pin is in `workspace.blood`; the docs that match it are in `~/.blood/toolchains/v0.0.26/share/skill/` (`SKILL.md`, `references/`).
 - Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
 - After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
 - Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).
@@ -29,6 +29,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - A closure passed to a function that `needs { std.tasks.Tasks }` counts as parallel code and can't change its captures. That's why the client has `open`, `run` and `close` instead of a `with_client` callback. `@inline` on the function lifts this, which is enough for test helpers.
 - A `linear struct` can't be shared with a `fork`, even when all its fields can. Leave `linear` off and let its linear fields enforce the clean-up.
 - `Channel.recv` fails at once in a cancelled scope while the channel is still open. A loop that waits on one must stop on failure, or it spins.
+- `Task.cancel` ends every task of the scope, not only that one. Since 0.0.26 this also cuts off a request that a sibling has under way, so join whoever still has something to say before you cancel the others (`run` in `kafka/client.blood`).
 - The VM stops a test after 64 MiB of allocations, and idle polling uses them up. Keep simulated waits under a second.
 - A closure as the last expression of a `loop` in a function that returns a value is refused as a type mismatch. Bind it: `let _ = m.with { .. }`.
 - When `with_timeout` runs out, a wait on a channel inside it fails with `.Closed` like one that is over, and the timeout itself isn't always raised. Decide by `c.stopped()`, not by `.Closed`.
