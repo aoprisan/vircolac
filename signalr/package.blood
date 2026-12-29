@@ -2,7 +2,7 @@
 /// this package is fetched.
 Package {
     name: "vircolac.signalr"
-    version: "0.6.0"
+    version: "0.7.0"
     caps: [.Clock, .Net, .Random, .Scheduler]
     deps: [Dep { name: "vircolac", caps: [.Clock, .Net, .Random, .Scheduler] }]
     test_deps: [Dep { name: "verify", source: .Blood }]
