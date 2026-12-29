@@ -278,3 +278,36 @@ test "sim: a broker that breaks the rules is left" {
         }
     }
 }
+
+test "sim: comes back with new credentials, and says so" {
+    provide { Sim } {
+        let o = Options { client_id: "me", auth: .UserPassword { user: "u", password: "old" } }
+        let log = with_client<Error>([Script {}, Script {}], o) { c =>
+            c.login(.UserPassword { user: "u", password: "new" })
+            c.publish(QUIT, b"")?
+            assert c.wait_for_return()
+            assert c.reconnects() == 1
+        }?
+        let used: Vec<str> = []
+        for p in log { if p is .Connect { password, .. } { used.push(password.clone()) } }
+        assert used == ["old", "new"]
+    }
+}
+
+test "sim: a message can be acknowledged later" {
+    provide { Sim } {
+        let push = std.bytes.Bytes.new()
+        broker_publish(mut push, at("a", .AtLeastOnce), 7, .V5)
+        let _ = with_client<Error>([Script { greeting: std.bytes.Bytes.into_vec(move push) }], Options {}) { c =>
+            // The broker reports each acknowledgement it gets.
+            let _ = c.subscribe(ACKED, SubscribeOptions {}, HALF)?
+            let .Some(d) = c.next_delivery() else { assert false; return }
+            assert d.message.topic == "a"
+            assert (try c.next_within(std.time.millis(20))) is .Err(.Conn(.Timeout))
+            c.acknowledge(d)
+            assert c.next_within(HALF)? is .Some(Message { topic: "test/acked", .. })
+            c.acknowledge(d)
+            assert (try c.next_within(std.time.millis(20))) is .Err(.Conn(.Timeout))
+        }?
+    }
+}

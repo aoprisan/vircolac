@@ -1,6 +1,6 @@
 # vircolac
 
-Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `amqp` the AMQP 0-9-1 client, `kafka` the Kafka client, `tls` a TLS layer for any transport.
+Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `amqp` the AMQP 0-9-1 client, `kafka` the Kafka client, `iothub` a device client for Azure IoT Hub on top of `mqtt`, `tls` a TLS layer for any transport.
 
 ## Ground rules for Blood
 
@@ -51,6 +51,10 @@ Message-broker clients for the Blood language: one repository, one package per p
 - An answer about metadata only covers the topics that were asked for. What comes up meanwhile has to stay marked as stale.
 - `with_timeout` counts as parallel code: nothing outside may be changed in it, and what it uses can't be `linear`.
 - `std.sync.WaitFlag.wait_timeout` doesn't let other tasks run on the VM, so simulated tests can't see what a client does while `close` waits. To see values from a test on the VM, use `std.test.assert_eq_str`; `dbg` is refused there.
+- IoT Hub's classic address only speaks TLS 1.2 and Blood only 1.3, so devices need `HUB.device.azure-devices.net`. Blood's handshake doesn't negotiate P-384 either.
+- IoT Hub hangs up on what it doesn't like, and the MQTT client would send that again for ever. Refuse it before sending.
+- Microsoft's documentation is in the public repository `MicrosoftDocs/azure-docs`, under `articles/iot-hub`, when learn.microsoft.com is out of reach.
+- In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 
 ## Where things stand

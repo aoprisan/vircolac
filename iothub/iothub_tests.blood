@@ -1,0 +1,135 @@
+namespace vircolac.iothub
+
+const HOST: str = "hub.device.azure-devices.net"
+
+priv fn account(ids: str) -> Account fails { Error } {
+    Account.parse("HostName=$HOST;$ids;SharedAccessKey=c2VjcmV0IGtleSBvZiB0aGUgZGV2aWNl")?
+}
+
+test "a connection string says who the device is" {
+    let a = account("DeviceId=dev1;ModuleId=m1")?
+    assert a.host() == HOST && a.device() == "dev1" && a.module() == .Some("m1")
+    assert client_id(a) == "dev1/m1" && user_name(a) == "$HOST/dev1/m1/?api-version=2021-04-12"
+    assert user_name(account("DeviceId=dev1")?) == "$HOST/dev1/?api-version=2021-04-12"
+    for bad in [
+        "", "HostName", "HostName=h;DeviceId=d", "HostName=h;SharedAccessKey=YQ==", "DeviceId=d;SharedAccessKey=YQ==",
+        "HostName=h;DeviceId=d;SharedAccessKey=?", "HostName=h;DeviceId=d;SharedAccessKey=", "HostName=h/x;DeviceId=d;SharedAccessKey=YQ==",
+        "HostName=u@h;DeviceId=d;SharedAccessKey=YQ==", "HostName=h,i;DeviceId=d;SharedAccessKey=YQ==", "HostName=h;DeviceId=d/#;SharedAccessKey=YQ==",
+        "HostName=h;DeviceId=d;ModuleId=;SharedAccessKey=YQ==", "HostName=h;DeviceId=d;x509=true", "HostName=h;SharedAccessKeyName=device;DeviceId=d;SharedAccessKey=YQ==",
+    ] {
+        assert (try Account.parse(bad)) is .Err(.Invalid(.ConnectionString))
+    }
+}
+
+// Made with Microsoft's own code, azure-iot-device 2.14.0.
+test "tokens are those of Microsoft's client" {
+    let start = "SharedAccessSignature sr=$HOST%2Fdevices%2F"
+    assert token(account("DeviceId=dev1")?, 1_700_003_600) == "${start}dev1&sig=ooE4i6sApybPax77LhUe7DYGwnZumhivCHwhDR2dr9k%3D&se=1700003600"
+    assert token(account("DeviceId=a!b@c(1)=$$x")?, 1_700_003_600) == "${start}a%21b%40c%281%29%3D%24x&sig=PKbhYfBWbZJ2StRnDDr0nsMhZwZC7vnyvxHUWZgYg2A%3D&se=1700003600"
+    assert token(account("DeviceId=dev1;ModuleId=m1")?, 1_700_003_600) == "${start}dev1%2Fmodules%2Fm1&sig=4mFzvVANAQuZc%2F66uOIOz5iif5TDdqAjHpjq35w8zok%3D&se=1700003600"
+}
+
+test "properties are written like Microsoft's client does" {
+    let m = Message {
+        body: b"x"
+        id: .Some("m-1:x")
+        correlation: .Some("c=2")
+        user: .Some("jö")
+        content_type: .Some("application/json")
+        encoding: .Some("utf-8")
+        properties: [Property { name: "a b", value: "c&d=e/f+g#h" }, Property { name: "z", value: "!*'()~" }, Property { name: "ü" }]
+    }
+    assert telemetry_topic(account("DeviceId=dev1")?, m)? == "devices/dev1/messages/events/%24.mid=m-1%3Ax&%24.cid=c%3D2&%24.uid=j%C3%B6&%24.ct=application%2Fjson&%24.ce=utf-8&a%20b=c%26d%3De%2Ff%2Bg%23h&z=%21%2A%27%28%29~&%C3%BC="
+    assert telemetry_topic(account("DeviceId=dev1;ModuleId=m1")?, Message { body: [] })? == "devices/dev1/modules/m1/messages/events/"
+}
+
+priv fn named(name: str) -> Message { Message { body: [], properties: [Property { name: name.clone() }] } }
+
+test "what the hub would hang up for is refused" {
+    let a = account("DeviceId=dev1")?
+    for name in ["", "$$.mid", "$$x"] { assert (try telemetry_topic(a, named(name))) == .Err(.Invalid(.Property)) }
+    let twice = named("a")
+    twice.properties.push(Property { name: "a", value: "2" })
+    assert (try telemetry_topic(a, twice)) == .Err(.Invalid(.Property))
+    for id in ["", "ü", "a b", "x".repeat(129)] {
+        assert (try telemetry_topic(a, Message { body: [], id: .Some(id.clone()) })) == .Err(.Invalid(.Id))
+        assert (try telemetry_topic(a, Message { body: [], correlation: .Some(id.clone()) })) == .Err(.Invalid(.Id))
+    }
+    let large = Message { body: Vec.filled(262_140, 1u8), properties: [Property { name: "ab", value: "cd" }] }
+    assert (try telemetry_topic(a, large)) is .Ok(_)
+    large.user = .Some("x")
+    assert (try telemetry_topic(a, large)) == .Err(.TooLarge { size: 262_145, max: 262_144 })
+}
+
+test "topics of the hub" {
+    let a = account("DeviceId=dev1")?
+    let to = "devices/dev1/messages/devicebound/"
+    assert read_topic(a, "$to%24.mid=m1&prop1&prop2=&prop3=a%20string&p+4=1+1%2B&%24.cid=c&%24.uid=u&%24.ct=t&%24.ce=e") == .Some(.Message(Message {
+        body: []
+        id: .Some("m1")
+        correlation: .Some("c")
+        user: .Some("u")
+        content_type: .Some("t")
+        encoding: .Some("e")
+        properties: [Property { name: "prop1" }, Property { name: "prop2" }, Property { name: "prop3", value: "a string" }, Property { name: "p+4", value: "1+1+" }]
+    }))
+    assert read_topic(a, to) == .Some(.Message(Message { body: [] }))
+    assert read_topic(a, "$to?a=1") == .Some(.Message(Message { body: [], properties: [Property { name: "a", value: "1" }] }))
+    assert read_topic(a, "$$iothub/methods/POST/re%2Fboot/?$$rid=1f") == .Some(.Call { name: "re/boot", id: "1f" })
+    assert read_topic(a, "$$iothub/twin/res/204/?$$rid=x-1&$$version=6") == .Some(.Answer { id: "x-1", status: 204, version: .Some(6) })
+    assert read_topic(a, "$$iothub/twin/res/200/?$$rid=x-1") == .Some(.Answer { id: "x-1", status: 200, version: .None })
+    assert read_topic(a, "$$iothub/twin/PATCH/properties/desired/?$$version=8") == .Some(.Desired { version: 8 })
+    for bad in [
+        "", "x", "devices/dev2/messages/devicebound/", "devices/dev1/messages/devicebound", "$to%zz=1", "$to%FF",
+        "$$iothub/methods/POST/x", "$$iothub/methods/POST/x/", "$$iothub/methods/POST/x/?$$rid", "$$iothub/methods/POST/x/$$rid=1", "$$iothub/twin/res/", "$$iothub/twin/res/2x/?$$rid=1",
+        "$$iothub/twin/res/99999999999/?$$rid=1", "$$iothub/twin/PATCH/properties/desired/", "$$iothub/twin/PATCH/properties/desired/?$$version=-1",
+    ] {
+        assert read_topic(a, bad) is .None
+    }
+}
+
+test "what is sent can be read back, and nothing traps" {
+    verify.property(seed: 3, trials: 200) { mut t =>
+        let a = (try account("DeviceId=d")).ok() ?? { return false }
+        let m = Message { body: [] }
+        if t.draw<bool>() { m.user = .Some(t.draw<str>()) }
+        for i in 0..t.uint_span(0, 4) { m.properties.push(Property { name: "${i}${t.draw<str>()}", value: t.draw<str>() }) }
+        let topic = (try telemetry_topic(a, m)).ok() ?? { return false }
+        if topic.contains("+") || topic.contains("#") { return false }
+        let there = topic.replace("events", "devicebound")
+        // Any piece of a topic is read or refused.
+        let _ = read_topic(a, there.replace("%", ["", "%%", "&"][t.uint_span(0, 2)]))
+        let _ = read_topic(a, "$$iothub/twin/res/${t.draw<str>()}")
+        read_topic(a, there) == .Some(.Message(m))
+    }
+}
+
+priv fn change(version: u64) -> Change { Change { properties: .Null, version } }
+
+test "changes keep their order around the whole twin" {
+    let f = Follower {}
+    f.ask()
+    for v in [4u64, 5, 6] { assert !f.change(change(v)) }
+    // The document covers two of them.
+    assert f.whole(5) == [change(6)]
+    assert !f.change(change(6)) && f.change(change(7)) && f.change(change(9)) && !f.change(change(8))
+    // Asking again: what was held is older than the answer.
+    f.ask()
+    assert !f.change(change(10))
+    f.ask()
+    assert !f.change(change(12))
+    assert f.whole(11) == [change(12)]
+    // A twin that was made anew starts from the beginning.
+    f.ask()
+    assert !f.change(change(13))
+    f.ask()
+    assert f.whole(1).is_empty() && f.change(change(2))
+}
+
+test "a twin needs both halves" {
+    let .Some((twin, version)) = read_twin(b"{\"desired\":{\"a\":1,\"$version\":12},\"reported\":{\"$version\":1}}") else { return assert false }
+    assert version == 12 && twin.desired.get("a")?.as_u64() == .Some(1)
+    for bad in ["", "[]", "{}", "{\"desired\":{\"$$version\":1}}", "{\"desired\":{},\"reported\":{}}", "{\"desired\":1,\"reported\":{}}", "{\"desired\":{\"$$version\":\"1\"},\"reported\":{}}", "[".repeat(100_000)] {
+        assert read_twin(std.bytes.of_str(bad)) is .None
+    }
+}

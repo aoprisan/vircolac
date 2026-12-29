@@ -69,3 +69,13 @@ example-kafka-consume topic group:
 # Over TLS: `just kafka-selfcheck kafkas://HOST ca.pem`
 kafka-selfcheck *args:
     blood run vircolac.examples.kafka_selfcheck.main -- {{args}}
+
+# The rest needs an Azure IoT Hub. The device's connection string comes from the variable
+# IOTHUB_DEVICE_CONNECTION_STRING, and has to be the one of the device endpoint
+
+example-iothub-device:
+    blood run vircolac.examples.iothub_device.main
+
+# Use a device made for this: it sends 200 messages and reports a property
+iothub-selfcheck *args:
+    blood run vircolac.examples.iothub_selfcheck.main -- {{args}}

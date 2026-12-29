@@ -9,6 +9,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
+| `vircolac.iothub` (`iothub/`) | Device client for Azure IoT Hub, on top of `vircolac.mqtt` | Messages both ways, direct methods, device twin, reconnect. **Never tried on a real hub** |
 | `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
@@ -119,6 +120,8 @@ priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.s
 - `publish` and `send` queue a message, and wait only when `Options.max_pending` bytes are queued or unacknowledged. `send_confirmed` waits until the broker has the message; `flush` does that for all of them at once. Neither can tell what became of messages of `AtMostOnce`.
 - `close` doesn't wait for acknowledgements: `flush` first if they matter.
 - A slow reader loses messages of `AtMostOnce` beyond `Options.inbox`, counted in `client.dropped()`. The broker holds the others back, and may drop them when its own queue is full.
+- `next_delivery` leaves the acknowledgement to you: call `acknowledge` once the message is dealt with.
+- `login` changes the credentials for the next connection, for those that expire.
 - MQTT 3.1.1 has no way to refuse a message. A broker that doesn't want one drops it, and the client can't tell.
 - Set `client_id` and `resume: true` to pick up where the last run of the program left off, messages that came meanwhile included. Messages the program itself hadn't got rid of are not kept.
 
@@ -220,6 +223,46 @@ For a login, put the user and password into the URL or the options, and choose `
 
 Not supported: sending in transactions, the older group protocol, seeking, share groups, Kerberos and OAuth.
 
+## Azure IoT Hub quick start
+
+> **Never tried on a real hub.** It follows Microsoft's documentation, and agrees with Microsoft's own Python client about tokens and topics. It was run over TLS against a stand-in that is as strict as the documentation says a hub is.
+
+```blood
+priv fn run(connection_string: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.iothub.Error } {
+    let account = vircolac.iothub.Account.parse(connection_string)?
+    let device = vircolac.iothub.Device.open(account, vircolac.iothub.Options {})?
+    defer vircolac.iothub.Device.release(move device)
+    scope {
+        let io = fork { device.run() }
+        defer device.close(move io)
+
+        device.send_confirmed(vircolac.iothub.Message { body: b"21.5" }, std.time.seconds(10))?
+        while device.next() is .Some(event) {
+            match event {
+                .Message(m) => std.sys.Stdio.eprintln(std.text.from_utf8_lossy(m.body)),
+                .Call(call) => device.answer(call, 200, .Null)?,
+                .Twin(twin) => std.sys.Stdio.eprintln("wanted: ${twin.desired}"),
+                .Change(change) => std.sys.Stdio.eprintln("changed: ${change.properties}"),
+            }
+        }
+    }
+}
+```
+
+This always runs over TLS, so `main` needs the TLS layer: `examples/iothub_device.blood` is a whole program.
+
+- **Use the connection string of the device endpoint**, `HUB.device.azure-devices.net`. The portal and `az iot hub device-identity connection-string show --hostname-type device` give it. The classic address, `HUB.azure-devices.net`, only speaks TLS 1.2, which Blood doesn't.
+- The hub needs the classic connection profile, which is the usual one. The preview for MQTT 5 takes certificates only, and those aren't supported here.
+- `next` brings the whole twin first, and again after every reconnect, because the hub doesn't repeat changes that were missed. In between come the changes, in order and without gaps.
+- `report` changes the reported properties; `twin` looks at the whole twin again.
+- Messages are sent until the hub has them, so the back end may see one twice. `Message.id` helps to notice. The same goes for messages to the device.
+- **The hub ends the connection when a token expires**, every hour by default (`Options.token_life`). The client comes back with a fresh one, and nothing is lost.
+- The hub answers what it doesn't like by hanging up. So the client checks sizes, ids and property names itself, and fails before it sends.
+- On a hub of the basic tier, set `Options.listen` to `false`: it has no twin, calls or messages to devices.
+- Run one program per device. Two with the same identity push each other out, over and over.
+
+Not supported: certificates as a login, provisioning (DPS), uploading files, MQTT over WebSocket, inputs and outputs of IoT Edge modules, and the back end's side.
+
 ## Adding it to a project
 
 Core uses Blood's own `schedule` package, which needs the clock. Allow that in your `package.blood`:
@@ -238,7 +281,7 @@ blood pkg add github:aoprisan/vircolac@v0.2.1 --path amqp --name vircolac.amqp -
 blood pkg add github:aoprisan/vircolac@v0.2.1 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
 ```
 
-Take only the protocols you need.
+Take only the protocols you need. IoT Hub isn't in v0.2.1 yet; it needs `mqtt` before it, and `tls`.
 
 For TLS, add a second grant, because Blood's `tls` package needs file access, and then the package:
 
@@ -255,7 +298,7 @@ blood pkg add github:aoprisan/vircolac@v0.2.1 --path tls --name vircolac.tls --c
 
 ## Working on it
 
-CI runs all of this on every push, the self-checks included, against a real NATS server, Mosquitto, RabbitMQ and Kafka.
+CI runs this on every push, the self-checks included, against a real NATS server, Mosquitto, RabbitMQ and Kafka.
 
 ```sh
 just          # check, test, lint; needs no server. The first run takes about two minutes
@@ -264,6 +307,7 @@ just selfcheck  # needs nats-server on localhost:4222
 just mqtt-selfcheck  # needs an MQTT broker on localhost:1883
 just amqp-selfcheck  # needs RabbitMQ on localhost:5672
 just kafka-selfcheck  # needs Kafka 4.0 or later on localhost:9092
+just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STRING. Not part of CI
 ```
 
 ## Roadmap

@@ -1,0 +1,305 @@
+/// A small IoT Hub on the simulated network, for one device. It is as strict as Microsoft's
+/// documentation says the real one is: whatever isn't allowed ends the connection.
+namespace vircolac.iothub
+
+/// Virtual time on the VM. `std.sim.NetEnv` isn't used: its clock doesn't follow `with_timeout`.
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Dns.Memory,
+    std.sys.Random.Fixed,
+    std.tasks.Tasks.Deterministic,
+    std.tasks.SimClock,
+    vircolac.Transport.Tcp,
+}
+
+const URL: str = "mqtt://127.0.0.1"
+const HALF: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+// Messages with one of these bodies make the hub do something.
+
+/// It hangs up without an answer, once.
+const QUIT: str = "quit"
+/// It sends a message to the device.
+const MAIL: str = "mail"
+/// It calls the device.
+const CALL: str = "call"
+/// The back end changes a desired property.
+const WISH: str = "wish"
+/// It does so while the connection is down, once.
+const MISS: str = "miss"
+/// It does so when the twin is asked for next, just before answering.
+const RACE: str = "race"
+/// It loses the answer when the twin is asked for next, and the connection with it.
+const LOSE: str = "lose"
+/// It sends things that make no sense.
+const JUNK: str = "junk"
+
+/// What the hub knows, and what it has seen.
+priv struct World {
+    account: Account
+    wish: u64 = 1
+    version: u64 = 10
+    reported: Vec<str> = []
+    /// What it answers to reported properties.
+    status: u32 = 204
+    racing: bool = false
+    losing: bool = false
+    /// The back end changes something the moment the device comes back.
+    eager: bool = false
+    /// Refuses these topics.
+    basic: bool = false
+
+    passwords: Vec<str> = []
+    wills: Vec<(str, str)> = []
+    messages: Vec<(str, str)> = []
+    answers: Vec<(str, str)> = []
+    /// Subscriptions outlive a connection.
+    granted: Vec<str> = []
+    /// Messages to the device that it hasn't acknowledged.
+    mail: Vec<(u16, str)> = []
+    mails: u16 = 0
+    done: Vec<str> = []
+    /// Why it hung up on a device that broke a rule.
+    faults: Vec<str> = []
+}
+
+priv struct Hub {
+    listener: std.os.Fd
+    world: std.sync.Mutex<World>
+}
+
+priv struct Packet { kind: u8, flags: u8, body: Vec<u8> }
+
+priv fn packet(raw: [u8]) -> vircolac.Step<Packet> fails { std.Malformed } {
+    let length: u64 = 0
+    for i in 1u64..5 {
+        if i >= raw.len() { return .More }
+        length = length | (raw[i] & 127).to_u64() << (7 * (i - 1))
+        if raw[i] < 128 {
+            let end = i + 1 + length
+            if raw.len() < end { return .More }
+            return .Frame { value: Packet { kind: raw[0] >> 4, flags: raw[0] & 15, body: raw[i + 1..end].to_vec() }, used: end }
+        }
+    }
+    fail std.Malformed { at: 1 }
+}
+
+priv fn put(mut out: std.bytes.Bytes, first: u8, body: [u8]) {
+    out.push_byte(first)
+    let left = body.len()
+    loop {
+        let low = (left & 127).to_u8()
+        left = left >> 7
+        out.push_byte(if left > 0 { low | 128 } else { low })
+        if left == 0 { break }
+    }
+    out.push_bytes(body)
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte((s.len() >> 8).to_u8())
+    out.push_byte((s.len() & 255).to_u8())
+    out.push_bytes(std.bytes.of_str(s))
+}
+
+priv fn put_message(mut out: std.bytes.Bytes, topic: str, body: str, id: u16) {
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, topic)
+    if id > 0 {
+        b.push_byte((id >> 8).to_u8())
+        b.push_byte((id & 255).to_u8())
+    }
+    b.push_bytes(std.bytes.of_str(body))
+    put(mut out, if id > 0 { 0x32 } else { 0x30 }, b)
+}
+
+priv fn text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u16_be()?
+    .Some(std.text.from_utf8_lossy(r.take(n.to_u64())?))
+}
+
+priv fn serve(h: Hub) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } {
+    loop {
+        let fd = loop {
+            match move (try std.sys.Net.accept_nonblocking(h.listener)) {
+                .Ok(found) => break found,
+                .Err(_) => {}
+            }
+            if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+        }
+        let _done: Option<()> = try serve_one(h, fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn serve_one(h: Hub, fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.tasks.Cancelled, std.Malformed } {
+    let frames = vircolac.FrameBuffer.new()
+    let greeted = false
+    loop {
+        let raw = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.tasks.sleep(std.time.millis(1))?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { return }
+        frames.push(raw)
+        loop {
+            let found: Option<Packet> = frames.next<Packet, std.Malformed>({ b => packet(b)? })?
+            let .Some(p) = found else { break }
+            let out = std.bytes.Bytes.new()
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            let stays = h.world.with { mut w =>
+                if !greeted {
+                    let why = welcome(mut w, p, now, mut out) ?? "malformed CONNECT"
+                    if !why.is_empty() { w.faults.push(why.clone()) }
+                    return why.is_empty()
+                }
+                match react(mut w, p, mut out) {
+                    .None => { w.faults.push("malformed packet"); false }
+                    .Some(why) => {
+                        if !why.is_empty() && why != QUIT { w.faults.push(why.clone()) }
+                        why.is_empty()
+                    }
+                }
+            }
+            greeted = true
+            if !out.is_empty() { std.sys.Net.send(fd, out)? }
+            if !stays { return }
+        }
+    }
+}
+
+/// Checks a CONNECT. Returns what is wrong with it, or nothing.
+priv fn welcome(mut w: World, p: Packet, now: i64, mut out: std.bytes.Bytes) -> Option<str> {
+    let r = std.bytes.Reader.new(p.body)
+    if p.kind != 1 || text(mut r)? != "MQTT" || r.u8()? != 4 { return .Some("not MQTT 3.1.1") }
+    let flags = r.u8()?
+    if r.u16_be()? > 1177 { return .Some("keep-alive too long") }
+    if text(mut r)? != client_id(w.account) { return .Some("client id") }
+    if flags & 4 != 0 {
+        let topic = text(mut r)?
+        w.wills.push((topic, text(mut r)?))
+    }
+    if flags & 0xC0 != 0xC0 { return .Some("no credentials") }
+    let user = text(mut r)?
+    let password = text(mut r)?
+    w.passwords.push(password.clone())
+    let at = password.rfind("&se=") catch { std.NotFound { .. } => return .Some("token") }
+    let expires = (try std.num.parse_u64(password[at + 4..])).ok()?
+    if user != user_name(w.account) || password != token(w.account, expires) || expires.to_i64() <= now {
+        out.push_bytes(b"\x20\x02\x00\x05")
+        return .Some("not authorized")
+    }
+    let kept = flags & 2 == 0 && !w.granted.is_empty()
+    if flags & 2 != 0 { w.granted = [] }
+    out.push_bytes(if kept { b"\x20\x02\x01\x00" } else { b"\x20\x02\x00\x00" })
+    if kept && w.eager { wish(mut w, mut out) }
+    for (id, topic) in w.mail { put_message(mut out, topic, "again", id) }
+    .Some("")
+}
+
+/// Returns why it hangs up, or nothing.
+priv fn react(mut w: World, p: Packet, mut out: std.bytes.Bytes) -> Option<str> {
+    let r = std.bytes.Reader.new(p.body)
+    match p.kind {
+        3 => {
+            if p.flags & 7 != 2 { return .Some("quality of service, or retained") }
+            let topic = text(mut r)?
+            let id = r.u16_be()?
+            let body = std.text.from_utf8_lossy(r.take(r.remaining())?)
+            let why = published(mut w, topic, body, mut out)
+            if why.is_empty() || why == LOSE { out.push_bytes([0x40, 2, (id >> 8).to_u8(), (id & 255).to_u8()]) }
+            .Some(if why == LOSE { QUIT } else { why })
+        }
+        4 => {
+            let id = r.u16_be()?
+            w.mail.retain({ m => m.0 != id })
+            .Some("")
+        }
+        8 => {
+            let id = r.u16_be()?
+            let filter = text(mut r)?
+            let qos = r.u8()?
+            if !known_filter(w.account, filter) { return .Some("filter $filter") }
+            if !w.basic && !w.granted.contains(filter) { w.granted.push(filter) }
+            put(mut out, 0x90, [(id >> 8).to_u8(), (id & 255).to_u8(), if w.basic { 0x80 } else { std.num.min(qos, 1) }])
+            if w.granted.len() > 5 { .Some("too many subscriptions") } else { .Some("") }
+        }
+        12 => { out.push_bytes(b"\xD0\x00"); .Some("") }
+        14 => .Some(QUIT),
+        _ => .Some("packet ${p.kind.to_u64()}"),
+    }
+}
+
+priv fn known_filter(a: Account, filter: str) -> bool {
+    let all: Vec<str> = ["$$iothub/twin/res/#", "$$iothub/methods/POST/#", "$$iothub/twin/PATCH/properties/desired/#", "devices/${a.device}/messages/devicebound/#"]
+    all.contains(filter)
+}
+
+priv fn published(mut w: World, topic: str, body: str, mut out: std.bytes.Bytes) -> str {
+    let answer = "$$iothub/twin/res"
+    if cut(topic, "/?$$rid=") is .Some((place, id)) {
+        if !w.granted.contains("$answer/#") { return "a request before the subscription" }
+        if place == "$$iothub/twin/GET" && body.is_empty() {
+            if std.mem.replace(mut w.losing, false) { return LOSE }
+            if std.mem.replace(mut w.racing, false) { wish(mut w, mut out) }
+            let reported = if w.reported.is_empty() { "" } else { "\"last\":${w.reported[w.reported.len() - 1]}," }
+            put_message(mut out, "$answer/200/?$$rid=$id", "{\"desired\":{\"wish\":${w.wish},\"$$version\":${w.version}},\"reported\":{$reported\"$$version\":${w.reported.len()}}}", 0)
+            return ""
+        }
+        if place == "$$iothub/twin/PATCH/properties/reported" {
+            if w.status == 204 { w.reported.push(body.clone()) }
+            put_message(mut out, "$answer/${w.status}/?$$rid=$id&$$version=${w.reported.len()}", "", 0)
+            return ""
+        }
+        if place.starts_with("$$iothub/methods/res/") {
+            w.answers.push((topic.clone(), body.clone()))
+            return ""
+        }
+        return "topic $topic"
+    }
+    if !topic.starts_with("${base(w.account)}/messages/events/") { return "topic $topic" }
+    let once = body == QUIT || body == MISS
+    if once && !w.done.contains(body) {
+        w.done.push(body.clone())
+        if body == MISS { w.wish += 1; w.version += 1 }
+        return QUIT
+    }
+    w.messages.push((topic.clone(), body.clone()))
+    if body == MAIL {
+        w.mails += 1
+        let to = "devices/${w.account.device}/messages/devicebound/%24.mid=m${w.mails.to_u64()}&k=a%20b&none"
+        w.mail.push((w.mails, to.clone()))
+        put_message(mut out, to, "hi", w.mails)
+    } else if body == CALL {
+        put_message(mut out, "$$iothub/methods/POST/blink%20it/?$$rid=a1%2F", "{\"n\":3}", 0)
+    } else if body == WISH {
+        wish(mut w, mut out)
+    } else if body == RACE {
+        w.racing = true
+    } else if body == LOSE {
+        w.losing = true
+    } else if body == JUNK {
+        for t in ["$$iothub/methods/POST/x/?$$rid=", "$$iothub/twin/res/abc/?$$rid=1", "elsewhere", "$$iothub/twin/PATCH/properties/desired/?$$version=x"] {
+            put_message(mut out, t, "{}", 0)
+        }
+        put_message(mut out, "$$iothub/twin/PATCH/properties/desired/?$$version=99", "[1]", 0)
+        put_message(mut out, "$$iothub/methods/POST/x/?$$rid=2", "{", 0)
+        put_message(mut out, "$$iothub/twin/res/200/?$$rid=earlier-1", "", 0)
+        w.mail.push((900, "devices/${w.account.device}/messages/devicebound/a=%zz"))
+        put_message(mut out, w.mail[w.mail.len() - 1].1, "", 900)
+    }
+    ""
+}
+
+priv fn wish(mut w: World, mut out: std.bytes.Bytes) {
+    w.wish += 1
+    w.version += 1
+    put_message(mut out, "$$iothub/twin/PATCH/properties/desired/?$$version=${w.version}", "{\"wish\":${w.wish},\"$$version\":${w.version}}", 0)
+}

@@ -1,0 +1,505 @@
+namespace vircolac.iothub
+
+/// A device's connection to its hub. It survives losing the hub: the client connects again, with a
+/// fresh token, and sends again whatever had no answer.
+///
+/// The hub hangs up whenever a token expires, so a reconnect now and then is normal. Only one
+/// connection per device can exist: two programs with the same identity push each other out, over
+/// and over.
+///
+/// Every method takes the device by reference, so several tasks can share it.
+pub struct Device {
+    priv account: Account
+    priv options: Options
+    priv mqtt: vircolac.mqtt.Client
+    /// Keeps answers to an earlier run of the program from being taken for ours.
+    priv nonce: str
+    priv seed: u64
+    priv state: std.sync.Mutex<State>
+    /// Unbounded: `listen` limits what goes in.
+    priv events: std.sync.Channel<Arrival>
+    /// Never carries anything. Closed once the hub has granted the subscriptions, or refused them.
+    priv ready: std.sync.Channel<()>
+    /// Rings when the twin has to be fetched. Closed when the device stops.
+    priv look: std.sync.Channel<()>
+}
+
+pub struct Options {
+    /// Receive messages, calls and the twin. They need a hub of the standard tier or the free one;
+    /// switch this off on one of the basic tier, or if the device only sends.
+    pub listen: bool = true
+    /// How long a token is good for. The hub ends the connection then, and the client comes back.
+    pub token_life: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
+    /// Sent on by the hub, like any message of the device, if we vanish without closing.
+    pub will: Option<Message> = .None
+    pub keep_alive: vircolac.KeepAlive = vircolac.KeepAlive { every: std.time.Duration { ns: 30_000_000_000 } }
+    /// For the TCP connection and, again, for the handshake.
+    pub connect_timeout: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+    /// How long closing waits for what is queued to go out.
+    pub close_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// `send` waits once this many bytes are queued or unacknowledged.
+    pub max_pending: u64 = 8_388_608
+    /// Unread calls and changes held for `next`. Calls beyond it are dropped and counted. For
+    /// changes the whole twin comes later instead.
+    pub inbox: u16 = 100
+    /// A device has nobody to restart it, so by default it doesn't give up.
+    pub reconnect: vircolac.Reconnect = vircolac.Reconnect { most: std.time.Duration { ns: 30_000_000_000 }, attempts: 1_000_000_000 }
+}
+
+/// What the hub has for the device.
+@derive(Eq, Show)
+pub enum Event {
+    /// A message from the back end. It may come twice, after a reconnect: `Message.id` tells.
+    Message(Message)
+    /// The back end waits for `Device.answer`, usually for 30 seconds.
+    Call(Call)
+    /// The whole twin: first after connecting, and again after every reconnect, since the hub
+    /// doesn't repeat changes that we missed.
+    Twin(Twin)
+    /// A change to the desired properties, on top of the last `Twin` and the changes since.
+    Change(Change)
+}
+
+/// A direct method that the back end calls.
+@derive(Eq, Show)
+pub struct Call {
+    pub name: str
+    /// `Null` if there was none.
+    pub payload: std.json.Value
+    priv id: str
+}
+
+priv struct Arrival {
+    event: Event
+    /// What the hub wants acknowledged once the event is taken.
+    receipt: Option<vircolac.mqtt.Delivery>
+}
+
+priv linear struct State {
+    follower: Follower
+    /// How often the device had come back when the client last asked for the twin.
+    era: u64
+    asked: u64
+    waiting: Vec<Waiter>
+    /// A change was dropped, so the twin is needed once there is room.
+    behind: bool
+    dropped: u64
+    malformed: u64
+    /// Why there will be no more events, although the connection may be fine.
+    deaf: Option<Error>
+}
+
+/// Who waits for the answer to a request.
+priv linear struct Waiter {
+    id: str
+    /// The client itself, to bring the follower up to date.
+    follows: bool
+    sink: std.sync.Sink<Answer>
+}
+
+priv struct Answer { status: u32, version: Option<u64>, body: Vec<u8> }
+
+/// Connects to the hub. Nothing more is sent or received until `run` runs:
+///
+/// ```
+/// let device = vircolac.iothub.Device.open(account, vircolac.iothub.Options {})?
+/// defer vircolac.iothub.Device.release(move device)
+/// scope {
+///     let io = fork { device.run() }
+///     defer device.close(move io)
+///     device.send(vircolac.iothub.Message { body: b"21.5" })?
+/// }
+/// ```
+///
+/// This always uses TLS, on port 8883, so it needs a transport that has it, such as `vircolac.tls.Tls`.
+pub fn Device.open(account: Account, options: Options) -> Device needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {
+    open_at("mqtts://${account.host}", account, options)?
+}
+
+/// Tests use this to go without TLS.
+priv fn open_at(url: str, account: Account, options: Options) -> Device needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {
+    let raw = std.sys.Random.bytes(16) catch { _ => fail .Mqtt(.Conn(.Io { op: "random", reason: "no random bytes" })) }
+    let seed: u64 = 0
+    for i in 0u64..8 { seed = seed << 8 | raw[i].to_u64() }
+    let will: Option<vircolac.mqtt.Message> = if options.will is .Some(m) { .Some(telemetry(account, m)?) } else { .None }
+    let mqtt = vircolac.mqtt.Client.open(url, vircolac.mqtt.Options {
+        version: .V311
+        client_id: client_id(account)
+        auth: login(account, options.token_life)
+        // The hub then keeps messages for us while we are away.
+        resume: true
+        will
+        keep_alive: options.keep_alive
+        connect_timeout: options.connect_timeout
+        close_timeout: options.close_timeout
+        max_pending: options.max_pending
+        max_inflight: MOST_INFLIGHT
+        reconnect: options.reconnect
+    }) catch { e => fail .Mqtt(e) }
+    Device {
+        account: account.clone()
+        options: options.clone()
+        mqtt
+        nonce: std.enc.hex_str(raw[8..16])
+        seed
+        state: std.sync.Mutex.new(State {
+            follower: Follower {}
+            era: 0
+            asked: 0
+            waiting: []
+            behind: false
+            dropped: 0
+            malformed: 0
+            deaf: .None
+        })
+        events: std.sync.Channel.unbounded()
+        ready: std.sync.Channel.new(1)
+        look: std.sync.Channel.new(1)
+    }
+}
+
+/// Moves everything both ways and reconnects when it has to, until the device is closed or runs out
+/// of attempts. Fork it once.
+pub fn Device.run(d: Device) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let listener = fork { listen(d) }
+        let follower = fork { follow(d) }
+        let watcher = fork { watch(d) }
+        let renewer = fork { renew(d) }
+        d.mqtt.run()
+        std.tasks.Task.cancel(move listener)
+        std.tasks.Task.cancel(move follower)
+        std.tasks.Task.cancel(move watcher)
+        std.tasks.Task.cancel(move renewer)
+    }
+    d.events.close()
+    d.ready.close()
+    d.look.close()
+    end_waits(d, false)
+}
+
+/// Sends what may still go out, for at most `close_timeout`, says goodbye and ends `run`.
+///
+/// This doesn't wait for answers, and messages without one are forgotten. Call `flush` first if
+/// they matter.
+pub fn Device.close(d: Device, move io: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } { d.mqtt.close(move io) }
+
+/// Frees everything. Call it after `close`.
+pub fn Device.release(move d: Device) needs { vircolac.Transport } {
+    let Device { mqtt, state, events, ready, look, .. } = move d
+    vircolac.mqtt.Client.release(move mqtt)
+    let State { waiting, .. } = std.sync.Mutex.into_inner(move state)
+    std.Vec.drain_with(move waiting) { move w => drop_waiter(move w) }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move look)
+}
+
+pub fn Device.status(d: Device) -> vircolac.mqtt.Status { d.mqtt.status() }
+
+/// How often the device has come back.
+pub fn Device.reconnects(d: Device) -> u64 { d.mqtt.reconnects() }
+
+/// Why there will be no more events, or `.None`. If the hub refused a subscription, sending goes on.
+pub fn Device.stopped(d: Device) -> Option<Error> {
+    let deaf = d.state.with { mut s => s.deaf.clone() }
+    if !(deaf is .None) { return deaf }
+    if d.mqtt.stopped() is .Some(e) { .Some(.Mqtt(e.clone())) } else { .None }
+}
+
+/// How many calls were dropped because nobody took them in time.
+pub fn Device.dropped(d: Device) -> u64 { d.state.with { mut s => s.dropped } }
+
+/// How many messages of the hub made no sense and were thrown away.
+pub fn Device.malformed(d: Device) -> u64 { d.state.with { mut s => s.malformed } }
+
+// Sending.
+
+/// Queues a message for the back end. Waits while `max_pending` bytes are queued already.
+///
+/// It is sent until the hub has it, so the back end may see it twice. Success means that it was
+/// queued: `flush` waits for the answers to all of them, and `send_confirmed` for one.
+pub fn Device.send(d: Device, message: Message) fails { Error } {
+    let m = telemetry(d.account, message)?
+    d.mqtt.send(m) catch { e => fail .Mqtt(e) }
+}
+
+/// Sends a message and waits until the hub has it. Call it from several tasks to send several at a time.
+pub fn Device.send_confirmed(d: Device, message: Message, limit: std.time.Duration) fails { Error } {
+    let m = telemetry(d.account, message)?
+    d.mqtt.send_confirmed(m, limit) catch { e => fail .Mqtt(e) }
+}
+
+/// Waits until the hub has everything that was sent before.
+pub fn Device.flush(d: Device, limit: std.time.Duration) fails { Error } { d.mqtt.flush(limit) catch { e => fail .Mqtt(e) } }
+
+/// Answers a call. The status is yours to choose, and the usual meanings of HTTP are a good choice.
+pub fn Device.answer(d: Device, call: Call, status: u32, payload: std.json.Value) fails { Error } {
+    let body = std.bytes.of_str(payload.encode())
+    if body.len() > MOST_ANSWER { fail .TooLarge { size: body.len(), max: MOST_ANSWER } }
+    d.mqtt.send(vircolac.mqtt.Message { topic: "$$iothub/methods/res/$status/?$$rid=${call.id}", payload: body, qos: .AtLeastOnce }) catch {
+        e => fail .Mqtt(e)
+    }
+}
+
+// Receiving.
+
+/// The next event, waiting for one. `.None` once the device has stopped and everything is read, or
+/// when the calling task is cancelled.
+///
+/// This also acknowledges a message. If your program dies while it handles one, it is gone.
+pub fn Device.next(d: Device) -> Option<Event> {
+    let got = (try d.events.recv()).ok() ?? { return .None }
+    .Some(take(d, got))
+}
+
+/// Like `next`, but fails with `.Mqtt(.Conn(.Timeout))` if nothing arrives in time.
+pub fn Device.next_within(d: Device, limit: std.time.Duration) -> Option<Event> fails { Error } {
+    let got = d.events.recv_timeout(nanos(limit))
+    if got is .Err(.Timeout) { fail LATE }
+    let a = got.ok() ?? { return .None }
+    .Some(take(d, a))
+}
+
+priv fn take(d: Device, a: Arrival) -> Event {
+    if a.receipt is .Some(r) { d.mqtt.acknowledge(r) }
+    let behind = d.state.with { mut s => d.events.len() == 0 && std.mem.replace(mut s.behind, false) }
+    if behind { ring(d.look) }
+    a.event.clone()
+}
+
+// The twin.
+
+/// Asks the hub for the twin. `next` brings it without asking, so this is for looking again.
+///
+/// If the connection breaks meanwhile, the answer may get lost and this fails with a timeout.
+pub fn Device.twin(d: Device, limit: std.time.Duration) -> Twin fails { Error } {
+    let got = request(d, "GET/", [], limit, false)?
+    if got.status != 200 { fail .Status(got.status) }
+    let (twin, _version) = read_twin(got.body) ?? { fail .BadAnswer }
+    twin
+}
+
+/// Changes the reported properties: members are added or replaced, and those that are `null` are
+/// deleted. Returns their new version, if the hub says.
+///
+/// After a timeout the change may still come about. Reporting it again does no harm.
+pub fn Device.report(d: Device, properties: std.json.Value, limit: std.time.Duration) -> Option<u64> fails { Error } {
+    if !properties.is_object() { fail .Invalid(.NotAnObject) }
+    let body = std.bytes.of_str(properties.encode())
+    if body.len() > MOST_MESSAGE { fail .TooLarge { size: body.len(), max: MOST_MESSAGE } }
+    let got = request(d, "PATCH/properties/reported/", body, limit, false)?
+    if got.status / 100 != 2 { fail .Status(got.status) }
+    got.version
+}
+
+priv fn request(d: Device, place: str, body: [u8], limit: std.time.Duration, follows: bool) -> Answer fails { Error } {
+    if !d.options.listen { fail .Mqtt(.Unsupported) }
+    // An answer that comes before the subscription would be lost.
+    if d.ready.recv_timeout(nanos(limit)) is .Err(.Timeout) { fail LATE }
+    if d.stopped() is .Some(e) { fail e.clone() }
+    let answer: std.sync.Channel<Answer> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let id = d.state.with { mut s =>
+        if follows {
+            s.follower.ask()
+            s.era = d.mqtt.reconnects()
+        }
+        s.asked += 1
+        let id = "${d.nonce}-${s.asked}"
+        s.waiting.push(Waiter { id: id.clone(), follows, sink: answer.sink() })
+        id
+    }
+    let sent = try d.mqtt.send(vircolac.mqtt.Message { topic: "$$iothub/twin/$place?$$rid=$id", payload: body.to_vec(), qos: .AtLeastOnce })
+    // Without its sink the channel is closed, so this doesn't wait after a failure.
+    if sent is .Err(_) { forget(d, id) }
+    let got = answer.recv_timeout(nanos(limit))
+    forget(d, id)
+    if sent is .Err(e) { fail .Mqtt(e.clone()) }
+    match got {
+        .Ok(a) => a.clone(),
+        .Err(.Timeout) => fail LATE,
+        .Err(.Closed) => fail d.stopped() ?? .Mqtt(.Conn(.Cancelled)),
+    }
+}
+
+// The tasks.
+
+/// Sorts what arrives.
+priv fn listen(d: Device) {
+    while d.mqtt.next_delivery() is .Some(got) {
+        let known = arrived(d, got)
+        if !known {
+            d.state.with { mut s => s.malformed += 1 }
+            d.mqtt.acknowledge(got)
+        }
+    }
+}
+
+/// `false` if it made no sense.
+priv fn arrived(d: Device, got: vircolac.mqtt.Delivery) -> bool {
+    let payload = got.message.payload
+    let .Some(heading) = read_topic(d.account, got.message.topic) else { return false }
+    match heading {
+        .Message(m) => {
+            let whole = m.clone()
+            whole.body = payload.clone()
+            // At most 50 at a time: the hub waits for us to acknowledge them.
+            let _ = d.events.try_send(Arrival { event: .Message(whole), receipt: .Some(got.clone()) })
+        }
+        .Call { name, id } => {
+            let value = if payload.is_empty() { std.json.Value.Null } else { (try std.json.Value.parse_bytes(payload)).ok() ?? { return false } }
+            if is_full(d) {
+                d.state.with { mut s => s.dropped += 1 }
+            } else {
+                let _ = d.events.try_send(Arrival { event: .Call(Call { name: name.clone(), payload: value, id: id.clone() }), receipt: .None })
+            }
+        }
+        .Desired { version } => {
+            let properties = (try std.json.Value.parse_bytes(payload)).ok() ?? { return false }
+            if !properties.is_object() { return false }
+            let change = Change { properties, version }
+            d.state.with { mut s =>
+                if s.era != d.mqtt.reconnects() {
+                    // Changes before this one may be missing. `watch` is about to ask for the twin,
+                    // which has them all.
+                } else if is_full(d) {
+                    s.behind = true
+                } else if s.follower.change(change) {
+                    let _ = d.events.try_send(Arrival { event: .Change(change.clone()), receipt: .None })
+                }
+            }
+        }
+        .Answer { id, status, version } => answered(d, id, Answer { status, version, body: payload.clone() }),
+    }
+    true
+}
+
+priv fn answered(d: Device, id: str, a: Answer) {
+    d.state.with { mut s =>
+        // Nobody waits any more, or it was for an earlier run.
+        let .Some(w) = take_waiter(mut s, id) else { return }
+        let Waiter { follows, sink, .. } = move w
+        let final = a.clone()
+        if follows && a.status == 200 {
+            // Here and not in `follow`, so that the changes that come next can't overtake it.
+            match read_twin(a.body) {
+                .Some((twin, version)) => {
+                    let _ = d.events.try_send(Arrival { event: .Twin(twin.clone()), receipt: .None })
+                    for c in s.follower.whole(version) {
+                        let _ = d.events.try_send(Arrival { event: .Change(c.clone()), receipt: .None })
+                    }
+                }
+                .None => final.status = 0,
+            }
+        }
+        let _ = sink.try_send(final)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+/// Subscribes, then fetches the twin whenever it is needed.
+priv fn follow(d: Device) {
+    if !d.options.listen { return }
+    for (filter, qos) in filters(d.account) {
+        // The MQTT client asks again after a reconnect, so this can wait for as long as it takes.
+        let asked = try d.mqtt.subscribe(filter, vircolac.mqtt.SubscribeOptions { qos }, A_YEAR)
+        if asked is .Err(e) {
+            d.state.with { mut s => s.deaf = .Some(.Mqtt(e.clone())) }
+            d.events.close()
+            d.ready.close()
+            return
+        }
+    }
+    d.ready.close()
+    let policy = vircolac.Reconnect { first: std.time.seconds(2), most: std.time.seconds(60), attempts: 1_000_000_000 }
+    let delays = vircolac.Backoff.new(policy, d.seed)
+    loop {
+        let got = try request(d, "GET/", [], std.time.seconds(10), true)
+        let fetched = got is .Ok(a) && a.status == 200
+        if fetched {
+            delays.reset()
+            if (try d.look.recv()) is .Err(_) { return }
+        } else {
+            let wait = delays.next() ?? std.time.seconds(60)
+            if d.look.recv_timeout(nanos(wait)) is .Err(.Closed) { return }
+        }
+    }
+}
+
+/// After a reconnect the twin may have changed without our knowing.
+priv fn watch(d: Device) {
+    while d.mqtt.wait_for_return() {
+        // The answer to a request of the old connection may never come.
+        end_waits(d, true)
+        ring(d.look)
+    }
+}
+
+/// Keeps a token at hand that is still good, for the next connection. This makes a new one often
+/// instead of working out when it is due, so that it also copes with a clock that is set later.
+priv fn renew(d: Device) needs { std.tasks.Tasks, std.sys.Clock } {
+    let every = std.num.clamp(d.options.token_life.ns / 4, 100_000_000, 60_000_000_000)
+    while (try std.tasks.sleep(std.time.Duration { ns: every })) is .Ok(_) {
+        d.mqtt.login(login(d.account, d.options.token_life))
+    }
+}
+
+// Helpers.
+
+const LATE: Error = Error.Mqtt(vircolac.mqtt.Error.Conn(vircolac.ConnError.Timeout))
+/// These are all sent again after a break, so more would only make more doubles.
+const MOST_INFLIGHT: u64 = 100
+const A_YEAR: std.time.Duration = std.time.Duration { ns: 31_536_000_000_000_000 }
+
+/// What the hub offers. A lost answer or call is no use later, so only messages are worth keeping.
+/// Changes that get lost with a connection are covered by fetching the twin after it.
+priv fn filters(a: Account) -> Vec<(str, vircolac.mqtt.Qos)> {
+    let all: Vec<(str, vircolac.mqtt.Qos)> = [("$ANSWERS#", .AtMostOnce), ("$CALLS#", .AtMostOnce), ("$PATCHES#", .AtMostOnce)]
+    // The hub has messages for devices only, not for their modules.
+    if a.module is .None { all.push(("${base(a)}/messages/devicebound/#", .AtLeastOnce)) }
+    all
+}
+
+priv fn telemetry(a: Account, m: Message) -> vircolac.mqtt.Message fails { Error } {
+    vircolac.mqtt.Message { topic: telemetry_topic(a, m)?, payload: m.body.clone(), qos: .AtLeastOnce }
+}
+
+priv fn login(a: Account, life: std.time.Duration) -> vircolac.mqtt.Auth needs { std.sys.Clock } {
+    let now = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000
+    .UserPassword { user: user_name(a), password: token(a, now + std.num.max(vircolac.whole_seconds(life), 1)) }
+}
+
+priv fn is_full(d: Device) -> bool { d.events.len() >= d.options.inbox.to_u64() }
+
+/// A full channel means someone rang already, and a closed one that nobody needs to hear it.
+priv fn ring(bell: std.sync.Channel<()>) { let _ = bell.try_send(()) }
+
+priv fn nanos(d: std.time.Duration) -> u64 { std.num.max(d.ns, 0).to_u64() }
+
+priv fn take_waiter(mut s: State, id: str) -> Option<Waiter> {
+    let at = s.waiting.find_index({ w => w.id == id })?
+    (try s.waiting.remove(at)).ok()
+}
+
+/// Without its sink, whoever waits finds the channel closed.
+priv fn drop_waiter(move w: Waiter) {
+    let Waiter { sink, .. } = move w
+    std.sync.Sink.release(move sink)
+}
+
+priv fn forget(d: Device, id: str) {
+    d.state.with { mut s =>
+        if move take_waiter(mut s, id) is .Some(w) { drop_waiter(move w) }
+    }
+}
+
+/// Ends the waits, or only our own.
+priv fn end_waits(d: Device, only_own: bool) {
+    d.state.with { mut s =>
+        let all = std.mem.replace(mut s.waiting, [])
+        std.Vec.drain_with(move all) { move w =>
+            if only_own && !w.follows { s.waiting.push(move w) } else { drop_waiter(move w) }
+        }
+    }
+}

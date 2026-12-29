@@ -1,0 +1,68 @@
+/// Manual: iothub_device [CA.pem]. A device that sends a reading every ten seconds, answers calls,
+/// and prints what else the hub has for it. Its connection string, the one of the device endpoint,
+/// comes from the variable IOTHUB_DEVICE_CONNECTION_STRING, so that the key doesn't end up in the
+/// shell's history.
+namespace vircolac.examples.iothub_device
+
+priv fn send_readings(device: vircolac.iothub.Device) needs { std.tasks.Tasks, std.sys.Stdio } {
+    let n: u64 = 0
+    loop {
+        n += 1
+        let reading = std.json.Value.parse("{\"reading\":$n}") catch { std.json.Bad { .. } => return }
+        if (try device.send(vircolac.iothub.Message.json(reading))) is .Err(e) {
+            std.sys.Stdio.eprintln("not sent: $e")
+            return
+        }
+        if (try std.tasks.sleep(std.time.seconds(10))) is .Err(_) { return }
+    }
+}
+
+priv fn run(text: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.iothub.Error } {
+    let account = vircolac.iothub.Account.parse(text)?
+    let device = vircolac.iothub.Device.open(account, vircolac.iothub.Options {})?
+    defer vircolac.iothub.Device.release(move device)
+    std.sys.Stdio.eprintln("connected to ${account.host()} as ${account.device()}")
+    scope {
+        let io = fork { device.run() }
+        defer device.close(move io)
+        let sender = fork { send_readings(device) }
+        defer std.tasks.Task.cancel(move sender)
+        while device.next() is .Some(event) {
+            match event {
+                .Message(m) => std.sys.Stdio.eprintln("message: ${std.text.from_utf8_lossy(m.body)}"),
+                .Call(call) => {
+                    std.sys.Stdio.eprintln("call: ${call.name}(${call.payload})")
+                    device.answer(call, 200, call.payload)?
+                }
+                .Twin(twin) => std.sys.Stdio.eprintln("wanted: ${twin.desired}"),
+                .Change(change) => std.sys.Stdio.eprintln("changed: ${change.properties}"),
+            }
+        }
+        if device.stopped() is .Some(why) { fail why.clone() }
+    }
+}
+
+priv fn roots(args: Vec<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { vircolac.ConnError } {
+    if args.is_empty() { return vircolac.tls.system_roots()? }
+    let pem = std.sys.Fs.read(args[0]) catch { e => fail vircolac.ConnError.from_io(e, "read ${args[0]}") }
+    vircolac.tls.roots_from_pem(pem)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(text) = std.sys.Env.var("IOTHUB_DEVICE_CONNECTION_STRING") else {
+            std.sys.Stdio.eprintln("iothub_device: set IOTHUB_DEVICE_CONNECTION_STRING")
+            return 2
+        }
+        try {
+            let trusted = roots(std.os.args()) catch { e => fail vircolac.iothub.Error.Mqtt(.Conn(e)) }
+            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted) } { run(text)? }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("iothub_device: $e")
+                1
+            }
+        }
+    }
+}

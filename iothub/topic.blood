@@ -1,0 +1,141 @@
+/// The hub puts everything but the body into the topic. Pure, and what comes in isn't trusted.
+namespace vircolac.iothub
+
+@derive(Eq, Hash, Show)
+pub struct Property { pub name: str, pub value: str = "" }
+
+/// A message, on its way in either direction.
+@derive(Eq, Show)
+pub struct Message {
+    pub body: Vec<u8>
+    /// Up to 128 characters. Lets the other side notice a message that came twice.
+    pub id: Option<str> = .None
+    pub correlation: Option<str> = .None
+    pub user: Option<str> = .None
+    /// The hub's routes can only look into a body of `application/json` in `utf-8`.
+    pub content_type: Option<str> = .None
+    pub encoding: Option<str> = .None
+    /// Your own. Coming in, one without a value reads like an empty one.
+    pub properties: Vec<Property> = []
+}
+
+/// A message with a JSON body, marked so that the hub's routes can look into it.
+pub fn Message.json(value: std.json.Value) -> Message {
+    Message { body: std.bytes.of_str(value.encode()), content_type: .Some("application/json"), encoding: .Some("utf-8") }
+}
+
+/// What arrived, going by its topic.
+@derive(Eq, Show)
+priv enum Heading {
+    /// `body` is still empty.
+    Message(Message)
+    Call { name: str, id: str }
+    Answer { id: str, status: u32, version: Option<u64> }
+    Desired { version: u64 }
+}
+
+const ANSWERS: str = "$$iothub/twin/res/"
+const CALLS: str = "$$iothub/methods/POST/"
+const PATCHES: str = "$$iothub/twin/PATCH/properties/desired/"
+
+/// `.None` for a topic that isn't one of ours, or is malformed.
+priv fn read_topic(a: Account, topic: str) -> Option<Heading> {
+    let inbound = "${base(a)}/messages/devicebound/"
+    if rest_of(topic, inbound) is .Some(bag) { return .Some(.Message(read_bag(bag)?)) }
+    if rest_of(topic, ANSWERS) is .Some(rest) {
+        let (status, query) = cut(rest, "/")?
+        let version: Option<u64> = if query_value(query, "$$version") is .Some(v) { (try std.num.parse_u64(v)).ok() } else { .None }
+        return .Some(.Answer { id: query_value(query, "$$rid")?, status: (try std.num.parse_u32(status)).ok()?, version })
+    }
+    if rest_of(topic, CALLS) is .Some(rest) {
+        let (name, query) = cut(rest, "/")?
+        return .Some(.Call { name: decode(name)?, id: query_value(query, "$$rid")? })
+    }
+    if rest_of(topic, PATCHES) is .Some(query) {
+        let v = query_value(query, "$$version")?
+        return .Some(.Desired { version: (try std.num.parse_u64(v)).ok()? })
+    }
+    .None
+}
+
+/// The topic for a message, with its properties.
+priv fn telemetry_topic(a: Account, m: Message) -> str fails { Error } {
+    let bag = ""
+    let fixed: [(str, Option<str>); 5] = [("$$.mid", m.id.clone()), ("$$.cid", m.correlation.clone()), ("$$.uid", m.user.clone()), ("$$.ct", m.content_type.clone()), ("$$.ce", m.encoding.clone())]
+    for (name, value) in fixed { if value is .Some(v) { put_pair(mut bag, name, v) } }
+    for id in [m.id.clone(), m.correlation.clone()] {
+        if id is .Some(v) && !is_message_id(v) { fail .Invalid(.Id) }
+    }
+    let size = m.body.len()
+    for i in 0..m.properties.len() {
+        let p = m.properties[i]
+        // Names with a `$` are the hub's own.
+        if p.name.is_empty() || p.name.starts_with("$$") { fail .Invalid(.Property) }
+        for other in m.properties[..i] { if other.name == p.name { fail .Invalid(.Property) } }
+        size += p.name.len() + p.value.len()
+        put_pair(mut bag, p.name, p.value)
+    }
+    for (_name, value) in fixed { if value is .Some(v) { size += v.len() } }
+    if size > MOST_MESSAGE { fail .TooLarge { size, max: MOST_MESSAGE } }
+    "${base(a)}/messages/events/$bag"
+}
+
+/// The hub's limits, in bytes.
+const MOST_MESSAGE: u64 = 262_144
+const MOST_ANSWER: u64 = 131_072
+
+priv fn put_pair(mut bag: str, name: str, value: str) {
+    if !bag.is_empty() { bag.push("&") }
+    std.url.encode_component(mut bag, name)
+    bag.push("=")
+    std.url.encode_component(mut bag, value)
+}
+
+/// The properties of a message to the device: `name=value&name=&name`.
+priv fn read_bag(bag: str) -> Option<Message> {
+    let m = Message { body: [] }
+    let rest = rest_of(bag, "?") ?? bag.clone()
+    for pair in rest.split("&") {
+        if pair.is_empty() { continue }
+        let (raw_name, raw_value) = cut(pair, "=") ?? (pair.clone(), "")
+        let name = decode(raw_name)?
+        let value = decode(raw_value)?
+        match name {
+            "$$.mid" => m.id = .Some(value),
+            "$$.cid" => m.correlation = .Some(value),
+            "$$.uid" => m.user = .Some(value),
+            "$$.ct" => m.content_type = .Some(value),
+            "$$.ce" => m.encoding = .Some(value),
+            _ => m.properties.push(Property { name, value }),
+        }
+    }
+    .Some(m)
+}
+
+/// The value as it stands, still encoded: a request id goes back just as it came.
+priv fn query_value(query: str, name: str) -> Option<str> {
+    let rest = rest_of(query, "?")?
+    for pair in rest.split("&") {
+        if cut(pair, "=") is .Some((n, v)) && n == name && !v.is_empty() { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn rest_of(s: str, start: str) -> Option<str> {
+    if s.starts_with(start) { .Some(s[start.len()..].clone()) } else { .None }
+}
+
+/// Before and after the first `at`.
+priv fn cut(s: str, at: str) -> Option<(str, str)> {
+    let i = (try s.find(at)).ok()?
+    .Some((s[..i].clone(), s[i + at.len()..].clone()))
+}
+
+/// Unlike in a form, `+` stands for itself.
+priv fn decode(s: str) -> Option<str> {
+    let text = ""
+    if (try std.url.decode_segment(s, mut text)) is .Err(_) { return .None }
+    .Some(text)
+}
+
+priv fn is_message_id(s: str) -> bool { s.len() <= 128 && is_made_of(s, "-:.+%_#*?!(),=@;$$'") }

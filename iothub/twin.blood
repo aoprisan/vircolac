@@ -1,0 +1,70 @@
+/// The device's copy of what the back end wants. Pure bookkeeping of versions: the hub only reports
+/// changes while we are connected, so after every reconnect the whole document is fetched again.
+namespace vircolac.iothub
+
+/// The device's part of its twin, a document that the hub keeps for it.
+@derive(Eq, Show)
+pub struct Twin {
+    /// What the back end wants.
+    pub desired: std.json.Value
+    /// What the device last reported.
+    pub reported: std.json.Value
+}
+
+/// A change to the desired properties. A member that is `null` was deleted.
+@derive(Eq, Show)
+pub struct Change {
+    pub properties: std.json.Value
+    pub version: u64
+}
+
+/// Puts changes into order. Internal; not `priv` because the client calls it from another file.
+pub struct Follower {
+    /// The newest version that was passed on.
+    have: u64 = 0
+    /// A request for the whole document is on its way, or about to be.
+    asking: bool = true
+    /// Changes that came meanwhile. Whether the document covers them shows when it is here.
+    held: Vec<Change> = []
+}
+
+/// The whole document is about to be asked for. It will cover everything that came before.
+pub fn Follower.ask(mut f: Follower) {
+    f.asking = true
+    f.held = []
+}
+
+/// The document is here, with this version of the desired properties. Returns the changes to pass
+/// on after it.
+pub fn Follower.whole(mut f: Follower, version: u64) -> Vec<Change> {
+    f.asking = false
+    f.have = version
+    let later: Vec<Change> = []
+    for c in std.mem.replace(mut f.held, []) { if f.is_news(c.version) { later.push(c.clone()) } }
+    later
+}
+
+/// A change arrived. Returns whether to pass it on now.
+pub fn Follower.change(mut f: Follower, c: Change) -> bool {
+    if f.asking {
+        f.held.push(c.clone())
+        return false
+    }
+    f.is_news(c.version)
+}
+
+pub fn Follower.is_news(mut f: Follower, version: u64) -> bool {
+    if version <= f.have { return false }
+    f.have = version
+    true
+}
+
+/// Reads a whole twin, and the version of its desired properties.
+priv fn read_twin(body: [u8]) -> Option<(Twin, u64)> {
+    let all = (try std.json.Value.parse_bytes(body)).ok()?
+    let desired = (try all.get("desired")).ok()?
+    let reported = (try all.get("reported")).ok()?
+    if !desired.is_object() || !reported.is_object() { return .None }
+    let version = (try desired.get("$$version")).ok()?.as_u64()?
+    .Some((Twin { desired, reported }, version))
+}

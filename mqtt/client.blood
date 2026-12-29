@@ -13,6 +13,8 @@ namespace vircolac.mqtt
 pub struct Client {
     priv options: Options
     priv client_id: str
+    /// For the next connection.
+    priv auth: std.sync.Mutex<Auth>
     /// The connection `open` made, until `run` takes it.
     priv first: std.sync.Mutex<Option<Connection>>
     priv servers: std.sync.Mutex<vircolac.Servers>
@@ -20,11 +22,13 @@ pub struct Client {
     priv seed: u64
     priv state: std.sync.Mutex<State>
     /// Unbounded: `State` limits what goes in.
-    priv inbox: std.sync.Channel<Arrival>
+    priv inbox: std.sync.Channel<Delivery>
     /// Rings when there is something to write. Closed when the client stops.
     priv work: std.sync.Channel<()>
     /// Rings when a waiting publisher may find room again.
     priv room: std.sync.Channel<()>
+    /// Rings when the client has come back.
+    priv back: std.sync.Channel<()>
     /// Never carries anything. Closed when the client stops, which ends the wait to reconnect.
     priv halt: std.sync.Channel<()>
     priv finished: std.sync.WaitFlag
@@ -70,11 +74,11 @@ priv linear struct Waiter<T> {
 }
 
 /// A message with what it takes to acknowledge it.
-priv struct Arrival {
-    message: Message
+pub struct Delivery {
+    pub message: Message
     /// `0` if nobody wants an acknowledgement.
-    id: u16
-    ticket: u64
+    priv id: u16
+    priv ticket: u64
 }
 
 /// Connects to the first broker that answers. `urls` is one URL, or several separated by commas:
@@ -106,6 +110,7 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
     Client {
         options: options.clone()
         client_id
+        auth: std.sync.Mutex.new(options.auth.clone())
         first: std.sync.Mutex.new(.Some(move first))
         servers: std.sync.Mutex.new(servers)
         seed
@@ -132,6 +137,7 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
         inbox: std.sync.Channel.unbounded()
         work: std.sync.Channel.new(1)
         room: std.sync.Channel.new(1)
+        back: std.sync.Channel.new(1)
         halt: std.sync.Channel.new(1)
         finished: std.sync.WaitFlag.new()
     }
@@ -188,14 +194,16 @@ pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) n
 
 /// Frees everything. Call it after `close`.
 pub fn Client.release(move c: Client) needs { vircolac.Transport } {
-    let Client { first, servers, state, inbox, work, room, halt, finished, .. } = move c
+    let Client { auth, first, servers, state, inbox, work, room, back, halt, finished, .. } = move c
     if std.sync.Mutex.into_inner(move first) is .Some(conn) { disconnect(move conn) }
     let _ = std.sync.Mutex.into_inner(move servers)
+    let _ = std.sync.Mutex.into_inner(move auth)
     let State { confirms, answers, flushes, .. } = std.sync.Mutex.into_inner(move state)
     end_waits(move confirms, move answers, move flushes)
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move room)
+    std.sync.Channel.release(move back)
     std.sync.Channel.release(move halt)
     std.sync.WaitFlag.close(move finished)
 }
@@ -219,6 +227,14 @@ pub fn Client.server(c: Client) -> str { c.servers.with { mut s => s.current().t
 
 /// How often the client has come back. If this changed, messages of `AtMostOnce` may be missing.
 pub fn Client.reconnects(c: Client) -> u64 { c.state.with { mut s => s.reconnects } }
+
+/// Waits until the client has come back after losing a connection. Several returns since the last
+/// call count as one. `false` once it has stopped. For one task at a time.
+pub fn Client.wait_for_return(c: Client) -> bool { (try c.back.recv()) is .Ok(_) }
+
+/// Uses these credentials from the next connection on, for those that expire. Credentials in the
+/// URL still win.
+pub fn Client.login(c: Client, auth: Auth) { c.auth.with { mut a => a = auth.clone() } }
 
 /// Why the client stopped, or `.None` while it is connected or still trying.
 pub fn Client.stopped(c: Client) -> Option<Error> { c.state.with { mut s => s.stopped.clone() } }
@@ -313,26 +329,34 @@ pub fn Client.unsubscribe(c: Client, filter: str, limit: std.time.Duration) fail
 /// This also acknowledges the message. If your program dies while it handles one, it is gone.
 /// Several tasks can call this to share the work.
 pub fn Client.next(c: Client) -> Option<Message> {
-    let got = (try c.inbox.recv()).ok() ?? { return .None }
-    .Some(accept(c, got))
+    let got = c.next_delivery() ?? { return .None }
+    c.acknowledge(got)
+    .Some(got.message)
+}
+
+/// Like `next`, but leaves it to you to acknowledge the message once it is dealt with. Until then
+/// the broker keeps it, and sends it again if the session outlives this program.
+///
+/// Unacknowledged messages count towards `Options.inbox`. MQTT 3.1.1 can't tell the broker about
+/// that limit, and one that goes beyond it is left.
+pub fn Client.next_delivery(c: Client) -> Option<Delivery> { (try c.inbox.recv()).ok() }
+
+/// Tells the broker that it can forget the message. After a reconnect without the old session it
+/// can't be told, and does nothing.
+pub fn Client.acknowledge(c: Client, d: Delivery) {
+    c.state.with { mut s =>
+        s.session.taken(d.id, d.ticket, mut s.wire)
+        if !s.wire.is_empty() { ring(c.work) }
+    }
 }
 
 /// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
 pub fn Client.next_within(c: Client, limit: std.time.Duration) -> Option<Message> fails { Error } {
     let got = c.inbox.recv_timeout(std.num.max(limit.ns, 0).to_u64())
     if got is .Err(.Timeout) { fail .Conn(.Timeout) }
-    let a = got.ok() ?? { return .None }
-    .Some(accept(c, a))
-}
-
-priv fn accept(c: Client, move a: Arrival) -> Message {
-    if a.id != 0 {
-        c.state.with { mut s =>
-            s.session.taken(a.id, a.ticket, mut s.wire)
-            if !s.wire.is_empty() { ring(c.work) }
-        }
-    }
-    a.message
+    let d = got.ok() ?? { return .None }
+    c.acknowledge(d)
+    .Some(d.message)
 }
 
 /// Checks and queues a message. Returns its number, or `0` if it wants no answer. `note` hears the
@@ -455,7 +479,9 @@ priv fn come_back(c: Client, mut delays: vircolac.Backoff) -> Option<Connection>
         let to = c.servers.with { mut s => s.next() }
         // MQTT 3.1.1 can't make the broker forget us later, so unless asked to we leave nothing there.
         let clean = c.options.version == .V311 && !c.options.resume
-        let failed = match move (try connect(to, c.options, c.client_id, clean)) {
+        let options = c.options.clone()
+        options.auth = c.auth.with { mut a => a.clone() }
+        let failed = match move (try connect(to, options, c.client_id, clean)) {
             .Ok(conn) => {
                 came_up(c, conn.welcome)
                 return .Some(move conn)
@@ -474,6 +500,7 @@ priv fn came_up(c: Client, welcome: Welcome) {
         s.down = .None
         s.reconnects += 1
         settle(c, mut s)
+        ring(c.back)
     }
 }
 
@@ -517,12 +544,12 @@ priv fn arrive(c: Client, mut s: State, id: u16, message: Message) fails { Proto
         if c.inbox.len() >= c.options.inbox.to_u64() {
             s.dropped += 1
         } else {
-            let _ = c.inbox.try_send(Arrival { message: message.clone(), id: 0, ticket: 0 })
+            let _ = c.inbox.try_send(Delivery { message: message.clone(), id: 0, ticket: 0 })
         }
         return
     }
     if s.session.arrived(real, message.qos, message.duplicate, mut s.wire)? is .Some(ticket) {
-        let _ = c.inbox.try_send(Arrival { message: message.clone(), id, ticket })
+        let _ = c.inbox.try_send(Delivery { message: message.clone(), id, ticket })
     }
 }
 
@@ -616,6 +643,7 @@ priv fn stop(c: Client, why: Error) {
     }
     c.work.close()
     c.room.close()
+    c.back.close()
     c.halt.close()
     c.inbox.close()
 }

@@ -1,0 +1,83 @@
+/// Who the device is, and the tokens that prove it. Pure.
+namespace vircolac.iothub
+
+/// The version of the hub's interface that this client speaks.
+const API_VERSION: str = "2021-04-12"
+
+/// The identity of a device, or of a module on it. It can't be shown, because it holds the key.
+pub struct Account {
+    priv host: str
+    priv device: str
+    priv module: Option<str>
+    priv key: Vec<u8>
+}
+
+/// Reads a connection string, as the Azure portal shows it for a device:
+/// `HostName=HUB.device.azure-devices.net;DeviceId=ID;SharedAccessKey=KEY`, with `;ModuleId=ID`
+/// for a module.
+///
+/// Take the one of the **device endpoint**. The classic one, without `.device.`, only speaks
+/// TLS 1.2, and Blood's TLS starts at 1.3.
+pub fn Account.parse(text: str) -> Account fails { Error } {
+    let host = ""
+    let device = ""
+    let module: Option<str> = .None
+    let key: Vec<u8> = []
+    for part in text.trim().split(";") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") catch { std.NotFound { .. } => fail .Invalid(.ConnectionString) }
+        let value = part[eq + 1..]
+        match part[..eq] {
+            "HostName" => host = value.clone(),
+            "DeviceId" => device = value.clone(),
+            "ModuleId" => module = .Some(value.clone()),
+            "SharedAccessKey" => key = std.enc.base64_decode_vec(std.bytes.of_str(value), .Standard) catch {
+                std.Malformed { .. } => fail .Invalid(.ConnectionString)
+            },
+            // Such as the key of a whole policy, or `x509=true`: ignoring it would only fail later.
+            _ => fail .Invalid(.ConnectionString),
+        }
+    }
+    let named = is_host(host) && is_id(device) && (module is .None || module is .Some(m) && is_id(m))
+    if !named || key.is_empty() { fail .Invalid(.ConnectionString) }
+    Account { host, device, module, key }
+}
+
+pub fn Account.host(a: Account) -> str { a.host.clone() }
+pub fn Account.device(a: Account) -> str { a.device.clone() }
+pub fn Account.module(a: Account) -> Option<str> { a.module.clone() }
+
+/// The MQTT client id: `DEVICE` or `DEVICE/MODULE`.
+priv fn client_id(a: Account) -> str {
+    if a.module is .Some(m) { "${a.device}/$m" } else { a.device.clone() }
+}
+
+priv fn user_name(a: Account) -> str { "${a.host}/${client_id(a)}/?api-version=$API_VERSION" }
+
+/// Where the topics of this device begin.
+priv fn base(a: Account) -> str {
+    if a.module is .Some(m) { "devices/${a.device}/modules/$m" } else { "devices/${a.device}" }
+}
+
+/// A token that lets this device in until `expires`, in seconds since 1970.
+priv fn token(a: Account, expires: u64) -> str {
+    let place = ""
+    std.url.encode_component(mut place, "${a.host}/${base(a)}")
+    let proof = std.crypto.hmac_sha256(a.key, std.bytes.of_str("$place\n$expires"))
+    let signature = ""
+    std.url.encode_component(mut signature, std.enc.base64_str(proof, .Standard))
+    "SharedAccessSignature sr=$place&sig=$signature&se=$expires"
+}
+
+priv fn is_host(s: str) -> bool { s.len() <= 253 && is_made_of(s, ".-") }
+
+/// What a device may be called, less `+` and `#`: a topic can't carry those, so no such device can
+/// use MQTT.
+priv fn is_id(s: str) -> bool { s.len() <= 128 && is_made_of(s, "-.%_*?!(),:=@$$'") }
+
+/// Not empty, and nothing but ASCII letters, digits and `extra`.
+priv fn is_made_of(s: str, extra: str) -> bool {
+    !s.is_empty() && std.bytes.of_str(s).all({ b =>
+        b >= 0x30 && b <= 0x39 || b >= 0x41 && b <= 0x5A || b >= 0x61 && b <= 0x7A || std.bytes.of_str(extra).contains(b)
+    })
+}

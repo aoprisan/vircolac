@@ -19,6 +19,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 11. **Kafka.** `kafka/`: codec and record batches checked against the bytes of Kafka's Java classes, `outbox.blood` (pure: batches, sequence numbers, what to send again), `intake.blood` (pure: positions, partitions that come and go, commits) and a client around them. One request at a time per connection; each broker gets one for sending and one for fetching, one task looks after the cluster and one after the group. The property tests run the outbox against model brokers that lose answers, move partitions and forget producers, and the intake against logs with gaps and aborted transactions. Checked by hand against three nodes of Kafka 4.3.2: plain, TLS, all logins, `kill -9` of each node under load, cut connections, members of a group that join, freeze and die, transactions made by librdkafka, and librdkafka reading what we wrote. Not covered by a test: the last commit on `close`, except by the self-check.
 
+12. **Azure IoT Hub.** `iothub/`: a thin layer over the MQTT client. `account.blood` and `topic.blood` (pure) are checked against the output of Microsoft's `azure-iot-device` 2.14.0, `twin.blood` (pure) keeps changes in order around the whole document, and `device.blood` is the client. The simulated hub hangs up on whatever the documentation forbids. Checked by hand against a second stand-in in Python, over TLS 1.3 with an RSA chain: Microsoft's own client works with it unchanged, and ours kept 12,000 messages through 90 cut connections and tokens of three seconds. **Not checked: a real hub.** Not covered by a test: that waiting requests end early when the connection breaks, and changes that overtake the request after a reconnect (`era`), which only the stand-in showed.
+
 ## Next
 
-Nothing is decided.
+Try `iothub` on a real hub: `just iothub-selfcheck` is made for that. Nothing else is decided.

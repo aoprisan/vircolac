@@ -1,0 +1,78 @@
+/// Manual: iothub_selfcheck [CA.pem]. Checks the device client against a real hub, as far as that
+/// works without its back end. It sends 200 messages and reports a property, which it deletes
+/// again. The connection string comes from IOTHUB_DEVICE_CONNECTION_STRING: take a device made for
+/// this, since another program with the same identity would get in the way.
+namespace vircolac.examples.iothub_selfcheck
+
+const COUNT: u64 = 200
+
+priv fn limit() -> std.time.Duration { std.time.seconds(20) }
+
+priv fn json(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? .Null }
+
+priv fn run(text: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.iothub.Error } {
+    let device = vircolac.iothub.Device.open(vircolac.iothub.Account.parse(text)?, vircolac.iothub.Options {})?
+    defer vircolac.iothub.Device.release(move device)
+    scope {
+        let io = fork { device.run() }
+        defer device.close(move io)
+        std.sys.Stdio.eprintln("connected: ok")
+
+        let whole = vircolac.iothub.Message {
+            body: b"{\"n\":0}"
+            id: .Some("selfcheck-0")
+            correlation: .Some("c=1")
+            user: .Some("jö")
+            content_type: .Some("application/json")
+            encoding: .Some("utf-8")
+            properties: [vircolac.iothub.Property { name: "a b", value: "c&d=e/f+g#h" }, vircolac.iothub.Property { name: "empty" }]
+        }
+        device.send_confirmed(whole, limit())?
+        std.sys.Stdio.eprintln("a message with every property, confirmed: ok")
+
+        let from = std.sys.Clock.now()
+        for i in 0..COUNT { device.send(vircolac.iothub.Message.json(json("{\"n\":$i}")))? }
+        device.flush(limit())?
+        std.sys.Stdio.eprintln("$COUNT messages confirmed in ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+
+        // The first event, unless something else was waiting.
+        let seen = false
+        while !seen {
+            let .Some(event) = device.next_within(limit())? else { break }
+            seen = event is .Twin(_)
+        }
+        assert seen
+        let mark = json("{\"at\":${from}}")
+        let _ = device.report(json("{\"vircolac_selfcheck\":$mark}"), limit())?
+        assert (try device.twin(limit())?.reported.get("vircolac_selfcheck")) == .Ok(mark)
+        let _ = device.report(json("{\"vircolac_selfcheck\":null}"), limit())?
+        assert (try device.twin(limit())?.reported.get("vircolac_selfcheck")) is .Err(_)
+        std.sys.Stdio.eprintln("the twin, read and reported to: ok")
+        assert device.reconnects() == 0 && device.malformed() == 0 && device.stopped() is .None
+    }
+}
+
+priv fn roots(args: Vec<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { vircolac.ConnError } {
+    if args.is_empty() { return vircolac.tls.system_roots()? }
+    let pem = std.sys.Fs.read(args[0]) catch { e => fail vircolac.ConnError.from_io(e, "read ${args[0]}") }
+    vircolac.tls.roots_from_pem(pem)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(text) = std.sys.Env.var("IOTHUB_DEVICE_CONNECTION_STRING") else {
+            std.sys.Stdio.eprintln("iothub_selfcheck: set IOTHUB_DEVICE_CONNECTION_STRING")
+            return 2
+        }
+        try {
+            let trusted = roots(std.os.args()) catch { e => fail vircolac.iothub.Error.Mqtt(.Conn(e)) }
+            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted) } { run(text)? }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("iothub_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+namespace vircolac.iothub
+
+/// Something the hub can't take. Nothing was sent.
+///
+/// The hub answers a message it doesn't like by hanging up, and the client would then send it again
+/// after every reconnect. So what the hub's documentation rules out is refused here.
+@derive(Copy, Eq, Hash, Show)
+pub enum Invalid {
+    /// Not a connection string of a device with a key, or with characters that don't belong there.
+    ConnectionString
+    /// `Message.id` and `Message.correlation` take up to 128 characters out of a fixed set.
+    Id
+    /// The name of a property is empty, starts with `$` or appears twice.
+    Property
+    /// Reported properties have to be a JSON object.
+    NotAnObject
+}
+
+/// Everything a device call can fail with.
+@derive(Eq, Hash, Show)
+pub enum Error {
+    /// The connection, or MQTT itself. A wrong key, or a clock that is far off, is a `.Refused` in here.
+    Mqtt(vircolac.mqtt.Error)
+    Invalid(Invalid)
+    TooLarge { size: u64, max: u64 }
+    /// The hub said no to a request about the twin: 400 for a bad document, 429 for too many
+    /// requests, 5xx for trouble of its own.
+    Status(u32)
+    /// The hub's answer isn't what its documentation describes.
+    BadAnswer
+}

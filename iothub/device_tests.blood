@@ -1,0 +1,227 @@
+namespace vircolac.iothub
+
+priv fn me() -> Account fails { Error } { Account.parse("HostName=hub;DeviceId=dev1;SharedAccessKey=c2VjcmV0")? }
+
+/// Runs `body` with a device on a fake hub, and returns what became of the hub.
+@inline
+priv fn with_device<E>(w: World, options: Options, body: Device -> () from { body } fails E) -> World needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error, std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(1883), std.sys.ListenOptions {})?
+    let h = Hub { listener, world: std.sync.Mutex.new(w.clone()) }
+    defer hub_close(move h)
+    scope {
+        let server = fork { serve(h) }
+        defer std.tasks.Task.cancel(move server)
+        let d = open_at(URL, w.account, options)?
+        defer Device.release(move d)
+        scope {
+            let io = fork { d.run() }
+            defer d.close(move io)
+            body(d)?
+        }
+    }
+    h.world.with { mut w => w.clone() }
+}
+
+priv fn hub_close(move h: Hub) needs { std.sys.Net } {
+    let Hub { listener, world } = move h
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
+priv fn say(body: str) -> Message { Message { body: std.bytes.of_str(body) } }
+
+priv fn json(s: str) -> std.json.Value { (try std.json.Value.parse(s)).ok() ?? .Null }
+
+/// Takes the twin that comes first, and says which wish it holds.
+priv fn wish_of(d: Device) -> u64 fails { Error } {
+    match d.next_within(HALF)? {
+        .Some(.Twin(t)) => wished(t.desired),
+        _ => 0,
+    }
+}
+
+priv fn wished(v: std.json.Value) -> u64 { ((try v.get("wish")).ok() ?? .Null).as_u64() ?? 0 }
+
+test "sim: sends messages, and the hub finds nothing wrong" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()? }, Options { will: .Some(say("gone")) }) { d =>
+            d.send_confirmed(say("1"), HALF)?
+            d.send(Message { body: b"2", id: .Some("m2") })?
+            d.flush(HALF)?
+            assert d.status() is .Connected && d.stopped() is .None
+        }?
+        assert w.messages == [("devices/dev1/messages/events/", "1"), ("devices/dev1/messages/events/%24.mid=m2", "2")]
+        assert w.wills == [("devices/dev1/messages/events/", "gone")]
+        assert w.faults.is_empty()
+    }
+}
+
+test "sim: messages and calls arrive, and calls are answered" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()? }, Options {}) { d =>
+            assert wish_of(d)? == 1
+            d.send(say(MAIL))?
+            assert d.next_within(HALF)? == .Some(.Message(Message { body: b"hi", id: .Some("m1"), properties: [Property { name: "k", value: "a b" }, Property { name: "none" }] }))
+            d.send(say(CALL))?
+            let .Some(.Call(call)) = d.next_within(HALF)? else { return assert false }
+            assert call.name == "blink it" && call.payload == json("{\"n\":3}")
+            d.answer(call, 201, json("{\"ok\":true}"))?
+            assert (try d.answer(call, 200, .Str("x".repeat(131_072)))) is .Err(.TooLarge { max: 131_072, .. })
+            d.flush(HALF)?
+        }?
+        // The id goes back as it came.
+        assert w.answers == [("$$iothub/methods/res/201/?$$rid=a1%2F", "{\"ok\":true}")]
+        assert w.mail.is_empty() && w.faults.is_empty()
+    }
+}
+
+test "sim: a message that nobody took comes again" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()? }, Options {}) { d =>
+            assert wish_of(d)? == 1
+            d.send_confirmed(say(MAIL), HALF)?
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+        }?
+        assert w.mail.len() == 1
+        let later = with_device<Error>(w, Options {}) { d =>
+            let found = 0u64
+            for _i in 0u64..2 { if d.next_within(HALF)? is .Some(.Message(m)) && m.id == .Some("m1") { found += 1 } }
+            assert found == 1
+            d.send_confirmed(say("done"), HALF)?
+        }?
+        assert later.mail.is_empty() && later.faults.is_empty()
+    }
+}
+
+test "sim: the twin is read, followed and reported to" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()? }, Options {}) { d =>
+            // Before the subscriptions are there.
+            assert wished(d.twin(HALF)?.desired) == 1
+            assert wish_of(d)? == 1
+            d.send(say(WISH))?
+            let .Some(.Change(c)) = d.next_within(HALF)? else { return assert false }
+            assert c.version == 11 && wished(c.properties) == 2
+            assert d.report(json("{\"temp\":20}"), HALF)? == .Some(1)
+            assert d.twin(HALF)?.reported == json("{\"last\":{\"temp\":20},\"$$version\":1}")
+            assert (try d.report(json("[1]"), HALF)) == .Err(.Invalid(.NotAnObject))
+        }?
+        assert w.reported == ["{\"temp\":20}"] && w.faults.is_empty()
+        let _ = with_device<Error>(World { account: me()?, status: 429 }, Options {}) { d =>
+            assert (try d.report(json("{}"), HALF)) == .Err(.Status(429))
+        }?
+    }
+}
+
+test "sim: a change that was missed shows after the reconnect" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()? }, Options {}) { d =>
+            assert wish_of(d)? == 1
+            d.send(say(MISS))?
+            assert wish_of(d)? == 2
+            assert d.reconnects() == 1
+            // The hub changes it once more, right before it answers: told once, in the twin.
+            for cue in [RACE, QUIT, "end"] { d.send(say(cue))? }
+            assert wish_of(d)? == 3
+            assert (try d.next_within(std.time.millis(50))) == .Err(LATE)
+            d.flush(HALF)?
+            // The answer to the client's own question gets lost.
+            for cue in [LOSE, MISS] { d.send(say(cue))? }
+            assert (try d.twin(std.time.millis(20))) == .Err(LATE)
+            assert wish_of(d)? == 3
+        }?
+        // Sent again, since the hub hadn't confirmed them.
+        assert w.messages.len() == 6 && w.faults.is_empty()
+    }
+}
+
+test "sim: comes back with a fresh token" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()? }, Options { listen: false, token_life: std.time.millis(100) }) { d =>
+            std.tasks.sleep(std.time.millis(1100)) ?? ()
+            d.send_confirmed(say(QUIT), HALF)?
+            assert d.reconnects() == 1
+            assert (try d.twin(HALF)) == .Err(.Mqtt(.Unsupported))
+        }?
+        // The first one was good for a second, so the hub would have refused it.
+        assert w.passwords.len() == 2 && w.passwords[0] != w.passwords[1]
+        assert w.faults.is_empty() && w.granted.is_empty()
+    }
+}
+
+test "sim: a hub without the twin still takes messages" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()?, basic: true }, Options {}) { d =>
+            assert d.next_within(HALF)? is .None
+            assert d.stopped() is .Some(.Mqtt(.Refused(_)))
+            assert (try d.twin(HALF)) is .Err(.Mqtt(.Refused(_)))
+            d.send_confirmed(say("1"), HALF)?
+        }?
+        assert w.messages.len() == 1
+    }
+}
+
+test "sim: a wrong key is refused" {
+    provide { Sim } {
+        let other = Account.parse("HostName=hub;DeviceId=dev1;SharedAccessKey=b3RoZXI=")?
+        let world = World { account: me()? }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(1883), std.sys.ListenOptions {})?
+        let h = Hub { listener, world: std.sync.Mutex.new(world) }
+        defer hub_close(move h)
+        scope {
+            let server = fork { serve(h) }
+            defer std.tasks.Task.cancel(move server)
+            match move (try open_at(URL, other, Options {})) {
+                .Ok(d) => {
+                    Device.release(move d)
+                    assert false
+                }
+                .Err(e) => assert e is .Mqtt(.Refused(vircolac.mqtt.Refusal { code: 0x87, .. })),
+            }
+        }
+    }
+}
+
+test "sim: nonsense is counted, and does no harm" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()? }, Options {}) { d =>
+            assert wish_of(d)? == 1
+            d.send(say(JUNK))?
+            d.send(say(WISH))?
+            assert d.next_within(HALF)? is .Some(.Change(Change { version: 11, .. }))
+            assert d.malformed() == 7 && d.reconnects() == 0
+            d.send_confirmed(say("end"), HALF)?
+        }?
+        // Acknowledged, or it would come again for ever.
+        assert w.mail.is_empty()
+    }
+}
+
+test "sim: too many unread events" {
+    provide { Sim } {
+        let _ = with_device<Error>(World { account: me()? }, Options { inbox: 2 }) { d =>
+            assert wish_of(d)? == 1
+            for cue in [WISH, CALL, CALL, WISH, WISH] { d.send(say(cue))? }
+            d.flush(HALF)?
+            assert d.next_within(HALF)? is .Some(.Change(Change { version: 11, .. }))
+            assert d.next_within(HALF)? is .Some(.Call(_))
+            assert d.dropped() == 1
+            // The changes that had no room are in the twin.
+            assert wish_of(d)? == 4
+        }?
+    }
+}
+
+test "sim: no change comes before the twin that it belongs to" {
+    provide { Sim } {
+        let _ = with_device<Error>(World { account: me()?, eager: true }, Options {}) { d =>
+            d.send(say(WISH))?
+            assert wish_of(d)? == 2
+            // One change is missed, and the next is told before we could ask.
+            d.send(say(MISS))?
+            assert wish_of(d)? == 4
+            d.send(say(WISH))?
+            assert d.next_within(HALF)? is .Some(.Change(Change { version: 14, .. }))
+        }?
+    }
+}
