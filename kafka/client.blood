@@ -129,10 +129,7 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
     let seed: u64 = 0
     for i in 0u64..8 { seed = seed << 8 | raw[i].to_u64() }
     let first = open_any(mut servers, options)?
-    let intake = match options.read {
-        .Some(r) => Intake.new(r.topics, !(r.group is .None), r.start, r.auto_commit, r.ahead, options.max_response),
-        .None => Intake.new([], false, .Latest, false, 0, 0),
-    }
+    let intake = Intake.new(options.read ?? Read { topics: [] }, options.max_response)
     Client {
         options: options.clone()
         servers: std.sync.Mutex.new(servers)
@@ -471,9 +468,6 @@ const REFRESH: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
 /// Between two looks, when the first didn't settle it.
 const AGAIN: std.time.Duration = std.time.Duration { ns: 100_000_000 }
 
-/// Between two looks for a topic nobody knows. See `STRIKES`.
-const PATIENCE: std.time.Duration = std.time.Duration { ns: 500_000_000 }
-
 priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
     let delays = vircolac.Backoff.new(c.options.reconnect, c.seed)
     let conn = c.first.with { mut f => std.mem.replace(mut f, .None) }
@@ -768,6 +762,8 @@ priv fn keep_group(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.s
     let next: u64 = 0
     loop {
         let last = !(c.stopped() is .None)
+        // Nothing to commit and nothing to leave.
+        if last && c.state.with({ mut s => s.in.epoch }) == 0 { break }
         let worked: Result<u64, Error> = try {
             if coordinator is .None { coordinator = .Some(look_up(c, group, mut conn)?) }
             serve_group(c, group, coordinator ?? -1, mut conn, next, last)?
@@ -819,7 +815,6 @@ priv fn look_up(c: Client, group: str, mut conn: Option<Connection>) -> i32 need
 /// Commits, and tells the group that we are here. Returns when to do so again.
 priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connection>, due: u64, last: bool) -> u64 needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {
     let limit = if last { c.options.close_timeout } else { c.options.request_timeout }
-    let most = c.options.max_response
     let joined = c.state.with { mut s => s.in.epoch > 0 }
     if joined { save(c, group, node, mut conn, limit)? }
     if last {

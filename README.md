@@ -8,6 +8,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 | `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
+| `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
 | `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
@@ -174,6 +175,51 @@ When the broker goes away, the client connects again as described for NATS. Then
 
 Not supported: transactions, `basic.get`, bindings between exchanges, logins other than by user name and password.
 
+## Kafka quick start
+
+```blood
+priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+    let read = vircolac.kafka.Read { topics: ["greetings"], group: .Some("readers") }
+    let client = vircolac.kafka.Client.open("kafka://localhost", vircolac.kafka.Options { read: .Some(read) })?
+    defer vircolac.kafka.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+
+        client.publish("greetings", b"hello")?
+        client.flush(std.time.seconds(5))?
+
+        if client.next() is .Some(r) {
+            std.sys.Stdio.eprintln(std.text.from_utf8_lossy(r.value ?? []))
+            let _ = client.commit(r)
+        }
+    }
+}
+```
+
+`main` is the same as for NATS. `kafkas://` is Kafka over TLS, on port 9093; the scheme is ours, Kafka has none. One broker in the URL is enough, but name several in case that one is down.
+
+Sending:
+
+- `publish` and `send` queue a message, and wait only when `Options.max_pending` bytes are queued or unanswered. `send_confirmed` waits until all replicas in sync have the message, and says where it is. `flush` does that for all of them at once, and fails if one was refused.
+- **As long as the client lives, each message arrives once and in order**, also when brokers die: they recognise what they have already. If the program itself sends again after a timeout or a restart, that is a new message to them.
+- Messages with the same `key` go to the same partition, the one the Java client would choose. Without a key, partitions take turns.
+- A message that a broker refuses doesn't hold up the others. `client.refused()` counts them.
+
+Reading:
+
+- `Read` says what to read, once and for the whole client; `next` returns messages from all partitions. Open a second client for a second group.
+- **`commit` covers a message and everything before it in its partition**: that is how Kafka counts. So don't commit while an earlier message is still being handled. Commits are sent every `commit_every`, and on `close`; `flush_commits` waits for them.
+- When members come and go, partitions move. `commit` answers `false` if this one belongs to somebody else by now; that member starts at the last commit, so **messages can be read twice**.
+- Without a group, the client reads all partitions from `start` on, and nobody remembers how far it got.
+- Messages of transactions that were taken back are left out.
+
+When a broker goes away, the client finds the new leaders by itself. It gives up only when no broker answers for as long as `Options.reconnect` says, or when a broker is too old. Groups use the protocol of KIP-848, which needs Kafka 4.0. Everything else was made for 3.1 or later, but is only tested with 4.3.
+
+For a login, put the user and password into the URL or the options, and choose `Options.login`: `.Plain`, `.ScramSha256` or `.ScramSha512`.
+
+Not supported: sending in transactions, the older group protocol, seeking, share groups, Kerberos and OAuth.
+
 ## Adding it to a project
 
 Core uses Blood's own `schedule` package, which needs the clock. Allow that in your `package.blood`:
@@ -191,7 +237,7 @@ blood pkg add github:aoprisan/vircolac@v0.1.0 --path mqtt --name vircolac.mqtt -
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
 ```
 
-Take only the protocols you need.
+Take only the protocols you need. Kafka isn't in v0.1.0 yet.
 
 For TLS, add a second grant, because Blood's `tls` package needs file access, and then the package:
 
@@ -208,7 +254,7 @@ blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --c
 
 ## Working on it
 
-CI runs all of this on every push, the self-checks included, against a real NATS server, Mosquitto and RabbitMQ.
+CI runs all of this on every push, the self-checks included, against a real NATS server, Mosquitto, RabbitMQ and Kafka.
 
 ```sh
 just          # check, test, lint; needs no server. The first run takes about two minutes
@@ -216,13 +262,12 @@ just sim      # only the tests in virtual time
 just selfcheck  # needs nats-server on localhost:4222
 just mqtt-selfcheck  # needs an MQTT broker on localhost:1883
 just amqp-selfcheck  # needs RabbitMQ on localhost:5672
+just kafka-selfcheck  # needs Kafka 4.0 or later on localhost:9092
 ```
 
 ## Roadmap
 
-1. Kafka
-
-Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
+Nothing is decided. Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
 
 ## Licence
 

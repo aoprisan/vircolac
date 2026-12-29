@@ -1,0 +1,544 @@
+/// The client against the model broker behind sockets of the simulated network.
+namespace vircolac.kafka
+
+/// Virtual time on the VM. `std.sim.NetEnv` isn't used: its clock doesn't follow `with_timeout`.
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Dns.Memory,
+    std.sys.Random.Fixed,
+    std.tasks.Tasks.Deterministic,
+    std.tasks.SimClock,
+    vircolac.Transport.Tcp,
+}
+
+const URL: str = "kafka://127.0.0.1"
+const HALF: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+/// The broker stores a message with one of these values and then misbehaves, once: it hangs up, or
+/// never answers.
+const QUIT: str = "!quit"
+const HUSH: str = "!hush"
+
+priv struct Fake {
+    listener: std.os.Fd
+    broker: std.sync.Mutex<Broker>
+}
+
+priv fn fake_close(move f: Fake) needs { std.sys.Net } {
+    let Fake { listener, broker } = move f
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move broker)
+}
+
+priv struct Broker {
+    world: World
+    /// The newest version of every request it knows.
+    newest: i16 = 99
+    mute: bool = false
+    /// Answers something else than what was asked.
+    confused: bool = false
+    /// Answers SCRAM without knowing the password.
+    impostor: bool = false
+    cues: Vec<str> = []
+    /// Requests by number, in order.
+    log: Vec<i16> = []
+    connects: u64 = 0
+    committed: Vec<i64> = [-1, -1, -1]
+    /// Of the group's only member.
+    epoch: i32 = 0
+}
+
+priv fn broker() -> Broker {
+    let world = World.new()
+    world.logs.for_each_mut { _at, mut l => l.leader = 1 }
+    Broker { world }
+}
+
+priv fn listing(b: Broker) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_i32(mut out, 0)
+    put_count(mut out, 1)
+    put_i32(mut out, 1)
+    put_text(mut out, "127.0.0.1")
+    put_i32(mut out, 9092)
+    put_null(mut out)
+    put_tags(mut out)
+    put_null(mut out)
+    put_i32(mut out, 1)
+    let topics = b.world.layout(["a", "b"])
+    put_count(mut out, topics.len())
+    for i in 0..topics.len() {
+        put_i16(mut out, 0)
+        put_text(mut out, topics[i].name)
+        put_uuid(mut out, Uuid { high: 0, low: i + 1 })
+        put_i8(mut out, 0)
+        put_count(mut out, topics[i].partitions.len())
+        for p in topics[i].partitions {
+            put_i16(mut out, 0)
+            put_i32(mut out, p.index.to_i32())
+            put_i32(mut out, p.leader)
+            put_i32(mut out, 0)
+            for _j in 0u64..3 { put_count(mut out, 0) }
+            put_tags(mut out)
+        }
+        put_i32(mut out, 0)
+        put_tags(mut out)
+    }
+    put_tags(mut out)
+    out
+}
+
+/// Answers with something for each partition in a request. Every request names topics and
+/// partitions alike, and the answers do too. `one` gets the offset or the records with it, if any.
+priv fn each<E>(api: i16, mut r: std.bytes.Reader, mut out: std.bytes.Bytes, one: (Place, i64, Vec<u8>, mut std.bytes.Bytes) -> () from { one } fails E) fails { ProtocolError, E } {
+    let topics = get_count(mut r)?
+    put_count(mut out, topics)
+    for _i in 0..topics {
+        let topic = get_text(mut r)?
+        put_text(mut out, topic)
+        let partitions = get_count(mut r)?
+        put_count(mut out, partitions)
+        for _j in 0..partitions {
+            let at = Place { topic: topic.clone(), partition: get_partition(mut r)? }
+            let offset: i64 = 0
+            let raw: Vec<u8> = []
+            if api == PRODUCE.key { raw = get_blob(mut r)? ?? [] } else {
+                if api != OFFSET_COMMIT.key { let _ = get_i32(mut r)? }
+                offset = get_i64(mut r)?
+                if api == FETCH.key { let _ = r.take(4 + 8 + 4) }
+                if api == OFFSET_COMMIT.key {
+                    let _ = get_i32(mut r)?
+                    let _ = get_maybe(mut r)?
+                }
+            }
+            skip_tags(mut r)?
+            put_i32(mut out, at.partition.to_i32())
+            one(at, offset, raw, mut out)?
+        }
+        skip_tags(mut r)?
+        put_tags(mut out)
+    }
+}
+
+/// The body of the answer to one request.
+priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Bytes fails { ProtocolError } {
+    let out = std.bytes.Bytes.new()
+    b.log.push(api)
+    if api == API_VERSIONS.key {
+        b.connects += 1
+        put_i16(mut out, 0)
+        put_i32(mut out, 100)
+        for key in 0i16..100 {
+            put_i16(mut out, key)
+            put_i16(mut out, 0)
+            put_i16(mut out, b.newest)
+        }
+        put_i32(mut out, 0)
+    } else if api == SASL_HANDSHAKE.key {
+        put_i16(mut out, 0)
+        put_i32(mut out, 0)
+    } else if api == SASL_AUTHENTICATE.key {
+        let _ = get_i32(mut r)?
+        let said = std.text.from_utf8_lossy(r.take(r.remaining()) ?? [])
+        let reply = if b.impostor { if said.starts_with("n,,") { "r=${said[said.len() - 32..]}x,s=AAAA,i=1" } else { "v=AAAA" } } else { "" }
+        put_i16(mut out, if b.impostor || said == "\u{0}joe\u{0}pw" { 0 } else { 58 })
+        put_i16(mut out, -1)
+        put_i32(mut out, reply.len().to_i32())
+        out.push_str(reply)
+    } else if api == METADATA.key {
+        return listing(b)
+    } else if api == INIT_PRODUCER.key {
+        b.world.given += 1
+        put_i32(mut out, 0)
+        put_i16(mut out, 0)
+        put_i64(mut out, b.world.given)
+        put_i16(mut out, 0)
+        put_tags(mut out)
+    } else if api == PRODUCE.key {
+        let _ = get_maybe(mut r)?
+        let _ = get_i16(mut r)?
+        let _ = get_i32(mut r)?
+        each<ProtocolError>(api, mut r, mut out) { at, _offset, raw, mut out =>
+            for b0 in decode_batches(raw)? { for x in decode_records(b0, "", 0, 0, 0, 1_000_000)? {
+                let text = std.text.from_utf8_lossy(x.value ?? [])
+                if text == "!fence" { b.epoch += 1 }
+                if text.starts_with("!") && !b.cues.contains(text) { b.cues.push(text) }
+            } }
+            let o = b.world.store(1, at, raw)
+            put_i16(mut out, o.code)
+            put_i64(mut out, o.offset)
+            put_i64(mut out, -1)
+            put_i64(mut out, 0)
+            put_count(mut out, 0)
+            put_null(mut out)
+            put_tags(mut out)
+        }?
+        put_i32(mut out, 0)
+        put_tags(mut out)
+    } else if api == FETCH.key {
+        let _ = r.take(4 * 4 + 1 + 4 * 2)
+        put_i32(mut out, 0)
+        put_i16(mut out, 0)
+        put_i32(mut out, 0)
+        each<ProtocolError>(api, mut r, mut out) { at, from, _raw, mut out =>
+            put_i16(mut out, 0)
+            for _i in 0u64..3 { put_i64(mut out, 0) }
+            put_count(mut out, 0)
+            put_i32(mut out, -1)
+            let records: Vec<u8> = []
+            if b.world.logs.get_view(at) is .Some(l) {
+                for i in from.to_u64()..l.values.len() { records.append_move(stored([std.text.from_utf8_lossy(l.values[i])], 0, i.to_i64(), 0)) }
+            }
+            put_blob(mut out, records)
+            put_tags(mut out)
+        }?
+        put_tags(mut out)
+    } else if api == LIST_OFFSETS.key {
+        let _ = r.take(5)
+        put_i32(mut out, 0)
+        each<ProtocolError>(api, mut r, mut out) { _at, _offset, _raw, mut out =>
+            put_i16(mut out, 0)
+            put_i64(mut out, -1)
+            put_i64(mut out, 0)
+            put_i32(mut out, 0)
+            put_tags(mut out)
+        }?
+        put_tags(mut out)
+    } else if api == FIND_COORDINATOR.key {
+        put_i32(mut out, 0)
+        put_i16(mut out, 0)
+        put_null(mut out)
+        put_i32(mut out, 1)
+        put_text(mut out, "127.0.0.1")
+        put_i32(mut out, 9092)
+        put_tags(mut out)
+    } else if api == GROUP_HEARTBEAT.key {
+        let _ = get_text(mut r)?
+        let _ = get_text(mut r)?
+        let epoch = get_i32(mut r)?
+        // A member we don't know, or not any more.
+        let known = epoch == 0 || epoch == b.epoch
+        if epoch == 0 { b.epoch += 1 }
+        put_i32(mut out, 0)
+        put_i16(mut out, if known || epoch == -1 { 0 } else { FENCED_MEMBER })
+        put_null(mut out)
+        put_text(mut out, "m")
+        put_i32(mut out, b.epoch)
+        put_i32(mut out, 100)
+        if epoch == 0 {
+            put_i8(mut out, 1)
+            put_count(mut out, 1)
+            put_uuid(mut out, Uuid { high: 0, low: 1 })
+            put_count(mut out, 3)
+            for p in 0i32..3 { put_i32(mut out, p) }
+            put_tags(mut out)
+            put_tags(mut out)
+        } else { put_i8(mut out, -1) }
+        put_tags(mut out)
+    } else if api == OFFSET_COMMIT.key {
+        let _ = get_text(mut r)?
+        let epoch = get_i32(mut r)?
+        let _ = get_text(mut r)?
+        let _ = get_maybe(mut r)?
+        put_i32(mut out, 0)
+        each<ProtocolError>(api, mut r, mut out) { at, offset, _raw, mut out =>
+            if epoch == b.epoch { b.committed[at.partition.to_u64()] = offset }
+            put_i16(mut out, if epoch == b.epoch { 0 } else { STALE_MEMBER })
+            put_tags(mut out)
+        }?
+        put_tags(mut out)
+    } else if api == OFFSET_FETCH.key {
+        put_i32(mut out, 0)
+        put_count(mut out, 1)
+        put_text(mut out, "g")
+        put_count(mut out, 1)
+        put_text(mut out, "a")
+        put_count(mut out, 3)
+        for p in 0u64..3 {
+            put_i32(mut out, p.to_i32())
+            put_i64(mut out, b.committed[p])
+            put_i32(mut out, 0)
+            put_null(mut out)
+            put_i16(mut out, 0)
+            put_tags(mut out)
+        }
+        put_tags(mut out)
+        put_i16(mut out, 0)
+        put_tags(mut out)
+        put_tags(mut out)
+    } else if api == CREATE_TOPICS.key {
+        put_i32(mut out, 0)
+        put_count(mut out, 1)
+        put_text(mut out, "x")
+        put_i16(mut out, 36)
+        put_text(mut out, "exists")
+    }
+    out
+}
+
+priv fn answer_to_one(mut b: Broker, api: i16, raw: Vec<u8>) -> Result<std.bytes.Bytes, ProtocolError> {
+    let r = std.bytes.Reader.new(raw)
+    try hear(mut b, api, mut r)
+}
+
+/// How many connections it can serve at a time.
+const PLACES: u64 = 5
+
+priv fn serve(f: Fake) needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let fd = loop {
+            match move (try std.sys.Net.accept_nonblocking(f.listener)) {
+                .Ok(found) => break found,
+                .Err(_) => {}
+            }
+            if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { return }
+        }
+        let _done: Option<()> = try serve_one(fd, f.broker)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn serve_one(fd: std.os.Fd, broker: std.sync.Mutex<Broker>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled, ProtocolError } {
+    let raw = std.bytes.Bytes.new()
+    let hushed = false
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut raw, 4_096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.tasks.sleep(std.time.millis(2))?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { return }
+        if raw.len() < 4 { continue }
+        let head = std.bytes.Reader.new(raw.view_of())
+        let size = get_i32(mut head)?.to_u64()
+        if raw.len() < 4 + size { continue }
+        let api = get_i16(mut head)?
+        let _ = get_i16(mut head)?
+        let id = get_i32(mut head)?
+        let name = get_i16(mut head)?
+        let _ = head.take(std.num.max(name, 0).to_u64())
+        let plain = api == API_VERSIONS.key || api == SASL_HANDSHAKE.key || api == SASL_AUTHENTICATE.key
+        if !plain { skip_tags(mut head)? }
+        let was = broker.with { mut b => b.cues.len() }
+        let rest = raw.view_range(head.pos(), 4 + size).to_vec()
+        let body = broker.with { mut b => answer_to_one(mut b, api, rest) }
+        let answer = match body { .Ok(x) => x.clone(), .Err(e) => fail e }
+        let cue = broker.with { mut b => if b.cues.len() > was { b.cues[was].clone() } else if b.mute { HUSH.clone() } else { "" } }
+        raw.clear()
+        if cue == QUIT { return }
+        if cue == HUSH { hushed = true }
+        if hushed { continue }
+        let out = std.bytes.Bytes.new()
+        put_i32(mut out, (answer.len() + if plain { 4 } else { 5 }).to_i32())
+        put_i32(mut out, broker.with { mut b => if b.confused { id + 1 } else { id } })
+        if !plain { put_tags(mut out) }
+        out.push_bytes(answer)
+        std.sys.Net.send(fd, out)?
+    }
+}
+
+/// Runs `body` with a client of a fake broker, which is then given to `check`.
+@inline
+priv fn with_client<E>(b: Broker, url: str, options: Options, body: Client -> () from { body } fails E) -> Broker needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error, std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(9092), std.sys.ListenOptions {})?
+    let f = Fake { listener, broker: std.sync.Mutex.new(b.clone()) }
+    defer fake_close(move f)
+    scope {
+        let servers = fork { all { serve(f), serve(f), serve(f), serve(f), serve(f) } }
+        defer std.tasks.Task.cancel(move servers)
+        let c = Client.open(url, options)?
+        defer Client.release(move c)
+        scope {
+            let io = fork { c.run() }
+            defer c.close(move io)
+            body(c)?
+        }
+    }
+    f.broker.with { mut b => b.clone() }
+}
+
+priv fn reading(group: Option<str>) -> Options {
+    Options { read: .Some(Read { topics: ["a"], group: group.clone(), commit_every: std.time.millis(50) }) }
+}
+
+priv fn to(partition: u32, text: str) -> Message { Message { topic: "a", partition: .Some(partition), value: .Some(std.bytes.of_str(text)) } }
+
+test "sim: sends, reads and says where it is" {
+    provide { Sim } {
+        let _ = with_client<Error>(broker(), URL, reading(.None)) { c =>
+            assert c.send_confirmed(to(1, "1"), HALF)? == Position { partition: 1, offset: 0 }
+            assert c.send_confirmed(to(1, "2"), HALF)? == Position { partition: 1, offset: 1 }
+            for i in 0i64..2 { assert c.next_within(HALF)? is .Some(Record { partition: 1, offset, .. }) && offset == i }
+            assert c.refused() == (0, .None) && c.reconnects() == 0 && c.status() is .Connected
+        }?
+    }
+}
+
+test "sim: an answer that is lost doesn't double the message" {
+    provide { Sim } {
+        let b = with_client<Error>(broker(), URL, Options { request_timeout: std.time.millis(100) }) { c =>
+            for text in ["1", QUIT, "2", HUSH, "3"] { c.send(to(0, text))? }
+            c.flush(HALF)?
+            assert c.reconnects() >= 1 && c.refused().0 == 0
+        }?
+        let .Some(l) = b.world.logs.get_view(Place { topic: "a", partition: 0 }) else { return assert false }
+        assert l.values == [b"1".to_vec(), std.bytes.of_str(QUIT), b"2".to_vec(), std.bytes.of_str(HUSH), b"3".to_vec()]
+    }
+}
+
+test "sim: a refused message is reported, by flush too" {
+    provide { Sim } {
+        let _ = with_client<Error>(broker(), URL, Options {}) { c =>
+            assert (try c.send_confirmed(to(0, "bad"), HALF)) is .Err(.Refused(Refusal { code: 87, .. }))
+            c.send(to(0, "bad"))?
+            c.send(to(0, "1"))?
+            assert (try c.flush(HALF)) is .Err(.Refused(Refusal { code: 87, .. }))
+            assert c.refused().0 == 2 && c.stopped() is .None
+            c.flush(HALF)?
+        }?
+    }
+}
+
+test "sim: what can't be sent is refused at once" {
+    provide { Sim } {
+        let _ = with_client<Error>(broker(), URL, Options { max_pending: 1000 }) { c =>
+            assert (try c.publish("no topic", [])) == .Err(.Invalid(.Topic))
+            assert (try c.send(Message { topic: "a", value: .None, timestamp: .Some(-1) })) == .Err(.Invalid(.Timestamp))
+            assert (try c.publish("a", Vec.filled(1000, 1u8))) is .Err(.TooLarge { max: 1000, .. })
+            assert (try c.create_topic(Topic { name: "x" }, HALF)) == .Err(.Refused(Refusal { code: 36, text: "exists" }))
+            assert !c.commit(Record { topic: "a", partition: 0, offset: 0, timestamp: 0, key: .None, value: .None, headers: [], ticket: 1 })
+        }?
+    }
+}
+
+/// Stops the client while a message waits for room.
+priv fn stop_in_between(c: Client) -> Result<(), Error> needs { std.tasks.Tasks } {
+    scope {
+        let other = fork {
+            let _ = try std.tasks.sleep(std.time.millis(20))
+            stop(c, .Conn(.Closed))
+        }
+        let sent = try c.publish("a", b"one too many")
+        let _ = std.tasks.Task.join(move other)
+        sent
+    }
+}
+
+test "sim: publishing waits for room" {
+    provide { Sim } {
+        let _ = with_client<Error>(broker(), URL, Options { max_pending: 160 }) { c =>
+            for i in 0u64..20 {
+                c.send(to(0, "$i"))?
+                assert c.state.with { mut s => s.out.stored } <= 160
+            }
+            c.flush(HALF)?
+            // The broker never answers this one, so there is no room for the last.
+            for text in [HUSH, "1", "2", "3"] { c.send(to(0, text))? }
+            assert stop_in_between(c) == .Err(.Conn(.Closed))
+        }?
+    }
+}
+
+/// What happens on closing is left to the self-check: `WaitFlag` doesn't wait on the VM.
+test "sim: a group goes on where it was, and commits" {
+    provide { Sim } {
+        let b = broker()
+        b.committed = [-1, 1, -1]
+        let after = with_client<Error>(b, URL, reading(.Some("g"))) { c =>
+            for i in 0u64..3 { c.send(to(1, "$i"))? }
+            // The first one was committed by someone before us.
+            let .Some(one) = c.next_within(HALF)? else { return assert false }
+            assert one.offset == 1 && c.commit(one) && c.member() == "m" && c.assigned().len() == 3
+            c.flush_commits(HALF)?
+            let .Some(two) = c.next_within(HALF)? else { return assert false }
+            assert two.offset == 2 && c.commit(two)
+            c.flush_commits(HALF)?
+        }?
+        assert after.committed == [-1, 3, -1]
+    }
+}
+
+/// Why a client can't even get in.
+priv fn locked_out(b: Broker, url: str, options: Options) -> Option<Error> needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    let _ = with_client<Error>(b, url, options) { _c => {} } catch {
+        std.sys.IoError { .. } => return .None
+        e => return .Some(e)
+    }
+    .None
+}
+
+test "sim: a member that was thrown out joins again and reads on" {
+    provide { Sim } {
+        let after = with_client<Error>(broker(), URL, reading(.Some("g"))) { c =>
+            c.send(to(1, "0"))?
+            let .Some(one) = c.next_within(HALF)? else { return assert false }
+            assert c.commit(one)
+            c.flush_commits(HALF)?
+            // Nobody else is there, so the broker counts on.
+            c.send(to(1, "!fence"))?
+            c.send(to(1, "2"))?
+            let last: i64 = 0
+            while last < 2 {
+                let .Some(r) = c.next_within(HALF)? else { return assert false }
+                last = r.offset
+            }
+            std.tasks.sleep(std.time.millis(250)) ?? ()
+            assert !c.commit(one)
+            let .Some(again) = c.next_within(HALF)? else { return assert false }
+            assert again.offset == 1 && c.commit(again) && c.stopped() is .None
+            c.flush_commits(HALF)?
+        }?
+        assert after.committed == [-1, 2, -1]
+    }
+}
+
+test "sim: a broker that is silent or too old" {
+    provide { Sim } {
+        let quick = Options { connect_timeout: std.time.millis(20) }
+        let deaf = broker()
+        deaf.mute = true
+        assert locked_out(deaf, URL, quick) == .Some(.Conn(.Timeout))
+        let odd = broker()
+        odd.confused = true
+        assert locked_out(odd, URL, quick) == .Some(.Protocol(.BadAnswer))
+        let old = broker()
+        old.newest = 3
+        let _ = with_client<Error>(old, URL, Options {}) { c =>
+            assert (try c.send_confirmed(to(0, "1"), HALF)) is .Err(.Unsupported { .. })
+            assert c.next() is .None
+        }?
+    }
+}
+
+test "sim: logins" {
+    provide { Sim } {
+        let _ = with_client<Error>(broker(), "kafka://joe:pw@127.0.0.1", Options {}) { c => let _ = c.send_confirmed(to(0, "1"), HALF)? }?
+        assert locked_out(broker(), "kafka://joe@127.0.0.1", Options { password: "wrong" }) is .Some(.Refused(Refusal { code: 58, .. }))
+        let fake = broker()
+        fake.impostor = true
+        assert locked_out(fake, "kafka://joe:pw@127.0.0.1", Options { login: .ScramSha256 }) is .Some(.Refused(Refusal { code: 58, .. }))
+    }
+}
+
+priv fn why_not(url: str, options: Options) -> Option<Error> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    match move (try Client.open(url, options)) {
+        .Ok(c) => {
+            Client.release(move c)
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "sim: without a broker it gives up when told to" {
+    provide { Sim } {
+        assert why_not(URL, Options {}) is .Some(.Conn(_))
+        assert why_not("nats://127.0.0.1", Options {}) is .Some(.Conn(_))
+        assert why_not(URL, Options { read: .Some(Read { topics: ["no topic"] }) }) == .Some(.Invalid(.Topic))
+    }
+}

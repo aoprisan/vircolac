@@ -59,8 +59,9 @@ pub struct Sending {
     raw: Vec<u8>
     /// A request with it has no answer yet.
     busy: bool = true
-    /// The broker may have it, for all we know.
-    doubtful: bool = true
+    /// A broker may have it from an earlier request, for all we know. Another broker's refusal
+    /// doesn't settle that.
+    doubtful: bool = false
 }
 
 /// The final answer to a message: where it is, or why it isn't.
@@ -71,8 +72,8 @@ pub struct Sent { number: u64, result: Result<Position, Error> }
 @derive(Copy, Eq, Show)
 pub struct Position { pub partition: u32, pub offset: i64 }
 
-/// About ten seconds of asking. Until then, the topic may just be too new.
-const STRIKES: u64 = 20
+/// About ten seconds of asking, see `AGAIN`. Until then, the topic may just be too new.
+const STRIKES: u64 = 100
 
 /// Messages without a key change the partition after this many bytes.
 const STICKY: u64 = 16_384
@@ -169,6 +170,8 @@ pub fn Outbox.learn(mut o: Outbox, topics: Vec<TopicInfo>) {
         for q in waiting { place(mut o, t.name, q) }
         for p in t.partitions { if p.leader < 0 && has_work(o, Place { topic: t.name.clone(), partition: p.index }) { o.stale = true } }
     }
+    // A topic that came up after we asked isn't in the answer.
+    o.topics.for_each { _name, t => if t.partitions == 0 { o.stale = true } }
 }
 
 priv fn has_work(o: Outbox, at: Place) -> bool {
@@ -193,7 +196,7 @@ pub fn Outbox.nameless(o: Outbox) -> bool {
     if o.producer is .None { return !o.open.is_empty() }
     if !o.renewing { return false }
     let doubt = false
-    o.lanes.for_each { _at, l => if l.batch is .Some(b) && b.doubtful { doubt = true } }
+    o.lanes.for_each { _at, l => if l.batch is .Some(b) && (b.busy || b.doubtful) { doubt = true } }
     !doubt
 }
 
@@ -252,7 +255,7 @@ const MAX_REQUEST: u64 = 4_194_304
 
 priv fn again(mut l: Lane) {
     if std.mem.replace(mut l.batch, .None) is .Some(b) {
-        l.batch = .Some(Sending { messages: b.messages.clone(), raw: b.raw.clone() })
+        l.batch = .Some(Sending { messages: b.messages.clone(), raw: b.raw.clone(), doubtful: b.doubtful })
     }
 }
 
@@ -274,8 +277,8 @@ pub fn Outbox.answered(mut o: Outbox, places: Vec<Place>, all: Vec<Outcome>) -> 
     let well = true
     let left = places.clone()
     for r in all {
-        let .Some(i) = left.find_index({ p => p == r.place }) else { continue }
-        let _ = try left.remove(i)
+        if !left.contains(r.place) { continue }
+        left.retain({ p => p != r.place })
         if !one_answer(mut o, r) { well = false }
     }
     // An answer that leaves something out is as good as none.
@@ -306,7 +309,8 @@ priv fn one_answer(mut o: Outbox, r: Outcome) -> bool {
     if passes(r.code) {
         o.stale = true
         let unsure = r.code == TIMED_OUT || r.code == APPEND_UNSURE
-        let _ = o.lanes.modify(r.place) { mut x => rest(mut x, unsure) }
+        let doubtful = unsure || b.doubtful
+        let _ = o.lanes.modify(r.place) { mut x => rest(mut x, doubtful) }
         return false
     }
     if r.code == OUT_OF_ORDER || r.code == UNKNOWN_PRODUCER || r.code == BAD_PRODUCER_EPOCH {

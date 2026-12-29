@@ -17,6 +17,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 10. **AMQP 0-9-1.** `amqp/`: codec checked against the bytes of Pika, `session.blood` (pure bookkeeping of channels, confirms, requests, consumers and what to set up again) and a client around it. The property tests run the session against a model of a broker (`broker_tests.blood`) over a wire that breaks anywhere; the same model sits behind the simulated socket. Checked by hand against RabbitMQ 3.12.1: plain and TLS, cut connections, `kill -9` of the broker, connections closed by the administrator, full queues, wrong logins, and Pika on the other end. Not covered by a test: that bytes left over from a lost connection aren't sent on the next (`s.wire.clear()`).
 
+11. **Kafka.** `kafka/`: codec and record batches checked against the bytes of Kafka's Java classes, `outbox.blood` (pure: batches, sequence numbers, what to send again), `intake.blood` (pure: positions, partitions that come and go, commits) and a client around them. One request at a time per connection; each broker gets one for sending and one for fetching, one task looks after the cluster and one after the group. The property tests run the outbox against model brokers that lose answers, move partitions and forget producers, and the intake against logs with gaps and aborted transactions. Checked by hand against three nodes of Kafka 4.3.2: plain, TLS, all logins, `kill -9` of each node under load, cut connections, members of a group that join, freeze and die, transactions made by librdkafka, and librdkafka reading what we wrote. Not covered by a test: the last commit on `close`, except by the self-check.
+
 ## Next
 
-Kafka.
+Nothing is decided.

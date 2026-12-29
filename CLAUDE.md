@@ -1,6 +1,6 @@
 # vircolac
 
-Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `amqp` the AMQP 0-9-1 client, `tls` a TLS layer for any transport. Kafka comes later.
+Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `amqp` the AMQP 0-9-1 client, `kafka` the Kafka client, `tls` a TLS layer for any transport.
 
 ## Ground rules for Blood
 
@@ -8,13 +8,13 @@ Message-broker clients for the Blood language: one repository, one package per p
 - Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
 - After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
 - Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).
-- CI (`.github/workflows/ci.yml`) does the same on every push, and runs the three self-checks against a real NATS server, Mosquitto and RabbitMQ. It pins Blood by version and checksum: change both together with `workspace.blood`.
+- CI (`.github/workflows/ci.yml`) does the same on every push, and runs the self-checks against a real NATS server, Mosquitto, RabbitMQ and Kafka. It pins Blood by version and checksum: change both together with `workspace.blood`.
 
 ## Design rules
 
 - **Pure codec in the middle.** No `needs`. Untrusted input fails and never traps: check lengths before indexing. Encoders check their arguments, so a subject can't smuggle in a second command.
 - **I/O behind services.** Libraries declare `needs` and never provide a host layer. Only `examples` may.
-- **No generic broker API.** Share plumbing, keep each protocol's API native. NATS, MQTT and AMQP each have their own `Message`: their fields differ.
+- **No generic broker API.** Share plumbing, keep each protocol's API native. The protocols each have their own `Message`: their fields differ.
 - **Core may grow, but not break `nats`.** Add to it only what a second protocol will need too.
 - **Refinement types** for ranges the protocol fixes. A limit the server announces at run time, such as `max_payload`, needs a run-time check.
 - **Long-lived work is a loop**, run by a task inside a `scope`. Stored closures can't capture.
@@ -47,6 +47,10 @@ Message-broker clients for the Blood language: one repository, one package per p
 - A closure given to a test's `with_client` can't contain a `scope` that forks. Put that in a function.
 - `Task.join` doesn't fail, it returns a `Result`: `is .Ok(3)`.
 - Check that a test which kills a broker really did: the client's `reconnects()` has to go up.
+- In Kafka, "not the leader" from a new broker doesn't mean that the old one didn't store the batch. `Outbox` keeps the doubt (`Sending.doubtful`) until a broker settles it; without that, a new producer id doubles messages.
+- An answer about metadata only covers the topics that were asked for. What comes up meanwhile has to stay marked as stale.
+- `with_timeout` counts as parallel code: nothing outside may be changed in it, and what it uses can't be `linear`.
+- `std.sync.WaitFlag.wait_timeout` doesn't let other tasks run on the VM, so simulated tests can't see what a client does while `close` waits. To see values from a test on the VM, use `std.test.assert_eq_str`; `dbg` is refused there.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 
 ## Where things stand

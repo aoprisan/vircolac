@@ -1,0 +1,298 @@
+/// The reader against model partitions with gaps and transactions that were taken back, while a
+/// group gives and takes partitions.
+namespace vircolac.kafka
+
+/// A batch as a broker keeps it, starting at `base`. Kinds: 0 plain, 1 in a transaction, 2 aborts
+/// it, 3 commits it.
+priv fn stored(values: Vec<str>, producer: i64, base: i64, kind: u64) -> Vec<u8> {
+    let all: Vec<Message> = []
+    for v in values { all.push(Message { topic: "t", value: .Some(std.bytes.of_str(v)) }) }
+    if kind >= 2 { all = [Message { topic: "t", key: .Some([0, 0, 0, (kind - 2).to_u8()]), value: .None }] }
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(encode_batch(all, Origin { producer, epoch: 0, sequence: 0 }, .None, 0))
+    raw.put_u64_be(0, base.to_u64())
+    let flags: [u16; 4] = [0, 0x10, 0x30, 0x30]
+    raw.put_u16_be(21, flags[kind])
+    let sum = std.hash.crc32c(raw.view_range(21, raw.len()))
+    raw.put_u32_be(17, sum)
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv struct Shelf {
+    batches: Vec<(i64, i64, Vec<u8>)>
+    /// Producer, first offset and end of transactions that were taken back.
+    aborted: Vec<(i64, i64, i64)>
+    end: i64
+    /// The offsets a reader should see.
+    good: Vec<i64>
+    committed: i64
+}
+
+priv fn Shelf.make(mut t: std.Tape) -> Shelf {
+    let s = Shelf { batches: [], aborted: [], end: 0, good: [], committed: -1 }
+    // Open transactions: producer, first offset, and what it wrote.
+    let open: Vec<(i64, i64, Vec<i64>)> = []
+    for _i in 0..t.uint_span(1, 12) {
+        // Compaction leaves gaps.
+        if t.uint_span(0, 5) == 0 { s.end += 2 }
+        let kind = t.uint_span(0, 3)
+        let who = t.int_span(1, 2)
+        let at = open.find_index({ x => x.0 == who })
+        if kind >= 2 {
+            let .Some(i) = at else { continue }
+            let .Ok((_, first, wrote)) = (try open.remove(i)) else { continue }
+            s.batches.push((s.end, s.end + 1, stored([], who, s.end, kind)))
+            s.end += 1
+            if kind == 2 { s.aborted.push((who, first, s.end)) } else { s.good.append_cloned(wrote) }
+            continue
+        }
+        let values: Vec<str> = []
+        let offsets: Vec<i64> = []
+        for i in 0..t.uint_span(1, 4) {
+            offsets.push(s.end + i.to_i64())
+            values.push("${s.end + i.to_i64()}")
+        }
+        if kind == 0 {
+            s.good.append_cloned(offsets)
+        } else {
+            if at is .Some(i) {
+                open[i].2.append_cloned(offsets)
+            } else { open.push((who, s.end, offsets.clone())) }
+        }
+        s.batches.push((s.end, s.end + values.len().to_i64(), stored(values, if kind == 0 { 0 } else { who }, s.end, kind)))
+        s.end += values.len().to_i64()
+    }
+    // Brokers don't hand out what an open transaction may still change.
+    for (_, first, _) in open {
+        s.end = std.num.min(s.end, first)
+    }
+    let end = s.end
+    s.batches.retain({ b => b.0 < end })
+    s.good.retain({ o => o < end })
+    s.good.sort()
+    s
+}
+
+/// Some batches from the one with this offset on, perhaps cut off.
+priv fn Shelf.give(s: Shelf, at: Place, from: i64, most: u64) -> Got {
+    let records: Vec<u8> = []
+    let end = from
+    let n: u64 = 0
+    for (_, stop, raw) in s.batches {
+        if stop <= from { continue }
+        if n > most { break }
+        if n == most && n > 0 { records.append_move(raw[..raw.len() / 2].to_vec()) } else {
+            records.append_move(raw.clone())
+            end = stop
+        }
+        n += 1
+    }
+    let aborted: Vec<(i64, i64)> = []
+    for (who, first, stop) in s.aborted { if stop > from && first < end { aborted.push((who, first)) } }
+    Got { place: at.clone(), code: 0, aborted, records }
+}
+
+priv const TOPIC: Uuid = Uuid { high: 7, low: 7 }
+
+priv fn topic(partitions: u32) -> Vec<TopicInfo> {
+    let all: Vec<PartitionInfo> = []
+    for index in 0..partitions { all.push(PartitionInfo { index, leader: 1, epoch: 0 }) }
+    [TopicInfo { name: "t", id: TOPIC, code: 0, partitions: all }]
+}
+
+priv fn beat(partitions: Vec<u32>) -> Beat { Beat { code: 0, text: .None, member: "m", epoch: 1, interval_ms: 1000, assigned: .Some([(TOPIC, partitions.clone())]) } }
+
+/// Everything a reader sees, compared with what it should see. `next[p]` counts in `good`.
+priv struct Reader { next: Vec<u64>, held: Vec<Record>, fine: bool }
+
+priv fn Reader.see(mut x: Reader, shelves: Vec<Shelf>, r: Record) {
+    let p = r.partition.to_u64()
+    let good = shelves[p].good
+    if x.next[p] >= good.len() || good[x.next[p]] != r.offset || r.value != .Some(std.bytes.of_str("${r.offset}")) { x.fine = false }
+    x.next[p] += 1
+}
+
+priv fn first_after(good: Vec<i64>, offset: i64) -> u64 {
+    let n: u64 = 0
+    for g in good { if g < offset { n += 1 } }
+    n
+}
+
+test "reads everything once, in order, but nothing that was taken back" {
+    verify.property(seed: 3, trials: 800) { mut t =>
+        let shelves: Vec<Shelf> = [Shelf.make(mut t), Shelf.make(mut t)]
+        let s = Intake.new(Read { topics: ["t"], ahead: t.uint_span(100, 600) }, 100_000)
+        s.learn(topic(2))
+        let x = Reader { next: [0, 0], held: [], fine: true }
+        for _i in 0u64..200 {
+            let (lost, wants) = s.wants(1)
+            let starts: Vec<Outcome> = []
+            for w in lost { starts.push(Outcome { place: w.place.clone(), code: 0, offset: 0, text: .None }) }
+            let _ = s.placed(starts)
+            let got: Vec<Got> = []
+            for w in wants { got.push(shelves[w.place.partition.to_u64()].give(w.place, w.offset, t.uint_span(1, 3))) }
+            if !s.arrived(wants, got) { return false }
+            for _j in 0..t.uint_span(0, 5) { if s.take() is .Some((r, _)) { x.see(shelves, r) } }
+        }
+        while s.take() is .Some((r, _)) { x.see(shelves, r) }
+        x.fine && x.next[0] == shelves[0].good.len() && x.next[1] == shelves[1].good.len()
+    }
+}
+
+test "a group's partitions come and go without a gap" {
+    verify.property(seed: 4, trials: 800) { mut t =>
+        let shelves: Vec<Shelf> = [Shelf.make(mut t), Shelf.make(mut t)]
+        let s = Intake.new(Read { topics: ["t"], group: .Some("g"), ahead: 400 }, 100_000)
+        let x = Reader { next: [0, 0], held: [], fine: true }
+        let mine: Vec<u32> = []
+        let flying: Vec<(Vec<Want>, Vec<Got>)> = []
+        s.beaten(beat([]))
+        for i in 0u64..280 {
+            let ending = i > 80
+            match if ending { i % 5 + 2 } else { t.uint_span(0, 6) } {
+                0 => if t.uint_span(0, 3) == 0 { s.learn(topic(2)) },
+                1 => {
+                    mine = []
+                    for p in 0u32..2 { if t.draw<bool>() { mine.push(p) } }
+                    s.beaten(beat(mine))
+                }
+                2 => {
+                    if ending && s.stale { s.learn(topic(2)) }
+                    // While it is ours, only we commit, and reading goes on where the group is.
+                    let found: Vec<Outcome> = []
+                    for at in s.lost_places() {
+                        let p = at.partition.to_u64()
+                        // The client commits before it asks.
+                        if s.leaving.contains(at) { continue }
+                        found.push(Outcome { place: at.clone(), code: 0, offset: shelves[p].committed, text: .None })
+                        x.next[p] = first_after(shelves[p].good, shelves[p].committed)
+                    }
+                    let _ = s.found(found)
+                }
+                3 => {
+                    let (lost, wants) = s.wants(1)
+                    let starts: Vec<Outcome> = []
+                    for w in lost { starts.push(Outcome { place: w.place.clone(), code: 0, offset: 0, text: .None }) }
+                    let _ = s.placed(starts)
+                    let got: Vec<Got> = []
+                    for w in wants { got.push(shelves[w.place.partition.to_u64()].give(w.place, w.offset, t.uint_span(1, 3))) }
+                    flying.push((wants, got))
+                }
+                4 => while (try flying.remove(0)) is .Ok((wants, got)) {
+                    if !s.arrived(wants, got) { return false }
+                    if !ending { break }
+                },
+                5 => for _j in 0u64..4 {
+                    if s.take() is .Some((r, _)) {
+                        x.see(shelves, r)
+                        x.held.push(r.clone())
+                        if t.draw<bool>() && !s.commit(r) { return false }
+                    }
+                },
+                _ => {
+                    // An old message must not count for a partition we were given again.
+                    if !x.held.is_empty() {
+                        let r = x.held[t.uint_span(0, x.held.len() - 1)].clone()
+                        let ours = match s.parts.get_view(Place { topic: "t", partition: r.partition }) { .Some(p) => p.ticket == r.ticket, .None => false }
+                        if s.commit(r) != ours { return false }
+                    }
+                    let (places, offsets) = s.unsaved()
+                    let marks = s.marks
+                    let all: Vec<Outcome> = []
+                    for j in 0..places.len() {
+                        let p = places[j].partition.to_u64()
+                        if offsets[j] < shelves[p].committed { x.fine = false }
+                        shelves[p].committed = offsets[j]
+                        all.push(Outcome { place: places[j].clone(), code: 0, offset: -1, text: .None })
+                    }
+                    if !s.kept(places, offsets, all, marks) || s.saved != s.marks { return false }
+                }
+            }
+            if !x.fine { return false }
+        }
+        // In the end it has read all it was given.
+        while s.take() is .Some((r, _)) { x.see(shelves, r) }
+        for p in mine { if x.next[p.to_u64()] != shelves[p.to_u64()].good.len() { return false } }
+        x.fine
+    }
+}
+
+test "an offset that was deleted starts over" {
+    let s = Intake.new(Read { topics: ["t"], start: .Latest, ahead: 1000 }, 1000)
+    s.learn(topic(1))
+    let at = Place { topic: "t", partition: 0 }
+    let _ = s.placed([Outcome { place: at.clone(), code: 0, offset: 5, text: .None }])
+    let (_, wants) = s.wants(1)
+    assert wants.len() == 1 && wants[0].offset == 5
+    let _ = s.arrived(wants, [Got { place: at.clone(), code: OFFSET_OUT_OF_RANGE, aborted: [], records: [] }])
+    assert s.wants(1).0.len() == 1
+}
+
+/// A member of a group with three messages at hand.
+priv fn member() -> Intake {
+    let s = Intake.new(Read { topics: ["t"], group: .Some("g"), ahead: 1000 }, 1000)
+    s.learn(topic(1))
+    s.beaten(beat([0]))
+    let at = Place { topic: "t", partition: 0 }
+    let _ = s.found([Outcome { place: at.clone(), code: 0, offset: 0, text: .None }])
+    let (_, wants) = s.wants(1)
+    let _ = s.arrived(wants, [Got { place: at.clone(), code: 0, aborted: [], records: stored(["0", "1", "2"], 0, 0, 0) }])
+    s
+}
+
+test "a commit covers what came before, whatever the order" {
+    let s = member()
+    let .Some((first, _)) = s.take() else { return assert false }
+    let .Some((second, _)) = s.take() else { return assert false }
+    assert s.commit(second) && s.commit(first)
+    assert s.unsaved().1 == [2]
+    // A partition we have to hand over is committed first, but only once.
+    s.beaten(beat([]))
+    assert !s.commit(second) && s.owned().is_empty()
+    let (places, offsets) = s.unsaved()
+    assert places.len() == 1 && offsets == [2]
+    assert s.kept(places, offsets, [Outcome { place: places[0].clone(), code: 0, offset: -1, text: .None }], s.marks)
+    assert s.unsaved().0.is_empty()
+}
+
+test "a commit the group doesn't take for now is tried again" {
+    let s = member()
+    let .Some((first, _)) = s.take() else { return assert false }
+    assert s.commit(first)
+    let (places, offsets) = s.unsaved()
+    assert !s.kept(places, offsets, [Outcome { place: places[0].clone(), code: 14, offset: -1, text: .None }], s.marks)
+    assert !s.kept(places, offsets, [], s.marks) && s.saved < s.marks && s.unsaved().1 == [1]
+}
+
+test "nothing is committed for a group that has thrown us out" {
+    let s = member()
+    let .Some((first, _)) = s.take() else { return assert false }
+    assert s.commit(first)
+    s.beaten(beat([]))
+    s.expelled()
+    assert s.unsaved().0.is_empty()
+}
+
+test "being thrown out lets go of everything" {
+    let s = Intake.new(Read { topics: ["t"], group: .Some("g"), auto_commit: true, ahead: 1000 }, 1000)
+    s.learn(topic(1))
+    s.beaten(beat([0]))
+    let at = Place { topic: "t", partition: 0 }
+    let _ = s.found([Outcome { place: at.clone(), code: 0, offset: 0, text: .None }])
+    let (_, wants) = s.wants(1)
+    let _ = s.arrived(wants, [Got { place: at.clone(), code: 0, aborted: [], records: stored(["0"], 0, 0, 0) }])
+    let .Some((r, _)) = s.take() else { return assert false }
+    assert s.marks == 1 && s.unsaved().1 == [1]
+    s.expelled()
+    assert !s.commit(r) && s.unsaved().0.is_empty() && s.saved == s.marks && s.owned().is_empty()
+}
+
+test "a group that knows a topic before we do" {
+    let s = Intake.new(Read { topics: ["t"], group: .Some("g"), ahead: 1000 }, 1000)
+    s.stale = false
+    s.beaten(beat([0]))
+    assert s.stale && s.parts.is_empty() && s.moved
+    s.moved = false
+    s.learn(topic(1))
+    assert !s.stale && s.parts.len() == 1 && s.moved
+}

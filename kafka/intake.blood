@@ -54,7 +54,6 @@ pub struct Reading {
     position: Option<i64> = .None
     /// The group may know where to begin.
     asked: bool
-    busy: bool = false
     inbox: std.VecDeque<Record>
     held: u64 = 0
     /// Where to go on after a restart, by the program and by the group.
@@ -62,13 +61,14 @@ pub struct Reading {
     committed: i64 = -1
 }
 
-pub fn Intake.new(topics: Vec<str>, grouped: bool, start: Start, auto_commit: bool, ahead: u64, most: u64) -> Intake {
+/// `most` is the largest answer.
+pub fn Intake.new(r: Read, most: u64) -> Intake {
     Intake {
-        topics: topics.clone()
-        grouped
-        start
-        auto_commit
-        ahead
+        topics: r.topics.clone()
+        grouped: !(r.group is .None)
+        start: r.start
+        auto_commit: r.auto_commit
+        ahead: r.ahead
         most
         names: Map.new()
         ids: Map.new()
@@ -132,9 +132,14 @@ priv fn follow(mut s: Intake) {
     }
     for at in s.parts.keys() {
         if ours.contains(at) { continue }
+        s.moved = true
         if s.parts.remove(at) is .Some(p) && p.done > p.committed { s.leaving.insert(at.clone(), p.done) }
     }
-    for at in ours { if !s.parts.contains(at) { add(mut s, at) } }
+    for at in ours {
+        if s.parts.contains(at) { continue }
+        s.moved = true
+        add(mut s, at)
+    }
 }
 
 /// What we tell the group that we read. Only once we have let go of everything else, and have
@@ -229,18 +234,13 @@ pub fn Intake.wants(s: Intake, node: i32) -> (Vec<Want>, Vec<Want>) {
     let fetch: Vec<Want> = []
     s.parts.for_each { at, p =>
         let .Some(l) = s.leaders.lookup(at) else { return }
-        if l.leader != node || p.busy || !p.asked || p.held >= s.ahead { return }
+        if l.leader != node || !p.asked || p.held >= s.ahead { return }
         match p.position {
             .Some(offset) => fetch.push(Want { place: at.clone(), epoch: l.epoch, offset }),
             .None => lost.push(Want { place: at.clone(), epoch: l.epoch, offset: -1 }),
         }
     }
     (lost, fetch)
-}
-
-/// Marks partitions as asked for, or not any more.
-pub fn Intake.occupy(mut s: Intake, wants: Vec<Want>, busy: bool) {
-    for w in wants { let _ = s.parts.modify(w.place) { mut p => p.busy = busy } }
 }
 
 /// Takes in where partitions begin. Returns whether all went well.
@@ -304,7 +304,7 @@ priv fn unpack_into(mut s: Intake, g: Got, from: i64) fails { ProtocolError } {
         for (producer, first) in aborted { if first < b.end && !aborting.contains(producer) { aborting.push(producer) } }
         aborted.retain({ a => a.1 >= b.end })
         if b.control {
-            if is_abort(b) { aborting.retain({ p => p != b.producer }) }
+            if is_abort(b)? { aborting.retain({ p => p != b.producer }) }
         } else if !(b.transactional && aborting.contains(b.producer)) {
             fresh.append_move(decode_records(b, g.place.topic, g.place.partition, position, ticket, s.most)?)
         }

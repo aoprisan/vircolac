@@ -30,7 +30,7 @@ pub fn Scram.proof(mut s: Scram, server: str) -> Option<str> {
     let salt64 = part_of(server, "s=")?
     let rounds = number_of(part_of(server, "i=")?)?
     if !nonce.starts_with(s.nonce) || nonce.len() == s.nonce.len() || rounds == 0 || rounds > MOST_ROUNDS { return .None }
-    let salt = std.enc.base64_decode_vec(salt64, .Standard) catch { _ => return .None }
+    let salt = std.enc.base64_decode_vec(salt64, .Standard) catch { std.Malformed { .. } => return .None }
     let salted = stretch(s.digest, std.bytes.of_str(s.password), salt, rounds)
     let client_key = mac(s.digest, salted, b"Client Key")
     let stored_key: Vec<u8> = match s.digest { .Sha256 => std.crypto.sha256(client_key).to_vec(), .Sha512 => std.crypto.sha512(client_key).to_vec() }
@@ -46,7 +46,7 @@ pub fn Scram.proof(mut s: Scram, server: str) -> Option<str> {
 /// Whether the server knows the password too.
 pub fn Scram.verify(s: Scram, server: str) -> bool {
     let .Some(text) = part_of(server, "v=") else { return false }
-    let got = std.enc.base64_decode_vec(text, .Standard) catch { _ => return false }
+    let got = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return false }
     !s.expected.is_empty() && std.crypto.ct_eq(got, s.expected)
 }
 

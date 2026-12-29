@@ -57,3 +57,15 @@ example-amqp-consume queue:
 # Over TLS: `just amqp-selfcheck amqps://HOST ca.pem`
 amqp-selfcheck *args:
     blood run vircolac.examples.amqp_selfcheck.main -- {{args}}
+
+# The rest needs Kafka 4.0 or later on localhost:9092
+
+example-kafka-publish topic text:
+    blood run vircolac.examples.kafka_publish.main -- {{topic}} {{text}}
+
+example-kafka-consume topic group:
+    blood run vircolac.examples.kafka_consume.main -- {{topic}} {{group}}
+
+# Over TLS: `just kafka-selfcheck kafkas://HOST ca.pem`
+kafka-selfcheck *args:
+    blood run vircolac.examples.kafka_selfcheck.main -- {{args}}

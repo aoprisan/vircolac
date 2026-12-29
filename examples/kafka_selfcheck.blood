@@ -22,7 +22,7 @@ priv fn rich(topic: str) -> vircolac.kafka.Message {
 
 /// Runs `body` with a client that reads `topic`, if any.
 @inline
-priv fn with_client<E>(url: str, topic: Option<str>, group: Option<str>, how: vircolac.kafka.Compression, body: (vircolac.kafka.Client) -> () from { body } fails E) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error, E } {
+priv fn with_client<E>(url: str, topic: Option<str>, group: Option<str>, how: vircolac.kafka.Compression, body: (vircolac.kafka.Client) -> () from { body } fails E) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { vircolac.kafka.Error, E } {
     let read: Option<vircolac.kafka.Read> = match topic { .Some(t) => .Some(vircolac.kafka.Read { topics: [t.clone()], group: group.clone() }), .None => .None }
     let client = vircolac.kafka.Client.open(url, vircolac.kafka.Options { read, compression: how })?
     defer vircolac.kafka.Client.release(move client)
@@ -51,7 +51,6 @@ priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rando
         let huge = vircolac.kafka.Message { topic: topic.clone(), value: .Some(Vec.filled(5_000_000, 7)) }
         for _i in 0u64..50 { c.publish(topic, b"x")? }
         let why = try c.send_confirmed(huge, limit())
-        std.sys.Stdio.eprintln("DBG $why ${c.refused()} ${c.reconnects()}")
         assert why is .Err(.Refused(vircolac.kafka.Refusal { code: 10, .. }))
         for _i in 0u64..50 { c.publish(topic, b"x")? }
         assert (try c.flush(limit())) is .Ok(_) && c.refused().0 == 1
@@ -65,7 +64,7 @@ priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rando
     defer { let _ = try with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c => c.delete_topic(load, limit())? } }
     with_client<vircolac.kafka.Error>(url, .Some(load.clone()), .Some(load.clone()), .None) { c => rush(c, load) }?
 
-    // Everything was committed, so a new member of the group finds only what is new.
+    // Closing committed everything, so a new member of the group finds only what is new.
     with_client<vircolac.kafka.Error>(url, .Some(load.clone()), .Some(load.clone()), .None) { c =>
         c.publish(load, b"new")?
         let got = c.next_within(limit())?
@@ -105,7 +104,7 @@ priv fn everything(c: vircolac.kafka.Client, topic: str) needs { std.sys.Clock }
 }
 
 /// Two members of a group: each gets partitions, and together they read every message.
-priv fn share(url: str, topic: str, first: vircolac.kafka.Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+priv fn share(url: str, topic: str, first: vircolac.kafka.Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { vircolac.kafka.Error } {
     with_client<vircolac.kafka.Error>(url, .Some(topic.clone()), .Some(topic.clone()), .None) { second =>
         let end = std.sys.Clock.now() + 30_000_000_000
         while (first.assigned().len() != 2 || second.assigned().len() != 2) && std.sys.Clock.now() < end {
@@ -144,10 +143,10 @@ priv fn rush(c: vircolac.kafka.Client, topic: str) needs { std.tasks.Tasks, std.
             if r.value == .Some(std.bytes.of_str("${next[p]}")) && c.commit(r) { right += 1 }
             next[p] += 4
         }
-        if std.tasks.Task.join(move sender) is .Err(_) || (try c.flush_commits(limit())) is .Err(_) { 0 } else { right }
+        if std.tasks.Task.join(move sender) is .Err(_) { 0 } else { right }
     }
     let ms = (std.sys.Clock.now() - from) / 1_000_000
-    std.sys.Stdio.eprintln("$right of $COUNT messages confirmed, read in order and committed, $ms ms")
+    std.sys.Stdio.eprintln("$right of $COUNT messages confirmed and read in order, $ms ms")
     assert right == COUNT
 }
 

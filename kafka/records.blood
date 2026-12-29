@@ -252,19 +252,16 @@ priv fn get_part(mut r: std.bytes.Reader) -> Option<Vec<u8>> fails { ProtocolErr
 }
 
 /// Whether a control batch takes its producer's messages back.
-priv fn is_abort(b: Batch) -> bool {
+priv fn is_abort(b: Batch) -> bool fails { ProtocolError } {
     let r = std.bytes.Reader.new(b.records)
     // The size, attributes, two deltas and the key's length, then the key: a version and the kind.
-    let kind = try {
-        let _ = get_varint(mut r)?
-        let _ = get_i8(mut r)?
-        let _ = get_varint(mut r)?
-        let _ = get_varint(mut r)?
-        let _ = get_varint(mut r)?
-        let _ = get_i16(mut r)?
-        get_i16(mut r)?
-    } catch { _ => 1 }
-    kind == 0
+    let _ = get_varint(mut r)?
+    let _ = get_i8(mut r)?
+    let _ = get_varint(mut r)?
+    let _ = get_varint(mut r)?
+    let _ = get_varint(mut r)?
+    let _ = get_i16(mut r)?
+    get_i16(mut r)? == 0
 }
 
 /// Java's hash, so that all clients put a key into the same partition.

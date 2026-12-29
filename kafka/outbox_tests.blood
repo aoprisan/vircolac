@@ -1,0 +1,291 @@
+/// The outbox against a model of brokers that lose requests and answers, move partitions, refuse
+/// messages and forget who we are.
+namespace vircolac.kafka
+
+/// One partition as its broker keeps it.
+/// Not `priv`, like `World`: the fake broker uses them from another file.
+pub struct Log {
+    leader: i32
+    values: Vec<Vec<u8>>
+    /// The producer it knows, the number it expects next, and its last batch.
+    producer: i64
+    next: i32
+    last: i32
+    last_offset: i64
+    /// It lost track of its producer once. Then nobody can rule out doubles.
+    forgot: bool = false
+}
+
+pub struct World {
+    logs: Map<Place, Log>
+    given: i64
+    /// Everything that got a final answer.
+    results: Map<u64, Result<Position, Error>>
+    twice: bool
+}
+
+priv const NODES: u64 = 3
+
+pub fn World.new() -> World {
+    let logs: Map<Place, Log> = Map.new()
+    for topic in ["a", "b"] {
+        for partition in 0u32..3 {
+            logs.insert(Place { topic: topic.clone(), partition }, Log { leader: (partition % 3).to_i32(), values: [], producer: -1, next: 0, last: -1, last_offset: 0 })
+        }
+    }
+    World { logs, given: 0, results: Map.new(), twice: false }
+}
+
+pub fn World.layout(w: World, topics: Vec<str>) -> Vec<TopicInfo> {
+    let all: Vec<TopicInfo> = []
+    for t in topics {
+        let partitions: Vec<PartitionInfo> = []
+        for partition in 0u32..3 { if w.logs.get_view(Place { topic: t.clone(), partition }) is .Some(l) { partitions.push(PartitionInfo { index: partition, leader: l.leader, epoch: 0 }) } }
+        all.push(TopicInfo { name: t.clone(), id: Uuid { high: 0, low: 0 }, code: if partitions.is_empty() { UNKNOWN_TOPIC } else { 0 }, partitions })
+    }
+    all
+}
+
+/// What a broker does with a batch: an error code and an offset.
+pub fn World.store(mut w: World, node: i32, at: Place, raw: Vec<u8>) -> Outcome {
+    let code: i16 = 0
+    let offset: i64 = -1
+    let r = std.bytes.Reader.new(raw[43..])
+    let producer = r.i64_be() ?? -1
+    let _ = r.i16_be()
+    let sequence = r.i32_be() ?? -1
+    let values: Vec<Vec<u8>> = []
+    let bad = false
+    if (try decode_batches(raw)) is .Ok(batches) {
+        if (try decode_records(batches[0], "", 0, 0, 0, 1_000_000)) is .Ok(records) {
+            for x in records {
+                values.push(x.value.clone() ?? [])
+                if x.value == .Some(b"bad".to_vec()) { bad = true }
+            }
+        }
+    }
+    let _ = w.logs.modify(at) { mut l =>
+        if l.leader != node {
+            code = 6
+            return
+        }
+        if bad {
+            code = 87
+            return
+        }
+        if l.producer != producer {
+            if sequence != 0 {
+                code = UNKNOWN_PRODUCER
+                return
+            }
+            l.producer = producer
+            l.next = 0
+            l.last = -1
+        }
+        if sequence == l.last {
+            code = if sequence % 2 == 0 { DUPLICATE } else { 0 }
+            offset = l.last_offset
+            return
+        }
+        if sequence != l.next {
+            code = OUT_OF_ORDER
+            return
+        }
+        offset = l.values.len().to_i64()
+        l.last = sequence
+        l.last_offset = offset
+        l.next += values.len().to_i32()
+        for v in values { l.values.push(v.clone()) }
+    }
+    Outcome { place: at.clone(), code, offset, text: .None }
+}
+
+/// What the client does with final answers.
+pub fn World.hear(mut w: World, mut o: Outbox) {
+    for e in std.mem.replace(mut o.events, []) {
+        if w.results.contains(e.number) { w.twice = true }
+        w.results.insert(e.number, e.result.clone())
+    }
+}
+
+/// One request to one broker, with luck from 0 to 9.
+pub fn World.serve(mut w: World, mut o: Outbox, node: i32, luck: u64) {
+    let (places, batches) = o.collect(node, 5)
+    if places.is_empty() { return }
+    let all: Vec<Outcome> = []
+    for i in 0..places.len() {
+        if luck == 0 { continue }
+        // Undecided: some of them did store it.
+        if luck == 1 {
+            if i % 2 == 0 { let _ = w.store(node, places[i], batches[i]) }
+            all.push(Outcome { place: places[i].clone(), code: TIMED_OUT, offset: -1, text: .None })
+            continue
+        }
+        all.push(w.store(node, places[i], batches[i]))
+    }
+    if luck == 0 || luck == 2 { o.lose(places) } else {
+        if luck == 3 && all.len() > 1 { let _ = try all.pop() }
+        let _ = o.answered(places, all)
+    }
+    w.hear(mut o)
+}
+
+/// Lets everything come right.
+pub fn World.settle(mut w: World, mut o: Outbox) {
+    for _i in 0u64..400 {
+        if o.settled(o.last) { return }
+        if o.nameless() {
+            w.given += 1
+            o.name(w.given, 0)
+        }
+        // Like the client: only look if there is a reason to.
+        if o.stale { o.learn(w.layout(o.wanted())) }
+        w.hear(mut o)
+        for node in 0..NODES { w.serve(mut o, node.to_i32(), 9) }
+    }
+}
+
+priv fn storm(mut t: std.Tape, forgetful: bool) -> bool {
+    let w = World.new()
+    let o = Outbox.new(t.uint_span(100, 400), if t.draw<bool>() { .None } else { .Lz4 })
+    let sent: Vec<(u64, str, bool)> = []
+    // The answer to a request for metadata, on its way.
+    let news: Option<Vec<TopicInfo>> = .None
+    for i in 0..t.uint_span(10, 60) {
+        let what = t.uint_span(0, 11)
+        if what < 5 {
+            let topic = ["a", "b"][t.uint_span(0, 1)]
+            let bad = t.uint_span(0, 9) == 0
+            let key: Option<Vec<u8>> = if t.draw<bool>() { .Some(std.bytes.of_str("${t.uint_span(0, 5)}")) } else { .None }
+            let number = o.publish(Message { topic: topic.clone(), key, value: .Some(if bad { b"bad".to_vec() } else { std.bytes.of_str("$i") }) })
+            sent.push((number, "$i", bad))
+        } else if what < 8 {
+            w.serve(mut o, t.uint_span(0, NODES - 1).to_i32(), t.uint_span(0, 9))
+        } else if what == 8 {
+            let at = Place { topic: ["a", "b"][t.uint_span(0, 1)].clone(), partition: t.uint_span(0, 2).to_u32() }
+            let leader = t.int_span(-1, 2).to_i32()
+            let _ = w.logs.modify(at) { mut l => l.leader = leader }
+            o.stale = true
+        } else if what == 9 {
+            if o.nameless() {
+                w.given += 1
+                o.name(w.given, 0)
+            }
+        } else if what == 10 && news is .None {
+            news = .Some(w.layout(o.wanted()))
+        } else {
+            if news is .Some(n) { o.learn(n) }
+            news = .None
+            if forgetful {
+                let at = Place { topic: ["a", "b"][t.uint_span(0, 1)].clone(), partition: t.uint_span(0, 2).to_u32() }
+                let _ = w.logs.modify(at) { mut l =>
+                    l.producer = -1
+                    l.forgot = true
+                }
+            }
+        }
+    }
+    w.logs.for_each_mut { at, mut l => l.leader = (at.partition % 3).to_i32() }
+    o.stale = o.stale || !o.settled(o.last)
+    w.settle(mut o)
+    if !o.settled(o.last) || o.stored != 0 || w.twice || w.results.len() != sent.len() { return false }
+
+    // Every good message is there once, in order, and where we were told.
+    let count: u64 = 0
+    let fine = true
+    w.logs.for_each { _at, l =>
+        let highest: u64 = 0
+        let seen: Set<u64> = Set.new()
+        for v in l.values {
+            let n = number_of(std.text.from_utf8_lossy(v)) ?? 0
+            if seen.contains(n) {
+                if !l.forgot { fine = false }
+                continue
+            }
+            if n < highest { fine = false }
+            highest = n
+            let _ = seen.insert(n)
+            count += 1
+        }
+    }
+    let good: u64 = 0
+    for (number, text, bad) in sent {
+        match w.results.lookup(number) {
+            .Some(.Ok(p)) => {
+                if bad { return false }
+                good += 1
+                if p.offset >= 0 {
+                    let found = false
+                    w.logs.for_each { at, l => if at.partition == p.partition && (try l.values.get(p.offset.to_u64())) is .Ok(v) && v == std.bytes.of_str(text) { found = true } }
+                    if !found { return false }
+                }
+            }
+            .Some(.Err(.Refused(why))) => if !bad || why.code != 87 { return false },
+            _ => return false,
+        }
+    }
+    fine && count == good
+}
+
+test "whatever happens, each message arrives once and in order" { verify.property(seed: 1, trials: 1500) { mut t => storm(mut t, false) } }
+
+test "brokers that forget us lose nothing" { verify.property(seed: 2, trials: 1000) { mut t => storm(mut t, true) } }
+
+priv fn one(topic: str) -> Message { Message { topic: topic.clone(), value: .Some(b"x".to_vec()) } }
+
+test "a topic that comes up while we ask for others is looked up too" {
+    let w = World.new()
+    let o = Outbox.new(1000, .None)
+    let early = w.layout(o.wanted())
+    let _ = o.publish(one("a"))
+    o.learn(early)
+    assert o.stale
+}
+
+test "an unknown topic fails in the end, and can be tried again" {
+    let w = World.new()
+    let o = Outbox.new(1000, .None)
+    let _ = o.publish(one("nowhere"))
+    for _i in 1..STRIKES { o.learn(w.layout(o.wanted())) }
+    assert o.events.is_empty() && o.stale
+    o.learn(w.layout(o.wanted()))
+    assert o.events.len() == 1 && o.events[0].result == .Err(.Refused(refusal(UNKNOWN_TOPIC, .None)))
+    assert o.settled(1) && o.wanted().is_empty()
+    assert o.publish(one("nowhere")) == 2
+    assert o.stale && !o.settled(2)
+}
+
+test "a partition that isn't there" {
+    let w = World.new()
+    let o = Outbox.new(1000, .None)
+    let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(3) })
+    o.learn(w.layout(o.wanted()))
+    assert o.events[0].result == .Err(.Invalid(.Partition))
+}
+
+test "the count wraps around like the brokers' own" {
+    let w = World.new()
+    let o = Outbox.new(1000, .None)
+    let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(0) })
+    o.learn(w.layout(o.wanted()))
+    o.name(1, 0)
+    let at = Place { topic: "a", partition: 0 }
+    let _ = o.lanes.modify(at) { mut l => l.sequence = std.i32.MAX }
+    let (places, _) = o.collect(0, 0)
+    assert o.answered(places, [Outcome { place: at.clone(), code: 0, offset: 3, text: .None }])
+    assert o.events[0].result == .Ok(Position { partition: 0, offset: 3 })
+    if o.lanes.get_view(at) is .Some(l) { assert l.sequence == 0 }
+}
+
+test "messages without a key share a batch, and move on after a while" {
+    let w = World.new()
+    let o = Outbox.new(1_000_000, .None)
+    o.name(1, 0)
+    for _i in 0u64..3 { let _ = o.publish(one("a")) }
+    o.learn(w.layout(o.wanted()))
+    assert o.collect(1, 0).0.is_empty()
+    assert o.collect(0, 0).0.len() == 1
+    let _ = o.publish(Message { topic: "a", value: .Some(std.Vec.filled(STICKY, 1u8)) })
+    let _ = o.publish(one("a"))
+    assert o.collect(1, 0).0.len() == 1
+}
