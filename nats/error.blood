@@ -42,6 +42,11 @@ pub enum Error {
     Api { code: u64, err_code: u64, reason: str }
     /// JetStream answered with something that makes no sense.
     BadReply
+    /// The pieces of an object are incomplete or don't fit its digest. Somebody may have replaced or
+    /// deleted it while it was read.
+    Damaged
+    /// There is another object with this name.
+    Taken
 }
 
 /// Whether somebody else was faster: the message expected another last sequence than there is, or

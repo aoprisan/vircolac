@@ -40,6 +40,11 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - nats-server 2.10 loses confirmed writes of a cluster when leaders are killed. Check clusters on a newer one before you look for the fault here, and ask each copy with `DIRECT.GET` to see whether they differ.
 - An election in NATS takes 4 to 9 seconds, so a limit of 10 in a cluster check still gives some timeouts.
 - A server doesn't always tell a pull that its stream was deleted (seen on 2.10.22 and 2.15.4). Then only the missing heartbeats show it.
+- A consumer with one copy lives on one server. Once that is dead, the cluster never answers a `CONSUMER.CREATE` with the same name (seen on 2.15.4). Take a new name for each attempt.
+- During an election `STREAM.MSG.GET` isn't answered for about 6 seconds, while `DIRECT.GET` is, but perhaps with old data. Ask again at a steady pace: pauses that double fall into the next election.
+- A purge in the middle of a download shows only with the next heartbeat.
+- In a cluster check, wait after each kill until all copies have caught up (`healthz` and some seconds), or the stream has no quorum and nobody could answer.
+- `dbg` prints nothing in a built program.
 - `std.test.assert_eq_str` takes a label first, then the two texts.
 - A filter with wildcards must not go into the subject of `CONSUMER.CREATE`; the body is enough.
 - Core NATS ignores a second `SUB` with a known number, checked on 2.10.22. Subscribing again relies on it.

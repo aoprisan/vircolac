@@ -14,6 +14,21 @@ struct FakeWatcher {
 }
 
 struct FakeBucket {
+    /// The object store `box` works the same way, under other names.
+    stream: str = "KV_box"
+    /// Ignores this many messages to store, as if they had got lost.
+    ignore: u64 = 0
+    /// Refuses one message to store: `1` for the next one, `2` for that after it.
+    deny: u64 = 0
+    /// Doesn't answer this many questions about the stream.
+    mute: u64 = 0
+    /// Refuses as many after that because of an election.
+    election: u64 = 0
+    /// Doesn't answer the next creation of a consumer, nor anything else about that name.
+    dying: bool = false
+    dead: str = ""
+    /// Somebody else stores this on the same subject just before the next message.
+    rival: str = ""
     /// Stores one entry, then hangs up instead of answering.
     cut: bool = false
     /// With `cut`: somebody else sets the key before the client is back, and its id is forgotten.
@@ -50,7 +65,7 @@ fn FakeBucket.new_connection(mut b: FakeBucket) {
 }
 
 fn FakeBucket.info(b: FakeBucket) -> str {
-    let config = if b.config.is_empty() { BUCKET_CONFIG } else { b.config }
+    let config = if b.config.is_empty() { std.text.replace(BUCKET_CONFIG, "KV_box", b.stream) } else { b.config }
     "{\"config\":$config,$BUCKET_STATE${b.kept.len()},\"last_seq\":${b.last}}}"
 }
 
@@ -79,9 +94,36 @@ fn FakeBucket.take(mut b: FakeBucket, subject: str, to: str, headers: Headers, p
     let v = std.json.Value.parse(body) ?? .Null
     if b.gone && subject.starts_with("$$JS.API.CONSUMER.MSG.") { return ([], false) }
     if b.gone { return ([text_answer(to, NOT_THERE)], false) }
-    if subject.starts_with("$$KV.") {
+    if subject.starts_with("$$JS.API.STREAM.") {
+        if b.mute > 0 {
+            b.mute -= 1
+            return ([], false)
+        }
+        if b.election > 0 {
+            b.election -= 1
+            return ([text_answer(to, "{\"error\":{\"code\":503,\"err_code\":10008,\"description\":\"system temporarily unavailable\"}}")], false)
+        }
+    }
+    if b.dying && subject.starts_with("$$JS.API.CONSUMER.CREATE.") {
+        b.dying = false
+        b.dead = subject.clone()
+    }
+    if !b.dead.is_empty() && subject == b.dead { return ([], false) }
+    if subject.starts_with("$$KV.") || subject.starts_with("$$O.") {
+        if b.ignore > 0 {
+            b.ignore -= 1
+            return ([], false)
+        }
+        if b.deny > 0 {
+            b.deny -= 1
+            if b.deny == 0 { return ([text_answer(to, "{\"error\":{\"code\":503,\"err_code\":10077,\"description\":\"maximum bytes exceeded\"}}")], false) }
+        }
+        if !b.rival.is_empty() && subject.contains(".M.") {
+            b.store(subject, headers, std.bytes.of_str(b.rival))
+            b.rival = ""
+        }
         let id = headers.first("Nats-Msg-Id") ?? ""
-        if (try b.ids.get(id)) is .Ok(n) { return ([text_answer(to, "{\"stream\":\"KV_box\",\"seq\":$n,\"duplicate\":true}")], false) }
+        if (try b.ids.get(id)) is .Ok(n) { return ([text_answer(to, "{\"stream\":\"${b.stream}\",\"seq\":$n,\"duplicate\":true}")], false) }
         if headers.first("Nats-Expected-Last-Subject-Sequence") is .Some(e) && e != "${b.newest(subject)}" {
             return ([text_answer(to, "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence\"}}")], false)
         }
@@ -97,7 +139,7 @@ fn FakeBucket.take(mut b: FakeBucket, subject: str, to: str, headers: Headers, p
             return ([], true)
         }
         let out = b.deliver()
-        out.push(text_answer(to, "{\"stream\":\"KV_box\",\"seq\":$n}"))
+        out.push(text_answer(to, "{\"stream\":\"${b.stream}\",\"seq\":$n}"))
         return (out, false)
     }
     if subject.starts_with("$$JS.API.STREAM.MSG.GET.") {
@@ -113,9 +155,14 @@ fn FakeBucket.take(mut b: FakeBucket, subject: str, to: str, headers: Headers, p
     }
     if subject.starts_with("$$JS.API.STREAM.PURGE.") {
         let filter = text(v, "filter")
-        let below = num(v, "seq")
+        let below = positive(v, "seq") ?? std.u64.MAX
         b.kept.retain({ r => r.subject != filter || r.sequence >= below })
         return ([text_answer(to, "{\"success\":true,\"purged\":1}")], false)
+    }
+    if subject.starts_with("$$JS.API.STREAM.MSG.DELETE.") {
+        let gone = num(v, "seq")
+        b.kept.retain({ r => r.sequence != gone })
+        return ([text_answer(to, "{\"success\":true}")], false)
     }
     if subject.starts_with("$$JS.API.STREAM.CREATE.") || subject.starts_with("$$JS.API.STREAM.UPDATE.") { b.config = body.clone() }
     if subject.starts_with("$$JS.API.STREAM.") { return ([text_answer(to, b.info())], false) }
@@ -142,7 +189,7 @@ fn FakeBucket.take(mut b: FakeBucket, subject: str, to: str, headers: Headers, p
         let pending = queue.len()
         b.made += 1
         b.watchers.push(FakeWatcher { name: name.clone(), filter, headers_only: (c.get("headers_only") ?? .Null).as_bool() ?? false, queue, place: 0, pulls: [] })
-        return ([text_answer(to, "{\"stream_name\":\"KV_box\",\"name\":\"$name\",\"config\":{\"deliver_policy\":\"all\",\"ack_policy\":\"none\"},\"num_pending\":$pending}")], false)
+        return ([text_answer(to, "{\"stream_name\":\"${b.stream}\",\"name\":\"$name\",\"config\":{\"deliver_policy\":\"all\",\"ack_policy\":\"none\"},\"num_pending\":$pending}")], false)
     }
     if subject.starts_with("$$JS.API.CONSUMER.MSG.NEXT.") && !b.deaf {
         for i in 0..b.watchers.len() {
@@ -173,7 +220,7 @@ fn FakeBucket.deliver(mut b: FakeBucket) -> Vec<Answer> {
                 w.pulls[0].left -= 1
                 w.pulls[0].quiet = 0
                 if b.lose > 0 { b.lose -= 1 } else {
-                    let back = "$$JS.ACK.KV_box.${w.name}.1.${r.sequence}.${w.place}.1000.${w.queue.len() - k - 1}"
+                    let back = "$$JS.ACK.${b.stream}.${w.name}.1.${r.sequence}.${w.place}.1000.${w.queue.len() - k - 1}"
                     let payload: Vec<u8> = if w.headers_only { [] } else { r.payload.clone() }
                     out.push(Answer { to: w.pulls[0].reply.clone(), message: Message { subject: r.subject.clone(), reply: .Some(back), headers: r.headers.clone(), status: .None, payload } })
                 }

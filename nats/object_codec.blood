@@ -1,0 +1,204 @@
+/// How the object store looks in JetStream: a store is a stream, with the pieces of all objects on
+/// some subjects and a description of each on others. The same as in the other NATS clients
+/// (ADR-20), so they can share stores. Pure: no I/O.
+namespace vircolac.nats
+
+@derive(Eq, Show)
+pub struct StoreConfig {
+    /// Letters, digits, `-` and `_`.
+    pub name: str
+    pub description: str = ""
+    /// Objects disappear after this time. Watches aren't told.
+    pub max_age: Option<std.time.Duration> = .None
+    /// For the whole store. When it is full, writing fails.
+    pub max_bytes: Option<u64> = .None
+    pub storage: Storage = .File
+    /// How many servers of a cluster keep a copy.
+    pub replicas: u64 = 1
+    /// Whether the server compresses what it writes to disk.
+    pub compressed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct StoreStatus {
+    pub config: StoreConfig
+    /// All that is stored, descriptions included.
+    pub bytes: u64
+    /// Nothing can be changed any more.
+    pub sealed: bool
+}
+
+/// What you say about an object when you store it.
+@derive(Eq, Show)
+pub struct ObjectMeta {
+    /// Any text of up to 1024 bytes, such as a path.
+    pub name: str
+    pub description: str = ""
+    pub headers: Headers = Headers { pairs: [] }
+    /// Like headers, but each name can only be there once.
+    pub metadata: Headers = Headers { pairs: [] }
+    /// The object is cut into pieces of this size. They get smaller if the server doesn't take that.
+    pub chunk_size: u64 = 131_072
+}
+
+/// Where a link leads.
+@derive(Eq, Show)
+pub struct ObjectLink {
+    pub store: str
+    /// Empty for the whole store.
+    pub object: str
+}
+
+@derive(Eq, Show)
+pub struct ObjectInfo {
+    pub meta: ObjectMeta
+    /// Changes whenever the object is stored anew.
+    pub id: str
+    pub size: u64
+    pub chunks: u64
+    /// `SHA-256=` and the hash in Base64.
+    pub digest: str
+    pub link: Option<ObjectLink>
+    /// Only a mark is left.
+    pub deleted: bool
+    /// When it was stored, in nanoseconds since 1970.
+    pub time: u64
+}
+
+const MOST_NAME: u64 = 1_024
+
+/// The settings of the stream behind a store. `old` are settings to keep.
+priv fn store_stream(s: StoreConfig, old: Vec<Setting>) -> StreamConfig {
+    let other: Vec<Setting> = []
+    for x in old { if x.name != "allow_rollup_hdrs" && x.name != "compression" { other.push(x.clone()) } }
+    if old.is_empty() { other.push(Setting { name: "allow_direct", value: .Bool { value: true } }) }
+    other.push(Setting { name: "allow_rollup_hdrs", value: .Bool { value: true } })
+    if s.compressed { other.push(Setting { name: "compression", value: .Str("s2") }) }
+    StreamConfig {
+        name: "OBJ_${s.name}"
+        subjects: ["$$O.${s.name}.C.>", "$$O.${s.name}.M.>"]
+        description: s.description.clone()
+        storage: s.storage
+        discard: .New
+        max_bytes: s.max_bytes
+        max_age: s.max_age
+        replicas: s.replicas
+        other
+    }
+}
+
+priv fn read_store(info: StreamInfo) -> StoreStatus fails { Error } {
+    let s = info.config
+    if !s.name.starts_with("OBJ_") { fail .BadReply }
+    let compressed = false
+    let sealed = false
+    for x in s.other {
+        if x.name == "compression" { compressed = (x.value.as_str() ?? "none") != "none" }
+        if x.name == "sealed" { sealed = x.value.as_bool() ?? false }
+    }
+    StoreStatus {
+        config: StoreConfig { name: s.name[4..].clone(), description: s.description.clone(), max_age: s.max_age, max_bytes: s.max_bytes, storage: s.storage, replicas: s.replicas, compressed }
+        bytes: info.bytes
+        sealed
+    }
+}
+
+priv fn info_subject(store: str, name: str) -> str fails { Error } {
+    if name.is_empty() || name.len() > MOST_NAME { fail .Invalid(.Name) }
+    "$$O.$store.M.${std.enc.base64_str(std.bytes.of_str(name), .Url)}"
+}
+
+priv fn chunk_subject(store: str, id: str) -> str { "$$O.$store.C.$id" }
+
+priv fn write_object(store: str, i: ObjectInfo) -> str {
+    let o = std.json.object()
+    put_text(mut o, "name", i.meta.name)
+    put_text(mut o, "description", i.meta.description)
+    if !i.meta.headers.is_empty() {
+        let h = std.json.object()
+        let done: Vec<str> = []
+        for p in i.meta.headers.pairs {
+            if done.contains(p.name) { continue }
+            done.push(p.name.clone())
+            let all: Vec<str> = []
+            for q in i.meta.headers.pairs { if q.name == p.name { all.push(q.value.clone()) } }
+            put_texts(mut h, p.name, all)
+        }
+        o.push("headers", std.json.ObjectBuilder.finish(move h))
+    }
+    if !i.meta.metadata.is_empty() {
+        let m = std.json.object()
+        let done: Vec<str> = []
+        for p in i.meta.metadata.pairs {
+            if done.contains(p.name) { continue }
+            done.push(p.name.clone())
+            m.push(p.name, .Str(p.value.clone()))
+        }
+        o.push("metadata", std.json.ObjectBuilder.finish(move m))
+    }
+    let options = std.json.object()
+    if i.link is .Some(l) {
+        let x = std.json.object()
+        put_text(mut x, "bucket", l.store)
+        put_text(mut x, "name", l.object)
+        options.push("link", std.json.ObjectBuilder.finish(move x))
+    } else {
+        put_num(mut options, "max_chunk_size", .Some(i.meta.chunk_size))
+    }
+    o.push("options", std.json.ObjectBuilder.finish(move options))
+    put_text(mut o, "bucket", store)
+    put_text(mut o, "nuid", i.id)
+    put_num(mut o, "size", .Some(i.size))
+    put_num(mut o, "chunks", .Some(i.chunks))
+    put_text(mut o, "digest", i.digest)
+    if i.deleted { o.push("deleted", .Bool { value: true }) }
+    std.json.ObjectBuilder.finish(move o).encode()
+}
+
+priv fn read_object(raw: [u8], time: u64) -> ObjectInfo fails { Error } {
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .BadReply }
+    let name = text(v, "name")
+    let id = text(v, "nuid")
+    // The id becomes part of a subject that gets purged: a wildcard there would delete others.
+    for i in 0..id.len() { if !is_word(id.byte(i)) { fail .BadReply } }
+    if name.is_empty() { fail .BadReply }
+    let headers = Headers.new()
+    if v.get_view("headers") is .Some(h) && h.is_object() {
+        for s in others(h, []) { for x in texts(h, s.name) { headers.add(s.name, x) } }
+    }
+    let metadata = Headers.new()
+    if v.get_view("metadata") is .Some(m) && m.is_object() {
+        for s in others(m, []) { if s.value.as_str() is .Some(x) { metadata.add(s.name, x) } }
+    }
+    let link: Option<ObjectLink> = .None
+    let chunk_size: u64 = 131_072
+    if v.get_view("options") is .Some(o) && o.is_object() {
+        chunk_size = positive(o, "max_chunk_size") ?? chunk_size
+        if o.get_view("link") is .Some(l) && l.is_object() {
+            let store = text(l, "bucket")
+            check_bucket(store) catch { _ => fail .BadReply }
+            link = .Some(ObjectLink { store, object: text(l, "name") })
+        }
+    }
+    ObjectInfo {
+        meta: ObjectMeta { name, description: text(v, "description"), headers, metadata, chunk_size }
+        id
+        size: num(v, "size")
+        chunks: num(v, "chunks")
+        digest: text(v, "digest")
+        link
+        deleted: (v.get("deleted") ?? .Null).as_bool() ?? false
+        time
+    }
+}
+
+priv fn digest_text(hash: [u8]) -> str { "SHA-256=${std.enc.base64_str(hash, .Url)}" }
+
+/// Clients differ in how they write Base64.
+priv fn same_digest(a: str, b: str) -> bool { plain_digest(a) == plain_digest(b) }
+
+priv fn plain_digest(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("=") { out = out[..out.len() - 1].clone() }
+    std.text.replace(std.text.replace(out, "+", "-"), "/", "_")
+}

@@ -5,7 +5,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | Package | What it is | State |
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, logins with a key |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, object store, logins with a key |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
@@ -147,6 +147,35 @@ while changes.next(client)? is .Some(change) {
 - `delete` leaves a mark, so that watches hear of it, and `purge` removes the history as well. `sweep` cleans up old marks.
 - Reads go to the server that takes the writes. Many other clients read from any server of a cluster, which is faster but can bring an old value.
 - Not supported: a lifetime for single keys, mirrors, and limits for the marks that the server leaves when values expire. A bucket that has them can be read.
+
+### Object store
+
+For files and other things that are too large for one message. A store cuts them into pieces, and other NATS clients can read it and write to it.
+
+```blood
+let files = js.create_store(client, vircolac.nats.StoreConfig { name: "files" })?
+let info = files.put(client, "reports/may.pdf", bytes)?
+if files.get(client, "reports/may.pdf")? is .Some(data) { use(data) }
+```
+
+What doesn't fit into memory goes piece by piece:
+
+```blood
+let up = files.upload(client, vircolac.nats.ObjectMeta { name: "video", description: "Take 3" })?
+up.write(client, some_bytes)?        // as often as you like
+let info = up.finish(client)?        // only now can others see it
+
+let .Some(down) = files.download(client, "video")? else { return }
+defer client.end_download(move down)
+while down.next(client)? is .Some(piece) { use(piece) }
+```
+
+- An object is replaced all at once: until `finish`, others read the old one.
+- Size and SHA-256 are checked at the end. Trust what `Download.next` brought only when it has returned `.None`; `get` does this for you.
+- `.Damaged` from a download can also mean that somebody replaced the object meanwhile. `get` then reads the new one.
+- If you give up an upload yourself, call `cancel`. If your program dies in the middle, or the server is killed while it cleans up, pieces stay in the store: nobody sees them, but they take up room.
+- `delete`, `list`, `watch`, `describe` (rename, description, headers), `link` and `seal` do what the other clients do.
+- The library doesn't read or write files. Your program does that.
 
 ### TLS
 
@@ -427,7 +456,7 @@ just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STR
 
 ## Roadmap
 
-Not planned for now: object stores, push consumers, NATS over WebSocket, leaf nodes.
+Not planned for now: push consumers, NATS over WebSocket, leaf nodes.
 
 ## Licence
 

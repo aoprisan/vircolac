@@ -1,0 +1,125 @@
+/// Checks the object store against a real server: `object_selfcheck URL`. It makes the store
+/// VIRCOLAC_CHECK and deletes it again. Needs `nats-server -js`.
+namespace vircolac.examples.object_selfcheck
+
+priv fn expect(ok: bool, what: str) needs { std.sys.Stdio } {
+    if !ok { std.sys.Stdio.eprintln("wrong: $what") }
+    assert ok
+}
+
+/// Bytes that don't repeat soon.
+priv fn stuff(n: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let x = seed * 2 + 1
+    for _i in 0..n {
+        x = (x * 69_069 + 1) & 0xFFFF_FFFF
+        out.push_byte((x / 65_536 & 0xFF).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn whole(c: vircolac.nats.Client, s: vircolac.nats.ObjectStore) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    expect(s.get(c, "a/b.txt")? is .None, "something is there already")
+    let small = s.put(c, "a/b.txt", b"hello")?
+    expect(small.size == 5 && small.chunks == 1, "a small object")
+    expect(s.get(c, "a/b.txt")? is .Some(x) && std.text.from_utf8_lossy(x) == "hello", "reading it")
+    let data = stuff(20_000_000, 1)
+    let t0 = std.sys.Clock.now()
+    let info = s.put(c, "large", data)?
+    let t1 = std.sys.Clock.now()
+    let back = s.get(c, "large")?
+    let t2 = std.sys.Clock.now()
+    expect(back is .Some(x) && x == data, "20 MB came back changed")
+    std.sys.Stdio.eprintln("20 MB in ${info.chunks} pieces: stored in ${(t1 - t0) / 1_000_000} ms, read in ${(t2 - t1) / 1_000_000} ms")
+    // The old pieces have to go.
+    let _ = s.put(c, "large", stuff(300_000, 2))?
+    expect(s.status(c)?.bytes < 1_000_000, "the old pieces are still there")
+    expect(s.put(c, "empty", b"")?.chunks == 0 && s.get(c, "empty")? is .Some(x) && x.is_empty(), "an empty object")
+    std.sys.Stdio.eprintln("whole objects: ok")
+}
+
+priv fn pieces(c: vircolac.nats.Client, s: vircolac.nats.ObjectStore) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let u = s.upload(c, vircolac.nats.ObjectMeta { name: "stream", chunk_size: 1_000 })?
+    let data = stuff(100_000, 3)
+    for i in 0u64..100 { u.write(c, data[i * 1_000..i * 1_000 + 1_000])? }
+    expect(s.info(c, "stream")? is .None, "an object is there before it is complete")
+    expect(u.finish(c)?.chunks == 100, "the number of pieces")
+    let .Some(d) = s.download(c, "stream")? else { fail .BadReply }
+    defer c.end_download(move d)
+    let at: u64 = 0
+    while d.next_within(c, std.time.seconds(5))? is .Some(piece) {
+        expect(piece == data[at..at + piece.len()], "a wrong piece")
+        at += piece.len()
+    }
+    expect(at == 100_000, "the size")
+    let v = s.upload(c, vircolac.nats.ObjectMeta { name: "never", chunk_size: 1_000 })?
+    v.write(c, stuff(400_000, 4))?
+    v.cancel(c)
+    expect(s.info(c, "never")? is .None, "a cancelled object is there")
+    std.sys.Stdio.eprintln("piece by piece: ok")
+}
+
+priv fn names(c: vircolac.nats.Client, s: vircolac.nats.ObjectStore) needs { std.tasks.Tasks, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let headers = vircolac.nats.Headers.new()
+    headers.add("Content-Type", "text/plain")
+    let new = s.describe(c, "a/b.txt", vircolac.nats.ObjectMeta { name: "c d.txt", description: "moved", headers })?
+    expect(new is .Some(i) && i.meta.description == "moved", "describing")
+    expect(s.info(c, "a/b.txt")? is .None && s.get(c, "c d.txt")? is .Some(_), "renaming")
+    expect((try s.describe(c, "c d.txt", vircolac.nats.ObjectMeta { name: "large" })) is .Err(.Taken), "a name that is taken")
+    s.link(c, "link", s, "c d.txt")?
+    expect(s.get(c, "link")? is .Some(x) && std.text.from_utf8_lossy(x) == "hello", "a link")
+    let all: Vec<str> = []
+    for i in s.list(c)? { all.push(i.meta.name.clone()) }
+    expect(all == ["c d.txt", "empty", "large", "link", "stream"], "the list is $all")
+
+    let w = s.watch(c, .Now)?
+    defer c.end_object_watch(move w)
+    expect(w.next_within(c, std.time.seconds(5))? is .Some(.Ready), "a watch is ready")
+    expect(s.delete(c, "stream")? && !s.delete(c, "stream")?, "deleting")
+    expect(w.next_within(c, std.time.seconds(5))? is .Some(.Object(i)) && i.deleted && i.meta.name == "stream", "a watch sees it")
+    expect(s.info(c, "stream")? is .None, "a deleted object is there")
+    std.sys.Stdio.eprintln("names, links and watching: ok")
+}
+
+priv fn sealed(c: vircolac.nats.Client, s: vircolac.nats.ObjectStore) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    expect(!s.status(c)?.sealed, "sealed too early")
+    s.seal(c)?
+    expect(s.status(c)?.sealed, "not sealed")
+    expect((try s.put(c, "x", b"x")) is .Err(.Api { .. }), "a sealed store takes objects")
+    expect(s.get(c, "c d.txt")? is .Some(_), "a sealed store can't be read")
+    std.sys.Stdio.eprintln("sealing: ok")
+}
+
+priv fn check(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let c = vircolac.nats.Client.open(url, vircolac.nats.Options {})?
+    defer vircolac.nats.Client.release(move c)
+    scope {
+        let io = fork { c.run() }
+        defer c.close(move io)
+        let js = vircolac.nats.JetStream {}
+        js.delete_store(c, "VIRCOLAC_CHECK") ?? ()
+        let s = js.create_store(c, vircolac.nats.StoreConfig { name: "VIRCOLAC_CHECK" })?
+        defer js.delete_store(c, "VIRCOLAC_CHECK") ?? ()
+        expect(js.stores(c)?.contains("VIRCOLAC_CHECK"), "it isn't in the list of stores")
+        whole(c, s)?
+        pieces(c, s)?
+        names(c, s)?
+        sealed(c, s)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        let url = if args.is_empty() { "nats://127.0.0.1:4222" } else { args[0].clone() }
+        try {
+            check(url)?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("object_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

@@ -42,6 +42,10 @@ jetstream-selfcheck *args:
 kv-selfcheck *args:
     blood run vircolac.examples.kv_selfcheck.main -- {{args}}
 
+# Needs `nats-server -js`
+object-selfcheck *args:
+    blood run vircolac.examples.object_selfcheck.main -- {{args}}
+
 # Logs in with a key. Needs `nats-server -c examples/nats-login/jwt.conf`
 login-selfcheck url="nats://127.0.0.1:4222" file="examples/nats-login/user.creds":
     blood run vircolac.examples.login_selfcheck.main -- {{url}} {{file}}

@@ -1,0 +1,509 @@
+/// The object store: files and other large things, cut into pieces that fit into messages.
+namespace vircolac.nats
+
+/// A store of objects. It holds no connection, so copy it around as you like. Get one from
+/// `JetStream.create_store` or `JetStream.store`.
+@derive(Eq, Show)
+pub struct ObjectStore {
+    priv js: JetStream
+    priv name: str
+}
+
+/// Creates a store. If there is one with the same name and settings already, that is fine.
+pub fn JetStream.create_store(js: JetStream, c: Client, config: StoreConfig) -> ObjectStore needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(config.name)?
+    let _ = js.create_stream(c, store_stream(config, []))?
+    ObjectStore { js: js.clone(), name: config.name.clone() }
+}
+
+/// Changes a store. It gets exactly these settings, so start from those in `ObjectStore.status`.
+pub fn JetStream.update_store(js: JetStream, c: Client, config: StoreConfig) -> ObjectStore needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(config.name)?
+    // Settings of other clients that we have no name for.
+    let old = js.stream(c, "OBJ_${config.name}")?.config
+    let new = store_stream(config, old.other)
+    new.subjects = old.subjects.clone()
+    let _ = js.update_stream(c, new)?
+    ObjectStore { js: js.clone(), name: config.name.clone() }
+}
+
+/// A store that exists. Fails with `.Api { code: 404, .. }` if there is none.
+pub fn JetStream.store(js: JetStream, c: Client, name: str) -> ObjectStore needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(name)?
+    let _ = js.stream(c, "OBJ_$name")?
+    ObjectStore { js: js.clone(), name: name.clone() }
+}
+
+/// The names of all stores.
+pub fn JetStream.stores(js: JetStream, c: Client) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    let all: Vec<str> = []
+    for s in js.streams(c)? { if s.starts_with("OBJ_") { all.push(s[4..].clone()) } }
+    all
+}
+
+/// Deletes a store with everything in it.
+pub fn JetStream.delete_store(js: JetStream, c: Client, name: str) needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(name)?
+    js.delete_stream(c, "OBJ_$name")?
+}
+
+pub fn ObjectStore.status(s: ObjectStore, c: Client) -> StoreStatus needs { std.tasks.Tasks } fails { Error } {
+    read_store(s.js.stream(c, s.stream())?)?
+}
+
+/// Nothing can be stored, changed or deleted afterwards. **This can't be undone.** The store can
+/// still be deleted as a whole.
+pub fn ObjectStore.seal(s: ObjectStore, c: Client) needs { std.tasks.Tasks } fails { Error } {
+    let config = s.js.stream(c, s.stream())?.config
+    config.other.retain({ x => x.name != "sealed" })
+    config.other.push(Setting { name: "sealed", value: .Bool { value: true } })
+    let _ = s.js.update_stream(c, config)?
+}
+
+// Storing.
+
+/// Stores an object that is in memory. One with the same name is replaced as soon as the new one is
+/// complete; until then, others read the old one.
+pub fn ObjectStore.put(s: ObjectStore, c: Client, name: str, data: [u8]) -> ObjectInfo needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    s.put_with(c, ObjectMeta { name: name.clone() }, data)?
+}
+
+pub fn ObjectStore.put_with(s: ObjectStore, c: Client, meta: ObjectMeta, data: [u8]) -> ObjectInfo needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let u = s.upload(c, meta)?
+    u.write(c, data)?
+    u.finish(c)?
+}
+
+/// An object on its way to the server. Nobody sees it before `finish`.
+///
+/// If `write` or `finish` fails, it has cleaned up as well as it could. If your program gives up for
+/// another reason, call `cancel`, or the pieces stay in the store for ever.
+pub struct Upload {
+    priv store: ObjectStore
+    priv info: ObjectInfo
+    priv hash: std.crypto.Sha256
+    /// Not a whole piece yet.
+    priv rest: std.bytes.Bytes
+    /// Whole pieces that wait to be sent together.
+    priv batch: Vec<NewMessage>
+    /// The place of the last piece in the stream.
+    priv last: u64
+    priv failed: Option<Error>
+}
+
+/// Begins to store an object that is too large for memory, or that comes bit by bit.
+pub fn ObjectStore.upload(s: ObjectStore, c: Client, meta: ObjectMeta) -> Upload fails { Error } {
+    let _ = info_subject(s.name, meta.name)?
+    let n = c.subs.with { mut r =>
+        r.last += 1
+        r.last
+    }
+    let new = meta.clone()
+    // The headers of a message count as well.
+    let most = c.info.with { mut i => i.max_payload }
+    let room = if most > 1_024 { most - 512 } else { std.num.max(most / 2, 1) }
+    new.chunk_size = std.num.min(if meta.chunk_size == 0 { 131_072 } else { meta.chunk_size }, room)
+    Upload {
+        store: s.clone()
+        info: ObjectInfo { meta: new, id: "${c.mark}$n", size: 0, chunks: 0, digest: "", link: .None, deleted: false, time: 0 }
+        hash: std.crypto.Sha256.new()
+        rest: std.bytes.Bytes.new()
+        batch: []
+        last: 0
+        failed: .None
+    }
+}
+
+/// Adds to the object. Give it as much or as little at a time as you like.
+pub fn Upload.write(mut u: Upload, c: Client, data: [u8]) needs { std.tasks.Tasks } fails { Error } {
+    if u.failed is .Some(e) { fail e.clone() }
+    u.hash.update(data)
+    u.info.size += data.len()
+    let size = u.info.meta.chunk_size
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(size - u.rest.len(), data.len() - at)
+        u.rest.push_bytes(data[at..at + n])
+        at += n
+        if u.rest.len() == size { u.cut(c)? }
+    }
+}
+
+/// How many bytes to send before waiting for the server.
+const BATCH: u64 = 2_097_152
+
+/// Makes a piece of what there is.
+fn Upload.cut(mut u: Upload, c: Client) needs { std.tasks.Tasks } fails { Error } {
+    let piece = std.bytes.Bytes.into_vec(std.mem.replace(mut u.rest, std.bytes.Bytes.new()))
+    u.batch.push(NewMessage { subject: "${outside(u.store.js)}${chunk_subject(u.store.name, u.info.id)}", payload: piece })
+    u.info.chunks += 1
+    if u.batch.len() >= std.num.clamp(BATCH / u.info.meta.chunk_size, 1, 256) { u.send(c)? }
+}
+
+/// Sends the pieces, and makes sure that they are stored in this order.
+fn Upload.send(mut u: Upload, c: Client) needs { std.tasks.Tasks } fails { Error } {
+    let batch = std.mem.replace(mut u.batch, [])
+    let tries: u64 = 0
+    while !batch.is_empty() {
+        let stored: Vec<u64> = []
+        for r in u.store.js.publish_all(c, batch) {
+            match r {
+                .Ok(x) => stored.push(x.sequence),
+                .Err(e) => {
+                    u.give_up(c, e)
+                    fail e.clone()
+                }
+            }
+        }
+        let good: u64 = 0
+        while good < stored.len() && stored[good] > u.last {
+            u.last = stored[good]
+            good += 1
+        }
+        if good == stored.len() { return }
+        // Pieces that were sent again after a break can end up behind later ones. Those that came
+        // too early have to go, and are sent again.
+        tries += 1
+        let failed: Option<Error> = if tries == 10 { .Some(.Conn(.Closed)) } else { .None }
+        for i in good..stored.len() {
+            if failed is .None && (try u.store.js.delete_message(c, u.store.stream(), stored[i])) is .Err(e) { failed = .Some(e.clone()) }
+        }
+        if failed is .Some(e) {
+            u.give_up(c, e)
+            fail e.clone()
+        }
+        batch = batch[good..].to_vec()
+    }
+}
+
+/// The object is complete. After this, others can read it.
+///
+/// Fails with a `.Conn` if the connection breaks and doesn't come back in time. The object may be
+/// stored then or not: `ObjectStore.info` tells.
+pub fn Upload.finish(mut u: Upload, c: Client) -> ObjectInfo needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    if u.failed is .Some(e) { fail e.clone() }
+    if !u.rest.is_empty() { u.cut(c)? }
+    u.send(c)?
+    u.info.digest = digest_text(u.hash.finish())
+    // Used up.
+    u.failed = .Some(.Conn(.Closed))
+    let new = u.info.clone()
+    let (old, _) = u.store.change(c, u.info.meta.name, { _old => .Ok(.Some(new.clone())) }) catch {
+        e => {
+            // It may be stored in spite of a broken connection, and then needs its pieces.
+            if !(e is .Conn(_)) { u.store.drop_chunks(c, u.info.id) }
+            fail e
+        }
+    }
+    if old is .Some(o) { u.store.drop_chunks(c, o.id) }
+    u.info.time = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
+    u.info.clone()
+}
+
+/// Gives up, and removes what was sent.
+pub fn Upload.cancel(mut u: Upload, c: Client) needs { std.tasks.Tasks } { if u.failed is .None { u.give_up(c, .Conn(.Cancelled)) } }
+
+fn Upload.give_up(mut u: Upload, c: Client, why: Error) needs { std.tasks.Tasks } {
+    u.failed = .Some(why.clone())
+    u.store.drop_chunks(c, u.info.id)
+}
+
+/// Only tries: what stays behind takes up room, but nobody sees it.
+fn ObjectStore.drop_chunks(s: ObjectStore, c: Client, id: str) needs { std.tasks.Tasks } {
+    if id.is_empty() { return }
+    let _ = s.js.purge(c, s.stream(), .Some(chunk_subject(s.name, id))) ?? 0
+}
+
+/// Deletes an object. Returns `false` if there is none.
+pub fn ObjectStore.delete(s: ObjectStore, c: Client, name: str) -> bool needs { std.tasks.Tasks } fails { Error } {
+    let (old, new) = s.change(c, name, { old =>
+        let .Some(o) = old else { return .Ok(.None) }
+        if o.deleted { return .Ok(.None) }
+        let mark = o.clone()
+        mark.deleted = true
+        mark.size = 0
+        mark.chunks = 0
+        mark.digest = ""
+        .Ok(.Some(mark))
+    })?
+    if new is .None { return false }
+    if old is .Some(o) { s.drop_chunks(c, o.id) }
+    true
+}
+
+/// Changes the name, the description, the headers and the metadata of an object, but not what is in
+/// it. Returns `.None` if there is none. Fails with `.Taken` if there is another with the new name.
+pub fn ObjectStore.describe(s: ObjectStore, c: Client, name: str, meta: ObjectMeta) -> Option<ObjectInfo> needs { std.tasks.Tasks } fails { Error } {
+    if meta.name == name {
+        let (_, new) = s.change(c, name, { old =>
+            let .Some(o) = old else { return .Ok(.None) }
+            if o.deleted { return .Ok(.None) }
+            .Ok(.Some(described(o, meta)))
+        })?
+        return new
+    }
+    let .Some((old, revision)) = s.last(c, name)? else { return .None }
+    if old.deleted { return .None }
+    let moved = described(old, meta)
+    let (_, new) = s.change(c, meta.name, { there =>
+        if there is .Some(t) && !t.deleted { return .Err(.Taken) }
+        .Ok(.Some(moved.clone()))
+    })?
+    // Both names now lead to the same pieces, so only the old name has to go. If somebody has
+    // stored something new under it, that stays.
+    let o = std.json.object()
+    put_text(mut o, "filter", info_subject(s.name, name)?)
+    put_num(mut o, "seq", .Some(revision + 1))
+    let _ = call(s.js, c, "STREAM.PURGE.${s.stream()}", std.json.ObjectBuilder.finish(move o))?
+    new
+}
+
+priv fn described(old: ObjectInfo, meta: ObjectMeta) -> ObjectInfo {
+    let new = old.clone()
+    new.meta = meta.clone()
+    new.meta.chunk_size = old.meta.chunk_size
+    new
+}
+
+/// Makes a name lead to an object in this store or another, or to a whole store if `object` is
+/// empty. Fails with `.Taken` if there is a real object with this name, and with `.Invalid(.Name)`
+/// if there is nothing to lead to, or only another link.
+pub fn ObjectStore.link(s: ObjectStore, c: Client, name: str, to: ObjectStore, object: str) needs { std.tasks.Tasks } fails { Error } {
+    if !object.is_empty() {
+        let there = to.info(c, object)?
+        if !(there is .Some(i) && i.link is .None) { fail .Invalid(.Name) }
+    }
+    let n = c.subs.with { mut r =>
+        r.last += 1
+        r.last
+    }
+    let new = ObjectInfo { meta: ObjectMeta { name: name.clone() }, id: "${c.mark}$n", size: 0, chunks: 0, digest: "", link: .Some(ObjectLink { store: to.name.clone(), object: object.clone() }), deleted: false, time: 0 }
+    let _ = s.change(c, name, { old =>
+        if old is .Some(o) && !o.deleted && o.link is .None { return .Err(.Taken) }
+        .Ok(.Some(new.clone()))
+    })?
+}
+
+/// Replaces what is known about an object, unless `make` returns `.None`. If somebody else is
+/// faster, `make` is asked again. Returns what was there and what is there now.
+fn ObjectStore.change(s: ObjectStore, c: Client, name: str, make: Option<ObjectInfo> -> Result<Option<ObjectInfo>, Error> from { make }) -> (Option<ObjectInfo>, Option<ObjectInfo>) needs { std.tasks.Tasks } fails { Error } {
+    let subject = info_subject(s.name, name)?
+    let tries: u64 = 0
+    loop {
+        let (old, revision): (Option<ObjectInfo>, u64) = match s.last(c, name)? { .Some((i, r)) => (.Some(i.clone()), r), .None => (.None, 0) }
+        let .Some(new) = make(old)? else { return (old, .None) }
+        let headers = Headers.new()
+        headers.add("Nats-Rollup", "sub")
+        let m = NewMessage { subject: "${outside(s.js)}$subject", payload: std.bytes.of_str(write_object(s.name, new)), headers, expect_last_on_subject: .Some(revision) }
+        match (try s.js.publish_with(c, m)) {
+            .Ok(_) => return (old, .Some(new)),
+            .Err(e) => {
+                // It may be stored or not, so look.
+                if e is .Conn(_) && (try s.last(c, name)) is .Ok(.Some((now, _))) && now.id == new.id && now.deleted == new.deleted && now.meta == new.meta { return (old, .Some(new)) }
+                tries += 1
+                if !e.is_conflict() || tries == 20 { fail e.clone() }
+            }
+        }
+    }
+}
+
+// Reading.
+
+/// What is known about an object, or `.None` if there is none. For a link, this is about the link.
+pub fn ObjectStore.info(s: ObjectStore, c: Client, name: str) -> Option<ObjectInfo> needs { std.tasks.Tasks } fails { Error } {
+    let .Some((i, _)) = s.last(c, name)? else { return .None }
+    if i.deleted { .None } else { .Some(i) }
+}
+
+/// The same with its revision, also for a deleted object.
+fn ObjectStore.last(s: ObjectStore, c: Client, name: str) -> Option<(ObjectInfo, u64)> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(r) = s.js.last_message(c, s.stream(), info_subject(s.name, name)?)? else { return .None }
+    .Some((read_object(r.payload, read_time(r.time)?)?, r.sequence))
+}
+
+/// All objects and links, by name.
+pub fn ObjectStore.list(s: ObjectStore, c: Client) -> Vec<ObjectInfo> needs { std.tasks.Tasks } fails { Error } {
+    let w = s.watch(c, .Latest)?
+    defer c.end_object_watch(move w)
+    let last: Map<str, ObjectInfo> = Map.new()
+    loop {
+        match w.next_within(c, s.js.patience())? {
+            .Some(.Object(i)) => { last.insert(i.meta.name.clone(), i.clone()) }
+            .Some(.Ready) => break,
+            .None => fail c.stopped() ?? .Conn(.Cancelled),
+        }
+    }
+    let names = last.keys()
+    names.sort()
+    let all: Vec<ObjectInfo> = []
+    for n in names { if (try last.get(n)) is .Ok(i) && !i.deleted { all.push(i.clone()) } }
+    all
+}
+
+/// The whole object, or `.None` if there is none. It has to fit into memory. Links are followed.
+pub fn ObjectStore.get(s: ObjectStore, c: Client, name: str) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { Error } {
+    let tries: u64 = 0
+    loop {
+        let .Some(d) = s.download(c, name)? else { return .None }
+        let id = d.info.id.clone()
+        let got = try s.read_all(c, name, mut d)
+        c.end_download(move d)
+        match got {
+            .Ok(all) => return .Some(all.clone()),
+            .Err(e) => {
+                // Somebody may have replaced or deleted it meanwhile.
+                tries += 1
+                let same = match s.find(c, name)? { .Some((_, i)) => i.id == id, .None => false }
+                if !(e is .Damaged) || same || tries == 5 { fail e.clone() }
+            }
+        }
+    }
+}
+
+/// An object on its way from the server. Give it back with `Client.end_download`.
+pub struct Download {
+    /// About the object itself, even if a link led to it.
+    pub info: ObjectInfo
+    priv feed: Feed
+    priv hash: std.crypto.Sha256
+    priv size: u64
+    priv chunks: u64
+    /// The server was asked once more whether nothing is left.
+    priv asked: bool
+    priv done: bool
+}
+
+/// Begins to read an object piece by piece, or returns `.None` if there is none. Links are followed.
+/// Fails with `.Invalid(.Name)` for a link to a whole store.
+pub fn ObjectStore.download(s: ObjectStore, c: Client, name: str) -> Option<Download> needs { std.tasks.Tasks } fails { Error } {
+    let .Some((from, info)) = s.find(c, name)? else { return .None }
+    // Few at a time: they are large.
+    let feed = new_feed(s.js, c, from.stream(), chunk_subject(from.name, info.id), .History, false, 16, s.js.beat())?
+    .Some(Download { info, feed, hash: std.crypto.Sha256.new(), size: 0, chunks: 0, asked: false, done: false })
+}
+
+/// The object that a name leads to, and the store it is in.
+fn ObjectStore.find(s: ObjectStore, c: Client, name: str) -> Option<(ObjectStore, ObjectInfo)> needs { std.tasks.Tasks } fails { Error } {
+    let store = s.clone()
+    let wanted = name.clone()
+    for _i in 0u64..5 {
+        let .Some(i) = store.info(c, wanted)? else { return .None }
+        let .Some(l) = i.link else {
+            if i.id.is_empty() { fail .BadReply }
+            return .Some((store, i))
+        }
+        if l.object.is_empty() { fail .Invalid(.Name) }
+        store = ObjectStore { js: s.js.clone(), name: l.store.clone() }
+        wanted = l.object.clone()
+    }
+    // Links that lead to each other.
+    fail .Invalid(.Name)
+}
+
+/// The next piece, waiting for one, or `.None` at the end. **Only then is it certain that the object
+/// is complete and undamaged.** Before that, this can still fail with `.Damaged`, for example when
+/// somebody has replaced the object meanwhile.
+pub fn Download.next(mut d: Download, c: Client) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { Error } { d.read(c, .None)? }
+
+/// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
+pub fn Download.next_within(mut d: Download, c: Client, limit: std.time.Duration) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { Error } {
+    d.read(c, .Some(std.num.max(limit.ns, 0).to_u64()))?
+}
+
+pub fn Client.end_download(c: Client, move d: Download) {
+    let Download { feed, info: _, hash: _, size: _, chunks: _, asked: _, done: _ } = move d
+    end_feed(c, move feed)
+}
+
+fn Download.read(mut d: Download, c: Client, limit: Option<u64>) -> Option<Vec<u8>> needs { std.tasks.Tasks } fails { Error } {
+    if d.done { return .None }
+    while d.chunks < d.info.chunks {
+        match d.feed.wait(c, limit)? {
+            .Some(.Message(m)) => {
+                d.chunks += 1
+                d.size += m.message.payload.len()
+                if d.size > d.info.size { fail .Damaged }
+                d.hash.update(m.message.payload)
+                return .Some(m.message.payload.clone())
+            }
+            .Some(.Ready) => {
+                // The server has no more, but there should be. It may just have lost its place.
+                if d.asked { fail .Damaged }
+                d.asked = true
+                d.feed.ready = false
+                d.feed.stale = true
+            }
+            .None => fail c.stopped() ?? .Conn(.Cancelled),
+        }
+    }
+    if d.size != d.info.size || !d.info.digest.is_empty() && !same_digest(d.info.digest, digest_text(d.hash.finish())) { fail .Damaged }
+    d.done = true
+    .None
+}
+
+fn ObjectStore.read_all(s: ObjectStore, c: Client, name: str, mut d: Download) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let all = std.bytes.Bytes.new()
+    let step = std.time.Duration { ns: s.js.beat().ns / 5 }
+    let waited: i64 = 0
+    loop {
+        match (try d.next_within(c, step)) {
+            .Ok(.Some(piece)) => {
+                all.push_bytes(piece)
+                waited = 0
+            }
+            .Ok(.None) => return std.bytes.Bytes.into_vec(move all),
+            .Err(.Conn(.Timeout)) => {
+                waited += step.ns
+                // The server only says with its next sign of life that pieces are gone. Asking is faster.
+                if s.find(c, name)? is .Some((_, i)) && i.id == d.info.id {
+                    if waited >= s.js.patience().ns { fail .Conn(.Timeout) }
+                } else {
+                    fail .Damaged
+                }
+            }
+            .Err(e) => fail e.clone(),
+        }
+    }
+}
+
+// Watching.
+
+@derive(Eq, Show)
+pub enum ObjectChange {
+    /// An object was stored, described anew or deleted: see `ObjectInfo.deleted`.
+    Object(ObjectInfo)
+    /// All that was there when the watch began has come. This comes once.
+    Ready
+}
+
+/// Brings what changes in a store, in order. Give it back with `Client.end_object_watch`.
+pub struct ObjectWatch { priv feed: Feed }
+
+/// Watches all objects of a store. A store has no history, so `.History` is the same as `.Latest`.
+pub fn ObjectStore.watch(s: ObjectStore, c: Client, from: From) -> ObjectWatch needs { std.tasks.Tasks } fails { Error } {
+    ObjectWatch { feed: new_feed(s.js, c, s.stream(), "$$O.${s.name}.M.>", from, false, 256, s.js.beat())? }
+}
+
+/// The next change, waiting for one. `.None` once the client has stopped, or when the calling task
+/// is cancelled. Fails with `.Api` if the store is gone.
+pub fn ObjectWatch.next(mut w: ObjectWatch, c: Client) -> Option<ObjectChange> needs { std.tasks.Tasks } fails { Error } { object_change(w.feed.wait(c, .None)?)? }
+
+/// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
+pub fn ObjectWatch.next_within(mut w: ObjectWatch, c: Client, limit: std.time.Duration) -> Option<ObjectChange> needs { std.tasks.Tasks } fails { Error } {
+    object_change(w.feed.wait(c, .Some(std.num.max(limit.ns, 0).to_u64()))?)?
+}
+
+pub fn Client.end_object_watch(c: Client, move w: ObjectWatch) {
+    let ObjectWatch { feed } = move w
+    end_feed(c, move feed)
+}
+
+priv fn object_change(f: Option<Fed>) -> Option<ObjectChange> fails { Error } {
+    match f {
+        .Some(.Message(d)) => .Some(.Object(read_object(d.message.payload, d.time)?)),
+        .Some(.Ready) => .Some(.Ready),
+        .None => .None,
+    }
+}
+
+fn ObjectStore.stream(s: ObjectStore) -> str { "OBJ_${s.name}" }

@@ -69,10 +69,11 @@ pub fn JetStream.streams(js: JetStream, c: Client) -> Vec<str> needs { std.tasks
 /// Deletes a stream with all its messages and consumers.
 pub fn JetStream.delete_stream(js: JetStream, c: Client, name: str) needs { std.tasks.Tasks } fails { Error } {
     check_name(name)?
-    let _ = call(js, c, "STREAM.DELETE.$name", .Null)?
+    let _ = call_once(js, c, "STREAM.DELETE.$name", .Null)?
 }
 
 /// Deletes the messages of a stream, or only those on subjects that match `filter`, and returns how many.
+/// If a break swallowed the answer, it asks again, and the number can be too small.
 pub fn JetStream.purge(js: JetStream, c: Client, stream: str, filter: Option<str>) -> u64 needs { std.tasks.Tasks } fails { Error } {
     check_name(stream)?
     let o = std.json.object()
@@ -104,7 +105,7 @@ pub fn JetStream.delete_message(js: JetStream, c: Client, stream: str, sequence:
     check_name(stream)?
     let o = std.json.object()
     put_num(mut o, "seq", .Some(sequence))
-    let _ = call(js, c, "STREAM.MSG.DELETE.$stream", std.json.ObjectBuilder.finish(move o))?
+    let _ = call_once(js, c, "STREAM.MSG.DELETE.$stream", std.json.ObjectBuilder.finish(move o))?
 }
 
 // Consumers.
@@ -135,7 +136,7 @@ pub fn JetStream.consumers(js: JetStream, c: Client, stream: str) -> Vec<str> ne
 pub fn JetStream.delete_consumer(js: JetStream, c: Client, stream: str, name: str) needs { std.tasks.Tasks } fails { Error } {
     check_name(stream)?
     check_name(name)?
-    let _ = call(js, c, "CONSUMER.DELETE.$stream.$name", .Null)?
+    let _ = call_once(js, c, "CONSUMER.DELETE.$stream.$name", .Null)?
 }
 
 // Publishing.
@@ -320,7 +321,68 @@ priv fn prefix(js: JetStream) -> str {
     }
 }
 
+/// How often the server says that it is still there, when a whole answer comes in many messages.
+fn JetStream.beat(js: JetStream) -> std.time.Duration { std.time.Duration { ns: std.num.clamp(js.limit.ns, 500_000_000, 5_000_000_000) } }
+
+/// How long to wait for the next of these messages. Only a missing sign of life shows that something
+/// got lost or was deleted, so this has to be longer.
+fn JetStream.patience(js: JetStream) -> std.time.Duration { std.time.Duration { ns: js.limit.ns + js.beat().ns * 2 } }
+
+/// What goes before a subject to publish to. Another domain is only reached through its API.
+priv fn outside(js: JetStream) -> str { if js.domain is .Some(_) { "${prefix(js)}." } else { "" } }
+
 priv fn call(js: JetStream, c: Client, what: str, body: std.json.Value) -> std.json.Value needs { std.tasks.Tasks } fails { Error } {
+    let text = if body.is_null() { "" } else { body.encode() }
+    let inbox: std.sync.Channel<Message> = std.sync.Channel.new(ASKS)
+    defer std.sync.Channel.release(move inbox)
+    let tokens: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    defer forget(c, std.sync.Mutex.into_inner(move tokens))
+    try {
+        with_timeout(js.limit) { ask(c, "${prefix(js)}.$what", std.bytes.of_str(text), std.num.max(js.limit.ns, 0).to_u64() / ASKS, inbox, tokens)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail .Conn(.Timeout)
+        e => fail e
+    }
+}
+
+const ASKS: u64 = 8
+
+priv fn forget(c: Client, tokens: Vec<u64>) { for t in tokens { close_request(c, t) } }
+
+/// The question or the answer can get lost, with a connection or, in a cluster, while there is no
+/// leader. So this asks again and takes the first real answer, whichever question it belongs to.
+/// Only for what does no harm twice.
+priv fn ask(c: Client, subject: str, payload: [u8], step: u64, inbox: std.sync.Channel<Message>, tokens: std.sync.Mutex<Vec<u64>>) -> std.json.Value fails { Error } {
+    let busy: Option<Error> = .None
+    for _i in 0..ASKS {
+        let .Some(token) = open_request(c, inbox) else { fail c.stopped() ?? .Conn(.Closed) }
+        tokens.with { mut t => t.push(token) }
+        c.publish_with(subject, payload, PublishOptions { reply: .Some("${c.inbox}.$token") })?
+        loop {
+            match inbox.recv_timeout(step) {
+                .Ok(m) => {
+                    if m.status == .Some(503) && m.payload.is_empty() { fail .NoResponders }
+                    match (try read_reply(m.payload)) {
+                        .Ok(v) => return v.clone(),
+                        // There is no leader at the moment.
+                        .Err(.Api { err_code: 10008, code, reason }) => { busy = .Some(.Api { code, err_code: 10008, reason: reason.clone() }) }
+                        .Err(e) => fail e.clone(),
+                    }
+                }
+                .Err(.Timeout) => {
+                    if c.stopped() is .Some(e) { fail e.clone() }
+                    break
+                }
+                // `with_timeout` cancels as well, and then doesn't always say that it did.
+                .Err(.Closed) => fail c.stopped() ?? .Conn(.Timeout),
+            }
+        }
+    }
+    fail busy ?? .Conn(.Timeout)
+}
+
+/// Like `call`, for what would fail the second time because it has been done already.
+priv fn call_once(js: JetStream, c: Client, what: str, body: std.json.Value) -> std.json.Value needs { std.tasks.Tasks } fails { Error } {
     let text = if body.is_null() { "" } else { body.encode() }
     read_reply(c.request("${prefix(js)}.$what", std.bytes.of_str(text), js.limit)?.payload)?
 }

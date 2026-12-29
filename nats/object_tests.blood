@@ -1,0 +1,333 @@
+namespace vircolac.nats
+
+test "a store is a stream like the other clients make it" {
+    let s = store_stream(StoreConfig { name: "files", description: "d", compressed: true, replicas: 3 }, [])
+    assert s.name == "OBJ_files" && s.subjects == ["$$O.files.C.>", "$$O.files.M.>"] && s.discard is .New && s.replicas == 3
+    let names: Vec<str> = []
+    for x in s.other { names.push(x.name.clone()) }
+    assert names == ["allow_direct", "allow_rollup_hdrs", "compression"]
+    let kept = store_stream(StoreConfig { name: "files" }, [Setting { name: "metadata", value: .Str("m") }, Setting { name: "compression", value: .Str("s2") }])
+    assert kept.other[0].name == "metadata" && kept.other.len() == 2
+}
+
+test "names may be anything, and can't leave their place" {
+    // The same as the Go client makes.
+    assert info_subject("s", "a/b c>.*")? == "$$O.s.M.YS9iIGM-Lio="
+    assert is_subject(info_subject("s", "\r\nPUB x")?)
+    assert (try info_subject("s", "")) is .Err(.Invalid(.Name))
+    assert (try info_subject("s", std.text.repeat("x", 1025))) is .Err(.Invalid(.Name))
+}
+
+priv fn full_info() -> ObjectInfo {
+    let headers = Headers.new()
+    headers.add("a", "1")
+    headers.add("b", "2")
+    headers.add("a", "3")
+    let metadata = Headers.new()
+    metadata.add("owner", "me \"x\"")
+    ObjectInfo { meta: ObjectMeta { name: "a/b", description: "d", headers, metadata, chunk_size: 7 }, id: "id1", size: 10, chunks: 2, digest: "SHA-256=x", link: .None, deleted: false, time: 5 }
+}
+
+test "what is known about an object survives the way there and back" {
+    let i = full_info()
+    let back = read_object(std.bytes.of_str(write_object("box", i)), 5)?
+    assert back.meta.headers.pairs.len() == 3 && back.meta.headers.pairs[1] == Header { name: "a", value: "3" }
+    i.meta.headers = back.meta.headers.clone()
+    assert back == i
+    i.link = .Some(ObjectLink { store: "other", object: "x" })
+    i.deleted = true
+    i.meta.chunk_size = 131_072
+    assert read_object(std.bytes.of_str(write_object("box", i)), 5)? == i
+}
+
+test "reads what the Go client writes" {
+    let i = read_object(b"{\"name\":\"n\",\"options\":{\"max_chunk_size\":131072},\"bucket\":\"box\",\"nuid\":\"CkuyLEX4z2hbyjj1aWCfiH\",\"size\":3,\"mtime\":\"0001-01-01T00:00:00Z\",\"chunks\":1,\"digest\":\"SHA-256=ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0=\"}", 1)?
+    assert i.id == "CkuyLEX4z2hbyjj1aWCfiH" && i.size == 3 && i.chunks == 1 && i.link is .None && !i.deleted
+    assert same_digest(i.digest, digest_text(std.crypto.sha256(b"abc")))
+    assert same_digest("SHA-256=ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0", i.digest) && !same_digest("SHA-256=abc", i.digest)
+}
+
+test "refuses descriptions that could do harm" {
+    for bad in ["", "[]", "{\"nuid\":\"x\"}", "{\"name\":\"n\",\"nuid\":\">\"}", "{\"name\":\"n\",\"nuid\":\"a.b\"}", "{\"name\":\"n\",\"nuid\":\"x\",\"options\":{\"link\":{\"bucket\":\"a.*\"}}}"] {
+        assert (try read_object(std.bytes.of_str(bad), 1)) is .Err(.BadReply)
+    }
+}
+
+test "nothing from outside makes the reader of descriptions trap" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let raw: Vec<u8> = []
+        for b in std.bytes.of_str(write_object("box", full_info())) { raw.push(b) }
+        for _i in 0u64..3 { raw[t.uint_span(0, raw.len() - 1)] = t.draw<u8>() }
+        let _ = try read_object(raw, 1)
+        true
+    }
+}
+
+priv fn files(ms: i64) -> ObjectStore { ObjectStore { js: within(ms), name: "box" } }
+
+/// Bytes that differ from piece to piece.
+priv fn stuff(n: u64) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for i in 0..n { all.push((i * 7 + i / 256).to_u8()) }
+    all
+}
+
+/// How many pieces the store holds.
+priv fn pieces(f: Fake) -> u64 {
+    f.js.with { mut j =>
+        let n: u64 = 0
+        for r in j.obj.kept { if r.subject.starts_with("$$O.box.C.") { n += 1 } }
+        n
+    }
+}
+
+priv fn small(name: str) -> ObjectMeta { ObjectMeta { name: name.clone(), chunk_size: 10 } }
+
+test "sim: stores, reads, replaces and deletes objects" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let s = files(500)
+            assert s.get(c, "a")? is .None && s.info(c, "a")? is .None && !s.delete(c, "a")?
+            let i = s.put_with(c, small("a"), stuff(95))?
+            assert i.size == 95 && i.chunks == 10 && i.digest == digest_text(std.crypto.sha256(stuff(95)))
+            assert s.get(c, "a")? == .Some(stuff(95)) && pieces(f) == 10
+            // A whole number of pieces, and nothing at all.
+            assert s.put_with(c, small("a"), stuff(20))?.chunks == 2
+            assert s.get(c, "a")? == .Some(stuff(20)) && pieces(f) == 2
+            assert s.put(c, "empty", b"")?.chunks == 0 && s.get(c, "empty")? is .Some(x) && x.is_empty()
+            assert s.delete(c, "a")? && !s.delete(c, "a")? && pieces(f) == 0
+            assert s.get(c, "a")? is .None && s.info(c, "a")? is .None
+            assert s.put(c, "a", b"new")?.chunks == 1 && s.get(c, "a")? == .Some(std.bytes.of_str("new"))
+        }?
+    }
+}
+
+test "sim: an object can come bit by bit, and be given up" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let s = files(500)
+            let _ = s.put_with(c, small("a"), stuff(15))?
+            let u = s.upload(c, small("a"))?
+            for i in 0u64..6 { u.write(c, stuff(48)[i * 8..i * 8 + 8])? }
+            // Others still see the old one.
+            assert s.get(c, "a")? == .Some(stuff(15))
+            assert u.finish(c)?.chunks == 5 && s.get(c, "a")? == .Some(stuff(48))
+            assert (try u.write(c, b"x")) is .Err(_) && (try u.finish(c)) is .Err(_)
+            u.cancel(c)
+            assert s.get(c, "a")? == .Some(stuff(48))
+            let v = s.upload(c, ObjectMeta { name: "a", chunk_size: 1 })?
+            v.write(c, stuff(300))?
+            assert pieces(f) == 5 + 256
+            v.cancel(c)
+            assert pieces(f) == 5 && (try v.finish(c)) is .Err(.Conn(.Cancelled))
+        }?
+    }
+}
+
+test "sim: pieces never get bigger than the server takes" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f =>
+            let i = files(500).put(c, "a", stuff(1_500))?
+            assert i.meta.chunk_size == 512 && i.chunks == 3 && files(500).get(c, "a")? == .Some(stuff(1_500))
+        }?
+    }
+}
+
+test "sim: pieces that had to be sent again still end up in order" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            f.js.with { mut j => j.obj.ignore = 2 }
+            let i = files(900).put_with(c, small("a"), stuff(55))?
+            assert i.chunks == 6 && pieces(f) == 6 && files(500).get(c, "a")? == .Some(stuff(55))
+        }?
+    }
+}
+
+test "sim: an upload that fails leaves nothing behind" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let u = files(300).upload(c, small("a"))?
+            u.write(c, stuff(25))?
+            f.js.with { mut j => j.obj.gone = true }
+            assert (try u.finish(c)) is .Err(.Api { code: 404, .. })
+            f.js.with { mut j => j.obj.gone = false }
+            let v = files(300).upload(c, small("a"))?
+            v.write(c, stuff(25))?
+            // The third piece never arrives.
+            f.js.with { mut j => j.obj.deny = 3 }
+            assert (try v.finish(c)) is .Err(.Api { err_code: 10077, .. }) && pieces(f) == 0
+            assert files(300).info(c, "a")? is .None
+        }?
+    }
+}
+
+test "sim: finishing survives a break, and another writer" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let s = files(500)
+            let u = s.upload(c, small("a"))?
+            u.write(c, stuff(30))?
+            u.send(c)?
+            // Stored, but the answer gets lost.
+            f.js.with { mut j => j.obj.cut = true }
+            assert u.finish(c)?.chunks == 3 && c.reconnects() == 1
+            assert s.get(c, "a")? == .Some(stuff(30))
+            // Two at once: the last one wins, and the pieces of the other are gone.
+            let one = s.upload(c, small("a"))?
+            let two = s.upload(c, small("a"))?
+            one.write(c, stuff(40))?
+            two.write(c, stuff(50))?
+            let _ = one.finish(c)?
+            let _ = two.finish(c)?
+            assert s.get(c, "a")? == .Some(stuff(50)) && pieces(f) == 5
+            f.js.with { mut j =>
+                j.obj.store("$$O.box.C.rival", Headers.new(), stuff(1))
+                j.obj.rival = "{\"name\":\"a\",\"nuid\":\"rival\",\"size\":1,\"chunks\":1}"
+            }
+            let _ = s.put_with(c, small("a"), stuff(20))?
+            // It replaced what the rival had stored just before.
+            // Two of its own, and the five that this rival should have cleaned up.
+            assert s.get(c, "a")? == .Some(stuff(20)) && pieces(f) == 7
+            f.js.with { mut j => assert j.obj.rival.is_empty() }
+        }?
+    }
+}
+
+test "sim: a download closes gaps, and goes on after a break" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let s = files(500)
+            let _ = s.put_with(c, ObjectMeta { name: "a", chunk_size: 1 }, stuff(40))?
+            f.js.with { mut j => j.obj.lose = 1 }
+            let .Some(d) = s.download(c, "a")? else { fail Error.BadReply }
+            defer c.end_download(move d)
+            let all: Vec<u8> = []
+            while d.next_within(c, std.time.millis(900))? is .Some(piece) {
+                all.append_copy(piece)
+                if all.len() == 20 {
+                    f.js.with { mut j => j.obj.forgetful = true }
+                    c.publish(QUIT, b"")?
+                }
+            }
+            assert all == stuff(40) && c.reconnects() == 1 && d.next(c)? is .None
+        }?
+    }
+}
+
+test "sim: says so when an object isn't what it should be" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let s = files(500)
+            let _ = s.put_with(c, small("a"), stuff(30))?
+            // One byte is wrong.
+            f.js.with { mut j => j.obj.kept[1].payload[3] = 99 }
+            assert (try s.get(c, "a")) is .Err(.Damaged)
+            // A piece is missing.
+            f.js.with { mut j => let _ = try j.obj.kept.remove(1) }
+            assert (try s.get(c, "a")) is .Err(.Damaged)
+        }?
+    }
+}
+
+test "sim: reads the new object if somebody replaces it meanwhile" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f =>
+            let s = files(500)
+            let _ = s.put_with(c, ObjectMeta { name: "a", chunk_size: 1 }, stuff(40))?
+            let .Some(d) = s.download(c, "a")? else { fail Error.BadReply }
+            defer c.end_download(move d)
+            assert d.next(c)? == .Some(stuff(1))
+            let _ = s.put_with(c, small("a"), stuff(20))?
+            let end = try s.read_all(c, "a", mut d)
+            assert end is .Err(.Damaged) && s.get(c, "a")? == .Some(stuff(20))
+        }?
+    }
+}
+
+test "sim: describes, renames, links and lists" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let s = files(500)
+            let _ = s.put_with(c, small("a"), stuff(30))?
+            let _ = s.put(c, "b", b"b")?
+            assert s.describe(c, "none", small("x"))? is .None
+            assert s.describe(c, "a", ObjectMeta { name: "a", description: "hi" })? is .Some(i) && i.meta.description == "hi" && i.meta.chunk_size == 10
+            assert (try s.describe(c, "a", small("b"))) is .Err(.Taken)
+            assert s.describe(c, "a", small("z"))? is .Some(_)
+            assert s.info(c, "a")? is .None && s.get(c, "z")? == .Some(stuff(30)) && pieces(f) == 4
+
+            s.link(c, "l", s, "z")?
+            assert s.get(c, "l")? == .Some(stuff(30))
+            assert (try s.link(c, "b", s, "z")) is .Err(.Taken)
+            assert (try s.link(c, "m", s, "l")) is .Err(.Invalid(.Name)) && (try s.link(c, "m", s, "none")) is .Err(.Invalid(.Name))
+            s.link(c, "whole", s, "")?
+            assert (try s.get(c, "whole")) is .Err(.Invalid(.Name))
+            let names: Vec<str> = []
+            for i in s.list(c)? { names.push(i.meta.name.clone()) }
+            assert names == ["b", "l", "whole", "z"]
+            assert s.delete(c, "l")? && s.get(c, "z")? is .Some(_) && s.list(c)?.len() == 3
+        }?
+    }
+}
+
+test "sim: links that lead to each other end somewhere" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            f.js.with { mut j =>
+                for (a, b) in [("x", "y"), ("y", "x")] {
+                    let body = "{\"name\":\"$a\",\"nuid\":\"n\",\"options\":{\"link\":{\"bucket\":\"box\",\"name\":\"$b\"}}}"
+                    j.obj.store(info_subject("box", a) ?? "", Headers.new(), std.bytes.of_str(body))
+                }
+            }
+            assert (try files(500).get(c, "x")) is .Err(.Invalid(.Name))
+        }?
+    }
+}
+
+test "sim: a watch tells what changes in a store" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f =>
+            let s = files(500)
+            let _ = s.put(c, "a", b"1")?
+            let w = s.watch(c, .Latest)?
+            defer c.end_object_watch(move w)
+            let limit = std.time.millis(900)
+            assert w.next_within(c, limit)? is .Some(.Object(i)) && i.meta.name == "a" && !i.deleted
+            assert w.next_within(c, limit)? is .Some(.Ready)
+            assert s.delete(c, "a")?
+            assert w.next_within(c, limit)? is .Some(.Object(i)) && i.meta.name == "a" && i.deleted
+        }?
+    }
+}
+
+test "sim: asks again when a question gets lost, and while there is no leader" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let s = files(1_600)
+            let _ = s.put_with(c, small("a"), stuff(20))?
+            f.js.with { mut j =>
+                j.obj.mute = 2
+                j.obj.election = 2
+            }
+            assert s.info(c, "a")? is .Some(_)
+            f.js.with { mut j => assert j.obj.mute == 0 && j.obj.election == 0 }
+            // It doesn't ask for ever.
+            f.js.with { mut j => j.obj.election = 100 }
+            let asked = try files(500).info(c, "a")
+            assert asked is .Err(.Api { err_code: 10008, .. }) || asked is .Err(.Conn(.Timeout))
+            f.js.with { mut j => assert j.obj.election >= 92 }
+        }?
+    }
+}
+
+test "sim: a consumer whose server died gets another name" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let s = files(1_600)
+            let _ = s.put_with(c, small("a"), stuff(20))?
+            f.js.with { mut j => j.obj.dying = true }
+            assert s.get(c, "a")? == .Some(stuff(20))
+            f.js.with { mut j => assert !j.obj.dead.is_empty() }
+        }?
+    }
+}

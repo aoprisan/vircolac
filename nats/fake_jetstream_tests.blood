@@ -55,6 +55,8 @@ struct FakeStream {
     clock: u64 = 0
     /// The bucket `box`, in a file of its own.
     kv: FakeBucket = FakeBucket {}
+    /// The object store `box`.
+    obj: FakeBucket = FakeBucket { stream: "OBJ_box", history: 1_000_000 }
 }
 
 /// Where a message goes, and the message.
@@ -63,7 +65,7 @@ struct Answer {
     message: Message
 }
 
-priv fn is_stored(subject: str) -> bool { subject.starts_with("keep.") || subject.starts_with("$$JS.") || subject.starts_with("$$KV.") }
+priv fn is_stored(subject: str) -> bool { subject.starts_with("keep.") || subject.starts_with("$$JS.") || subject.starts_with("$$KV.") || subject.starts_with("$$O.") }
 
 /// Delivers by reply subject: messages of a consumer keep the subject they were published to.
 priv fn route(subs: Vec<FakeSub>, answers: Vec<Answer>) -> std.bytes.Bytes {
@@ -87,6 +89,7 @@ fn FakeStream.take(mut j: FakeStream, subject: str, reply: Option<str>, headers:
     let to = (reply ?? "").clone()
     let body = std.text.from_utf8_lossy(payload)
     if subject.starts_with("$$KV.") || subject.contains("KV_box") { return j.kv.take(subject, to, headers, payload) }
+    if subject.starts_with("$$O.") || subject.contains("OBJ_box") { return j.obj.take(subject, to, headers, payload) }
     if subject.starts_with("$$JS.ACK.KEEP.w.") {
         let n = (try std.num.parse_u64(subject.split(".")[5])).ok() ?? 1
         j.acks.push("$n $body")
@@ -175,6 +178,7 @@ fn FakeStream.tick(mut j: FakeStream) -> Vec<Answer> {
     j.clock += 1
     let out = j.deliver()
     for a in j.kv.tick() { out.push(a.clone()) }
+    for a in j.obj.tick() { out.push(a.clone()) }
     for i in 0..j.pulls.len() {
         let p = j.pulls[i].clone()
         p.time -= 1

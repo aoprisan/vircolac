@@ -218,7 +218,7 @@ test "sim: a watch hears from a heartbeat that the last entry was lost" {
             c.flush(HALF)?
             f.js.with { mut j => j.kv.lose = 1 }
             b.put(c, "a", b"1")?
-            assert step(mut w, c)? == "a=1@1" && w.last == 1
+            assert step(mut w, c)? == "a=1@1" && w.feed.last == 1
             f.js.with { mut j => assert j.kv.made == 2 }
         }?
     }
@@ -232,7 +232,7 @@ test "sim: a watch doesn't trust silence, and sees that its bucket is gone" {
             defer c.end_watch(move w)
             assert step(mut w, c)? == "ready"
             // The shortest heartbeat is half a second. That is long for a test, so change it here.
-            w.flow.heartbeat = 40_000_000
+            w.feed.flow.heartbeat = 40_000_000
             c.flush(HALF)?
             f.js.with { mut j =>
                 j.kv.lose = 1
@@ -257,7 +257,7 @@ test "sim: a watch notices silence, however short the limit of each call is" {
             let w = b.watch(c, ">", WatchOptions {})?
             defer c.end_watch(move w)
             assert step(mut w, c)? == "ready"
-            w.flow.heartbeat = 40_000_000
+            w.feed.flow.heartbeat = 40_000_000
             c.flush(HALF)?
             f.js.with { mut j =>
                 j.kv.lose = 1
@@ -297,9 +297,9 @@ test "sim: a watch ignores what still comes from a consumer it has given up" {
             defer c.end_watch(move w)
             assert step(mut w, c)? == "ready"
             let late = Message { subject: "$$KV.box.a", reply: .Some("$$JS.ACK.KV_box.gone.1.7.1.1000.0"), headers: Headers.new(), status: .None, payload: [] }
-            assert w.accept(late)? is .None && w.last == 0 && w.place == 0 && !w.stale
-            let over = Message { subject: "${w.flow.inbox}.0", reply: .None, headers: Headers.new(), status: .Some(409), payload: [], reason: "Consumer Deleted" }
-            assert w.heed(over, 409)? is .None && !w.stale
+            assert w.feed.accept(late)? is .None && w.feed.last == 0 && w.feed.place == 0 && !w.feed.stale
+            let over = Message { subject: "${w.feed.flow.inbox}.0", reply: .None, headers: Headers.new(), status: .Some(409), payload: [], reason: "Consumer Deleted" }
+            assert w.feed.heed(over, 409)? is .None && !w.feed.stale
         }?
     }
 }

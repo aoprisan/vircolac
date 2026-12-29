@@ -86,6 +86,7 @@ priv fn serve_one(
     js.with { mut j =>
         j.pulls = []
         j.kv.new_connection()
+        j.obj.new_connection()
     }
     loop {
         let raw = std.bytes.Bytes.new()

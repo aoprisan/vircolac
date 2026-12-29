@@ -98,11 +98,13 @@ pub fn Bucket.history(b: Bucket, c: Client, key: str) -> Vec<Entry> needs { std.
 
 /// What a watch brings until it is up to date.
 fn Bucket.collect(b: Bucket, c: Client, filter: str, options: WatchOptions) -> Vec<Entry> needs { std.tasks.Tasks } fails { Error } {
-    let w = b.watch(c, filter, options)?
+    let how = options
+    how.heartbeat = b.js.beat()
+    let w = b.watch(c, filter, how)?
     defer c.end_watch(move w)
     let all: Vec<Entry> = []
     loop {
-        match w.next_within(c, b.js.limit)? {
+        match w.next_within(c, b.js.patience())? {
             .Some(.Entry(e)) => all.push(e.clone()),
             .Some(.Ready) => return all,
             .None => fail c.stopped() ?? .Conn(.Cancelled),
@@ -193,9 +195,7 @@ fn Bucket.write(b: Bucket, c: Client, key: str, value: [u8], expect: Option<u64>
             headers.add("Nats-Rollup", "sub")
         }
     }
-    // Another domain is only reached through its API.
-    let start = if b.js.domain is .Some(_) { "${prefix(b.js)}." } else { "" }
-    let m = NewMessage { subject: "$start$$KV.${b.name}.$key", payload: value.to_vec(), headers, expect_last_on_subject: expect }
+    let m = NewMessage { subject: "${outside(b.js)}$$KV.${b.name}.$key", payload: value.to_vec(), headers, expect_last_on_subject: expect }
     b.js.publish_with(c, m)?.sequence
 }
 
