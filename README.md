@@ -5,7 +5,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | Package | What it is | State |
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect. JetStream, which is not in v0.4.0 yet |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
@@ -337,13 +337,13 @@ grants: [Grant { via: ["vircolac", "schedule"], caps: [.Clock] }]
 Then add core first and the protocol after it. In the other order Blood asks for more grants:
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path iothub --name vircolac.iothub --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path signalr --name vircolac.signalr --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path iothub --name vircolac.iothub --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path signalr --name vircolac.signalr --caps Clock,Net,Random,Scheduler
 ```
 
 Take only the protocols you need. `iothub` needs `mqtt` before it, and always `tls`, too.
@@ -358,7 +358,7 @@ grants: [
 ```
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
 ```
 
 ## Working on it
