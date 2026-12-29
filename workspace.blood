@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "nats", "tls", "examples"]
+    members: ["core", "nats", "mqtt", "tls", "examples"]
     toolchain: "0.0.25"
 }

@@ -1,0 +1,108 @@
+namespace vircolac.mqtt
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Version {
+    /// Version 3.1.1, for brokers that don't speak 5.
+    V311
+    V5
+}
+
+/// How hard to try to get a message across, between one client and its broker.
+@derive(Copy, Eq, Hash, Show)
+pub enum Qos {
+    /// Sent once and forgotten.
+    AtMostOnce
+    /// Sent again until it is acknowledged, so it can arrive twice.
+    AtLeastOnce
+    /// Arrives once, as long as both sides remember the session.
+    ExactlyOnce
+}
+
+pub fn Qos.level(q: Qos) -> u8 { match q { .AtMostOnce => 0, .AtLeastOnce => 1, .ExactlyOnce => 2 } }
+
+pub fn Qos.from_level(n: u8) -> Option<Qos> {
+    match n { 0 => .Some(.AtMostOnce), 1 => .Some(.AtLeastOnce), 2 => .Some(.ExactlyOnce), _ => .None }
+}
+
+@derive(Eq, Hash, Show)
+pub struct Property { pub name: str, pub value: str }
+
+/// A message, on its way in either direction. Everything from `text` on needs MQTT 5.
+@derive(Eq, Hash, Show)
+pub struct Message {
+    pub topic: str
+    pub payload: Vec<u8>
+    pub qos: Qos = Qos.AtMostOnce
+    /// Going out: the broker keeps it for future subscribers. Coming in: it had been kept.
+    pub retain: bool = false
+    /// The broker had sent it before. It may be a repetition, but needn't be.
+    pub duplicate: bool = false
+    /// The sender says that the payload is UTF-8. Nobody checks.
+    pub text: bool = false
+    /// Seconds until the broker may drop it.
+    pub expires: Option<u32> = .None
+    pub content_type: Option<str> = .None
+    /// Where to send an answer.
+    pub reply_to: Option<str> = .None
+    /// Lets the asker match the answer with the question.
+    pub correlation: Option<Vec<u8>> = .None
+    pub properties: Vec<Property> = []
+}
+
+pub type PacketId = u16 where self >= 1
+
+/// What to do with retained messages on subscribing. Needs MQTT 5 unless it is `.Always`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Retained { Always, IfNew, Never }
+
+/// Everything but `qos` needs MQTT 5.
+@derive(Copy, Eq, Hash, Show)
+pub struct SubscribeOptions {
+    /// The broker lowers the quality of service of its messages to this.
+    pub qos: Qos = Qos.AtLeastOnce
+    /// Leave out what this client publishes itself.
+    pub skip_own: bool = false
+    /// Keep the `retain` mark of forwarded messages.
+    pub keep_retain: bool = false
+    pub retained: Retained = Retained.Always
+}
+
+/// The four packets that acknowledge a message look the same.
+@derive(Copy, Eq, Hash, Show)
+pub enum Ack {
+    /// Has a message of `AtLeastOnce`.
+    Puback
+    /// Has a message of `ExactlyOnce`,
+    Pubrec
+    /// so the sender forgets it,
+    Pubrel
+    /// and the receiver forgets its number.
+    Pubcomp
+}
+
+/// What the broker answers to a connection.
+@derive(Copy, Eq, Show)
+pub struct Welcome {
+    /// It still knew this client.
+    pub resumed: bool = false
+    /// Messages it takes before the first is acknowledged.
+    pub receive_max: u64 = 65_535
+    pub max_qos: Qos = Qos.ExactlyOnce
+    pub retain: bool = true
+    pub max_packet: u64 = 268_435_460
+    /// Seconds, where the broker insists on its own.
+    pub keep_alive: Option<u16> = .None
+}
+
+@derive(Eq, Show)
+pub enum ServerPacket {
+    Connack { refusal: Option<Refusal>, welcome: Welcome }
+    /// `id` is 0 for a message that nobody has to acknowledge.
+    Publish { id: u16, message: Message }
+    Ack { kind: Ack, id: PacketId, code: u8, detail: str }
+    /// One code for each filter of the request.
+    Suback { id: PacketId, codes: Vec<u8>, detail: str }
+    Unsuback { id: PacketId, codes: Vec<u8>, detail: str }
+    Pingresp
+    Disconnect(Refusal)
+}

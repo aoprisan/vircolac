@@ -1,0 +1,314 @@
+/// What a client remembers about its session, pure: which messages are on their way, which ids are
+/// taken, and what has to be sent again after a reconnect. Internal; not `priv` because the client
+/// calls it from another file. The property tests run it against a copy of itself.
+namespace vircolac.mqtt
+
+pub struct Session {
+    version: Version
+    connected: bool = false
+
+    // Outgoing messages, numbered in order from 1.
+    parcels: Map<u64, Parcel>
+    last: u64 = 0
+    /// The oldest message without a final answer, or `last + 1`.
+    low: u64 = 1
+    /// The next one to send on this connection.
+    cursor: u64 = 1
+    /// Sent on this connection and without a final answer.
+    flying: u64 = 0
+    window: u64 = 1
+    max_packet: u64 = 0
+    /// Bytes held for sending, or for sending again.
+    stored: u64 = 0
+    /// Which message a packet id belongs to.
+    ids: Map<u16, u64>
+    last_id: u16 = 0
+    /// Final answers that the client hasn't looked at yet.
+    done: Vec<Done> = []
+
+    /// Requests to subscribe or unsubscribe, oldest first.
+    asks: Vec<Ask> = []
+    /// Subscriptions to ask for again when the broker has forgotten us.
+    wanted: Map<str, SubscribeOptions>
+
+    /// Incoming messages by packet id, until their last acknowledgement.
+    inbound: Map<u16, Inbound>
+    tickets: u64 = 0
+    /// How many of `inbound` came on this connection.
+    open: u64 = 0
+    receive_max: u64
+}
+
+pub struct Parcel {
+    /// `0` until it is sent for the first time.
+    id: u16
+    packet: std.bytes.Bytes
+    id_at: u64
+    exact: bool
+    /// This session of the broker may have seen it.
+    tried: bool
+    /// This session of the broker has it. Only the release of its id is left.
+    released: bool
+}
+
+pub struct Done { number: u64, refusal: Option<Refusal> }
+
+pub struct Ask {
+    /// `0` if nobody waits for the answer.
+    number: u64
+    /// `0` until it is sent on this connection.
+    id: u16
+    filter: str
+    /// `.None` to unsubscribe.
+    options: Option<SubscribeOptions>
+}
+
+@derive(Copy)
+pub struct Inbound {
+    /// Tells this message from a later one with the same id.
+    ticket: u64
+    exact: bool
+    /// Whether it came, or came again, on this connection. Only then may it be acknowledged.
+    here: bool
+    taken: bool
+}
+
+pub fn Session.new(version: Version, receive_max: u64) -> Session {
+    Session { version, receive_max, parcels: Map.new(), ids: Map.new(), wanted: Map.new(), inbound: Map.new() }
+}
+
+// Outgoing messages.
+
+/// Takes in a message that wants an answer, and returns its number.
+pub fn Session.publish(mut s: Session, move packet: std.bytes.Bytes, id_at: u64, exact: bool) -> u64 {
+    s.last += 1
+    s.stored += packet.len()
+    s.parcels.insert(s.last, Parcel { id: 0, packet, id_at, exact, tried: false, released: false })
+    s.last
+}
+
+/// Whether everything up to this number has had its final answer.
+pub fn Session.settled(s: Session, number: u64) -> bool { s.low > number }
+
+/// Writes whatever may be sent now.
+pub fn Session.pump(mut s: Session, mut out: std.bytes.Bytes) {
+    if !s.connected { return }
+    send_asks(mut s, mut out)
+    while s.cursor <= s.last && s.flying < s.window {
+        let number = s.cursor
+        s.cursor += 1
+        let .Some(known) = s.parcels.get_view(number) else { continue }
+        let (size, id) = (known.packet.len(), known.id)
+        if !known.released && size > s.max_packet {
+            // Only possible after moving to a broker with a lower limit.
+            // `finish` counts it as sent if it was, on an earlier connection.
+            if id != 0 { s.flying += 1 }
+            finish(mut s, number, .Some(Refusal { code: 0x95 }))
+            continue
+        }
+        if id == 0 {
+            let .Some(fresh) = free_id(mut s) else {
+                s.cursor = number
+                return
+            }
+            id = fresh
+            s.ids.insert(id, number)
+        }
+        let _ = s.parcels.modify(number) { mut p =>
+            p.id = id
+            if p.released {
+                push_ack(mut out, .Pubrel, id, 0)
+            } else {
+                p.packet.put_u16_be(p.id_at, id)
+                let first = p.packet.byte(0)
+                p.packet.set(0, if p.tried { first | 8 } else { first & 0xF7 })
+                p.tried = true
+                out.push_bytes(p.packet)
+            }
+        }
+        s.flying += 1
+    }
+}
+
+/// An answer to one of our messages.
+pub fn Session.answered(mut s: Session, kind: Ack, id: PacketId, code: u8, detail: str, mut out: std.bytes.Bytes) fails { ProtocolError } {
+    let .Some(number) = s.ids.lookup(id) else {
+        // The broker still holds an id that we have forgotten: let it go.
+        if kind == .Pubrec { write_ack(mut out, .Pubrel, id, 0x92, s.version) }
+        return
+    }
+    let .Some(p) = s.parcels.get_view(number) else { return }
+    if number >= s.cursor || p.exact == (kind == .Puback) { fail .BadPacket }
+    let refusal: Option<Refusal> = if code >= 0x80 { .Some(Refusal { code, detail: detail.clone() }) } else { .None }
+    match kind {
+        .Puback => finish(mut s, number, refusal),
+        .Pubrec => {
+            if !(refusal is .None) && !p.released {
+                finish(mut s, number, refusal)
+            } else {
+                // Kept nevertheless: see `join`.
+                let _ = s.parcels.modify(number) { mut q => q.released = true }
+                push_ack(mut out, .Pubrel, id, 0)
+            }
+        }
+        .Pubcomp => {
+            if !p.released { fail .BadPacket }
+            // A refusal here only says that the broker has forgotten the id already.
+            finish(mut s, number, .None)
+        }
+        .Pubrel => fail .BadPacket,
+    }
+    s.pump(mut out)
+}
+
+priv fn finish(mut s: Session, number: u64, refusal: Option<Refusal>) {
+    let .Some(p) = s.parcels.remove(number) else { return }
+    s.stored -= p.packet.len()
+    if p.id != 0 { let _ = s.ids.remove(p.id) }
+    if number < s.cursor && s.flying > 0 && p.id != 0 { s.flying -= 1 }
+    while s.low <= s.last && !s.parcels.contains(s.low) { s.low += 1 }
+    s.done.push(Done { number, refusal: refusal.clone() })
+}
+
+priv fn free_id(mut s: Session) -> Option<u16> {
+    for _i in 0u64..65_535 {
+        s.last_id = if s.last_id == 65_535 { 1 } else { s.last_id + 1 }
+        let id = s.last_id
+        if s.ids.contains(id) { continue }
+        let asked = false
+        for a in s.asks { if a.id == id { asked = true } }
+        if !asked { return .Some(id) }
+    }
+    .None
+}
+
+// Subscriptions.
+
+/// Queues a request. The filter and options have to be valid.
+pub fn Session.ask(mut s: Session, number: u64, filter: str, options: Option<SubscribeOptions>) {
+    // From now on a new session needn't have it.
+    if options is .None { let _ = s.wanted.remove(filter) }
+    s.asks.push(Ask { number, id: 0, filter: filter.clone(), options })
+}
+
+/// The answer to a request: its number, and the granted quality of service or the refusal.
+pub fn Session.asked(mut s: Session, id: PacketId, codes: Vec<u8>, detail: str, subscribed: bool) -> (u64, Result<Qos, Refusal>) fails { ProtocolError } {
+    let at = s.asks.find_index({ a => a.id == id }) ?? { fail .BadPacket }
+    let a = s.asks.remove(at) catch { std.NotFound { .. } => fail .BadPacket }
+    if subscribed == (a.options is .None) || codes.len() > 1 { fail .BadPacket }
+    if codes.is_empty() && (subscribed || s.version == .V5) { fail .BadLength }
+    let code = if codes.is_empty() { 0u8 } else { codes[0] }
+    if code >= 0x80 { return (a.number, .Err(Refusal { code, detail: detail.clone() })) }
+    if a.options is .Some(o) {
+        let granted = Qos.from_level(code) ?? { fail .BadPacket }
+        s.wanted.insert(a.filter.clone(), o)
+        return (a.number, .Ok(granted))
+    }
+    (a.number, .Ok(.AtMostOnce))
+}
+
+priv fn send_asks(mut s: Session, mut out: std.bytes.Bytes) {
+    for i in 0..s.asks.len() {
+        if s.asks[i].id != 0 { continue }
+        let .Some(fresh) = free_id(mut s) else { return }
+        let id = PacketId.check(fresh) ?? { return }
+        s.asks[i].id = fresh
+        // They were checked before they got here.
+        match s.asks[i].options {
+            .Some(o) => write_subscribe(mut out, id, [(s.asks[i].filter.clone(), o)], s.version) ?? (),
+            .None => write_unsubscribe(mut out, id, [s.asks[i].filter.clone()], s.version) ?? (),
+        }
+    }
+}
+
+// Incoming messages.
+
+/// Notes a message that wants an acknowledgement. Returns its ticket if it is news, and `.None` if
+/// it is a repetition that the reader has or will get anyway.
+pub fn Session.arrived(mut s: Session, id: PacketId, qos: Qos, duplicate: bool, mut out: std.bytes.Bytes) -> Option<u64> fails { ProtocolError } {
+    let exact = qos == .ExactlyOnce
+    if s.inbound.lookup(id) is .Some(known) {
+        if known.exact == exact && (exact || duplicate) {
+            if !known.here { s.open += 1 }
+            let _ = s.inbound.modify(id) { mut e => e.here = true }
+            if known.taken { acknowledge(mut s, id, exact, mut out) }
+            return .None
+        }
+        // An id can't be used again before it is free.
+        if known.here { fail .BadPacket }
+    }
+    if s.open >= s.receive_max { fail .TooMany }
+    s.open += 1
+    s.tickets += 1
+    let raw: u16 = id
+    s.inbound.insert(raw, Inbound { ticket: s.tickets, exact, here: true, taken: false })
+    .Some(s.tickets)
+}
+
+/// The reader has the message. It is acknowledged now, or when the broker repeats it.
+pub fn Session.taken(mut s: Session, id: u16, ticket: u64, mut out: std.bytes.Bytes) {
+    let .Some(e) = s.inbound.lookup(id) else { return }
+    if e.ticket != ticket || e.taken { return }
+    let _ = s.inbound.modify(id) { mut i => i.taken = true }
+    if e.here { acknowledge(mut s, id, e.exact, mut out) }
+}
+
+priv fn acknowledge(mut s: Session, id: u16, exact: bool, mut out: std.bytes.Bytes) {
+    push_ack(mut out, if exact { .Pubrec } else { .Puback }, id, 0)
+    // The other kind stays until the broker releases its id.
+    if !exact { forget_inbound(mut s, id) }
+}
+
+/// The broker won't repeat this message any more.
+pub fn Session.release(mut s: Session, id: PacketId, mut out: std.bytes.Bytes) {
+    let known = s.inbound.contains(id)
+    forget_inbound(mut s, id)
+    write_ack(mut out, .Pubcomp, id, if known { 0 } else { 0x92 }, s.version)
+}
+
+priv fn forget_inbound(mut s: Session, id: u16) {
+    if s.inbound.remove(id) is .Some(e) && e.here { s.open -= 1 }
+}
+
+// Connections.
+
+pub fn Session.lose(mut s: Session) {
+    s.connected = false
+    s.flying = 0
+    s.open = 0
+    for a in mut s.asks { a.id = 0 }
+    // Nobody waits for those: `join` asks again if it has to.
+    s.asks.retain({ a => a.number != 0 })
+    s.inbound.for_each_mut { _id, mut e => e.here = false }
+}
+
+/// Starts on a new connection. `resumed` says whether the broker still knows this session.
+pub fn Session.join(mut s: Session, resumed: bool, window: u64, max_packet: u64, mut out: std.bytes.Bytes) {
+    s.connected = true
+    s.window = std.num.max(window, 1)
+    s.max_packet = max_packet
+    if !resumed {
+        // Its ids mean nothing now, so what the reader still takes isn't acknowledged.
+        s.inbound = Map.new()
+        let again: Vec<Ask> = []
+        for (filter, options) in s.wanted.entries() { again.push(Ask { number: 0, id: 0, filter: filter.clone(), options: .Some(options) }) }
+        again.append_cloned(s.asks)
+        s.asks = again
+        for number in s.low..s.last + 1 {
+            // Even if the old session said that it had the message: a broker may pass it on only
+            // once we release it, and Mosquitto does. So rather twice than never.
+            let _ = s.parcels.modify(number) { mut p =>
+                p.tried = false
+                p.released = false
+            }
+        }
+    }
+    s.cursor = s.low
+    s.flying = 0
+    s.pump(mut out)
+}
+
+priv fn push_ack(mut out: std.bytes.Bytes, kind: Ack, raw: u16, code: u8) {
+    let id = PacketId.check(raw) ?? { return }
+    write_ack(mut out, kind, id, code, .V5)
+}

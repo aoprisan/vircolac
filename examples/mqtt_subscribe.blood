@@ -1,0 +1,36 @@
+/// Manual: mqtt_subscribe FILTER [URL]. Prints messages until it is interrupted.
+namespace vircolac.examples.mqtt_subscribe
+
+priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { vircolac.mqtt.Error } {
+    let url = if args.len() > 1 { args[1].clone() } else { "mqtt://127.0.0.1" }
+    let client = vircolac.mqtt.Client.open(url, vircolac.mqtt.Options {})?
+    defer vircolac.mqtt.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        let _ = client.subscribe(args[0], vircolac.mqtt.SubscribeOptions {}, std.time.seconds(5))?
+        while client.next() is .Some(m) {
+            std.sys.Stdio.write_out("${m.topic}: ${std.text.from_utf8_lossy(m.payload)}\n") catch { std.sys.IoError { .. } => return }
+        }
+        if client.stopped() is .Some(why) { fail why.clone() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: mqtt_subscribe FILTER [URL]")
+            return 2
+        }
+        try {
+            run(args)?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("mqtt_subscribe: $e")
+                1
+            }
+        }
+    }
+}

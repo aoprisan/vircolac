@@ -1,0 +1,178 @@
+namespace vircolac.mqtt
+
+priv fn one(raw: [u8], version: Version) -> Result<ServerPacket, ProtocolError> {
+    match move (try decode(raw, version, 1_000_000)) {
+        .Ok(.Frame { value, used }) => {
+            assert used == raw.len()
+            .Ok(value)
+        }
+        .Ok(.More) => .Err(.BadLength),
+        .Err(e) => .Err(e),
+    }
+}
+
+test "topics and filters" {
+    for good in ["a", "/", "a//b", "a b/ü", "$$SYS/x"] { assert is_topic(good) && is_filter(good) }
+    for bad in ["", "a/+", "#", "a\u{0}"] { assert !is_topic(bad) }
+    for good in ["#", "+", "a/#", "+/b/+", "/#", "$$share/g/a/#"] { assert is_filter(good) }
+    for bad in ["", "a#", "#/a", "a+/b", "a/b+", "$$share/g", "$$share//a", "$$share/+/a", "$$share/g/"] { assert !is_filter(bad) }
+    assert !is_topic("x".repeat(65_536)) && is_topic("x".repeat(65_535))
+}
+
+test "filters match as the broker does" {
+    let yes = [("a/b", "a/b"), ("a/+", "a/b"), ("a/+", "a/"), ("a/#", "a"), ("a/#", "a/b/c"), ("#", "a/b"), ("+/+", "/x"), ("$$SYS/#", "$$SYS/x"), ("$$share/g/a/+", "a/b"), ("/+", "/finance")]
+    for (f, t) in yes { assert matches(f, t) }
+    let no = [("a/b", "a"), ("a", "a/b"), ("a/+", "a"), ("a/+", "a/b/c"), ("#", "$$SYS/x"), ("+/x", "$$SYS/x"), ("$$share/g/#", "$$SYS/x"), ("+", "/finance"), ("$$share/g", "g"), ("A", "a")]
+    for (f, t) in no { assert !matches(f, t) }
+}
+
+test "reads the broker's packets, byte for byte" {
+    assert one(b"\x20\x02\x01\x00", .V311) == .Ok(.Connack { refusal: .None, welcome: Welcome { resumed: true } })
+    assert one(b"\x20\x02\x00\x05", .V311) == .Ok(.Connack { refusal: .Some(Refusal { code: 0x87 }), welcome: Welcome {} })
+    assert one(b"\x20\x08\x00\x00\x05\x13\x00\x0A\x24\x01", .V5) == .Ok(.Connack { refusal: .None, welcome: Welcome { keep_alive: .Some(10), max_qos: .AtLeastOnce } })
+    assert one(b"\x20\x0A\x00\x86\x07\x1F\x00\x04nope", .V5) == .Ok(.Connack { refusal: .Some(Refusal { code: 0x86, detail: "nope" }), welcome: Welcome {} })
+    assert one(b"\x30\x05\x00\x01ahi", .V311) == .Ok(.Publish { id: 0, message: Message { topic: "a", payload: b"hi" } })
+    assert one(b"\x3D\x06\x00\x01a\x00\x07!", .V311) ==
+        .Ok(.Publish { id: 7, message: Message { topic: "a", payload: b"!", qos: .ExactlyOnce, retain: true, duplicate: true } })
+    assert one(b"\x40\x02\x00\x07", .V5) == .Ok(.Ack { kind: .Puback, id: 7, code: 0, detail: "" })
+    assert one(b"\x40\x03\x00\x07\x10", .V5) == .Ok(.Ack { kind: .Puback, id: 7, code: 0x10, detail: "" })
+    assert one(b"\x62\x02\x00\x07", .V311) == .Ok(.Ack { kind: .Pubrel, id: 7, code: 0, detail: "" })
+    assert one(b"\x90\x04\x00\x01\x01\x80", .V311) == .Ok(.Suback { id: 1, codes: b"\x01\x80", detail: "" })
+    assert one(b"\xB0\x02\x00\x01", .V311) == .Ok(.Unsuback { id: 1, codes: [], detail: "" })
+    assert one(b"\xD0\x00", .V5) == .Ok(.Pingresp)
+    assert one(b"\xE0\x00", .V5) == .Ok(.Disconnect(Refusal { code: 0 }))
+    assert one(b"\xE0\x01\x8E", .V5) == .Ok(.Disconnect(Refusal { code: 0x8E }))
+}
+
+test "refuses what a broker may not send" {
+    let cases: [([u8], ProtocolError)] = [
+        (b"\x00\x00", .BadPacket)
+        (b"\x10\x00", .BadPacket)
+        (b"\xC0\x00", .BadPacket)
+        (b"\xF0\x00", .BadPacket)
+        (b"\xD1\x00", .BadPacket)
+        (b"\x60\x02\x00\x01", .BadPacket)
+        (b"\xD0\x01\x00", .BadLength)
+        (b"\x20\xFF\xFF\xFF\xFF\x01", .BadLength)
+        (b"\x30\xFF\xFF\xFF\x7F", .TooLarge)
+        (b"\x36\x05\x00\x01a\x00\x01", .BadPacket)
+        (b"\x38\x03\x00\x01a", .BadPacket)
+        (b"\x32\x06\x00\x01a\x00\x00\x00", .BadPacket)
+        (b"\x30\x04\x00\x01+\x00", .BadText)
+        (b"\x30\x03\x00\x00\x00", .BadText)
+        (b"\x30\x04\x00\x01\xFF\x00", .BadText)
+        (b"\x30\x03\x00\x09a", .BadLength)
+        (b"\x30\x06\x00\x01a\x02\x01\x02", .BadProperty)
+        (b"\x30\x08\x00\x01a\x04\x01\x01\x01\x01", .BadProperty)
+        (b"\x30\x07\x00\x01a\x03\x21\x00\x01", .BadProperty)
+        (b"\x30\x05\x00\x01a\x09\x01", .BadLength)
+        (b"\x40\x02\x00\x00", .BadPacket)
+        (b"\x20\x06\x00\x00\x03\x21\x00\x00", .BadProperty)
+        (b"\x20\x03\x02\x00\x00", .BadPacket)
+    ]
+    for (raw, want) in cases { assert one(raw, .V5) == .Err(want) }
+    assert one(b"\xE0\x00", .V311) == .Err(.BadPacket)
+}
+
+priv fn hello() -> Hello { Hello { client_id: "me" } }
+
+test "writes CONNECT as the standard shows it" {
+    let out = std.bytes.Bytes.new()
+    write_connect(mut out, hello(), .V311)?
+    assert out.view_of() == b"\x10\x0E\x00\x04MQTT\x04\x02\x00\x3C\x00\x02me"
+    out.clear()
+    write_connect(mut out, Hello { client_id: "", session: 5, receive_max: 9, max_packet: 100 }, .V5)?
+    assert out.view_of() == b"\x10\x1A\x00\x04MQTT\x05\x02\x00\x3C\x0D\x11\x00\x00\x00\x05\x21\x00\x09\x27\x00\x00\x00\x64\x00\x00"
+}
+
+test "a CONNECT with everything reads back" {
+    for v in [Version.V311, Version.V5] {
+        let will = Message { topic: "gone", payload: b"bye", qos: .AtLeastOnce, retain: true }
+        let h = Hello { client_id: "me", clean: false, auth: .UserPassword { user: "u", password: "p:ü" }, will: .Some(will.clone()), session: if v == .V5 { 7 } else { 0 }, will_delay: 0 }
+        let out = std.bytes.Bytes.new()
+        write_connect(mut out, h, v)?
+        assert broker_decode(out, v)? is .Frame { value: .Connect { .. }, .. }
+        if broker_decode(out, v)? is .Frame { value, .. } {
+            assert value == .Connect { client_id: "me", clean: false, keep_alive: 60, version: if v == .V5 { 5 } else { 4 }, session: h.session, user: "u", password: "p:ü", will: .Some(will.clone()) }
+        }
+    }
+}
+
+test "writes the small packets" {
+    let out = std.bytes.Bytes.new()
+    write_subscribe(mut out, 10, [("a/b", SubscribeOptions {}), ("c", SubscribeOptions { qos: .ExactlyOnce })], .V311)?
+    assert out.view_of() == b"\x82\x0C\x00\x0A\x00\x03a/b\x01\x00\x01c\x02"
+    out.clear()
+    write_subscribe(mut out, 10, [("a", SubscribeOptions { skip_own: true, keep_retain: true, retained: .Never })], .V5)?
+    assert out.view_of() == b"\x82\x07\x00\x0A\x00\x00\x01a\x2D"
+    out.clear()
+    write_unsubscribe(mut out, 1, ["a"], .V5)?
+    write_ack(mut out, .Pubrel, 2, 0x92, .V5)
+    write_ack(mut out, .Pubrel, 2, 0x92, .V311)
+    write_pingreq(mut out)
+    write_disconnect(mut out, true, .V5)
+    write_disconnect(mut out, true, .V311)
+    assert out.view_of() == b"\xA2\x06\x00\x01\x00\x00\x01a\x62\x03\x00\x02\x92\x62\x02\x00\x02\xC0\x00\xE0\x07\x00\x05\x11\x00\x00\x00\x00\xE0\x00"
+}
+
+test "refused arguments write nothing" {
+    let out = std.bytes.Bytes.new()
+    let fancy = Message { topic: "a", payload: [], text: true }
+    assert (try write_publish(mut out, Message { topic: "a/#", payload: [] }, .V5)) is .Err(.Topic)
+    assert (try write_publish(mut out, fancy, .V311)) is .Err(.NeedsV5)
+    assert (try write_publish(mut out, Message { topic: "a", payload: [], reply_to: .Some("+") }, .V5)) is .Err(.Topic)
+    assert (try write_publish(mut out, Message { topic: "a", payload: [], content_type: .Some("x\u{0}") }, .V5)) is .Err(.Text)
+    assert (try write_subscribe(mut out, 1, [("a#", SubscribeOptions {})], .V5)) is .Err(.Filter)
+    assert (try write_subscribe(mut out, 1, [("a", SubscribeOptions { skip_own: true })], .V311)) is .Err(.NeedsV5)
+    assert (try write_subscribe(mut out, 1, [("$$share/g/a", SubscribeOptions { skip_own: true })], .V5)) is .Err(.Filter)
+    assert (try write_unsubscribe(mut out, 1, [], .V5)) is .Err(.Filter)
+    assert (try write_connect(mut out, Hello { client_id: "x\u{0}" }, .V5)) is .Err(.ClientId)
+    assert (try write_connect(mut out, Hello { client_id: "x", will: .Some(fancy) }, .V311)) is .Err(.NeedsV5)
+    assert out.is_empty()
+}
+
+priv fn draw_message(mut t: std.Tape, version: Version) -> Message {
+    let topics = ["a", "a/b", "/", "$$x/ü"]
+    let m = Message { topic: topics[t.pick(topics.len())].clone(), payload: Vec.filled(t.pick(300), t.draw<u8>()), qos: Qos.from_level(t.pick(3).to_u8()) ?? .AtMostOnce, retain: t.draw<bool>() }
+    m.duplicate = m.qos != .AtMostOnce && t.draw<bool>()
+    if version == .V5 {
+        m.text = t.draw<bool>()
+        if t.draw<bool>() { m.expires = .Some(t.draw<u32>()) }
+        if t.draw<bool>() { m.content_type = .Some("text/plain") }
+        if t.draw<bool>() { m.reply_to = .Some("back") }
+        if t.draw<bool>() { m.correlation = .Some(Vec.filled(t.pick(200), 9)) }
+        for i in 0..t.pick(3) { m.properties.push(Property { name: "n", value: "$i" }) }
+    }
+    m
+}
+
+test "messages survive a round trip, and any cut waits for more" {
+    verify.property(seed: 21, trials: 400) { mut t =>
+        let version: Version = if t.draw<bool>() { .V5 } else { .V311 }
+        let m = draw_message(mut t, version)
+        let id: u16 = if m.qos == .AtMostOnce { 0 } else { t.uint_span(1, 65_535).to_u16() }
+        let out = std.bytes.Bytes.new()
+        broker_publish(mut out, m, id, version)
+        let cut = t.pick(out.len())
+        let early = (try decode(out.view_range(0, cut), version, 1_000_000)) is .Ok(.More)
+        early && one(out, version) == .Ok(.Publish { id, message: m })
+    }
+}
+
+test "no bytes make the decoder trap" {
+    verify.property(seed: 22, trials: 4000) { mut t =>
+        let version: Version = if t.draw<bool>() { .V5 } else { .V311 }
+        let body: Vec<u8> = []
+        for _i in 0..t.pick(30) {
+            // Small numbers make lengths and ids that nearly fit.
+            body.push(if t.pick(3) == 0 { t.draw<u8>() } else { t.pick(40).to_u8() })
+        }
+        let raw: Vec<u8> = [t.draw<u8>(), body.len().to_u8()]
+        raw.append_copy(body)
+        match (try decode(raw, version, 1_000)) {
+            .Ok(.Frame { value: _, used }) => used == raw.len(),
+            .Ok(.More) => false,
+            .Err(_) => true,
+        }
+    }
+}

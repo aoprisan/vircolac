@@ -13,6 +13,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 7. **Model.** `nats/link.blood` holds the client's bookkeeping, pure, and `link_model_tests.blood` runs that same code through every order of events on a small network: flushes and drains tell the truth, a move loses nothing, nobody waits for ever. Not modelled: locks, the bell that wakes the writer, sockets.
 8. **TLS.** `tls/` is a layer over any `Transport`: `upgrade_tls` runs the handshake and keeps the session by descriptor, `read` and `write` translate. Its lock is free during socket calls, so one task can read while another writes. Learned addresses keep the certificate name of the server that announced them (`Endpoint.tls_name`).
 
+9. **MQTT 5 and 3.1.1.** `mqtt/`: codec, `session.blood` (pure bookkeeping of ids, windows and repetitions) and a client around it. The property tests let two sessions talk over a wire that breaks anywhere, with a broker that remembers or forgets, and that passes messages on early or late. Checked by hand against Mosquitto 2.0.18: both versions, plain and TLS, cut connections, and restarts of the broker.
+
 ## Next
 
-MQTT 3.1.1 and 5.
+AMQP 0-9-1.

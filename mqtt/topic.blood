@@ -1,0 +1,44 @@
+namespace vircolac.mqtt
+
+/// The longest text MQTT can carry, in bytes.
+const MOST_TEXT: u64 = 65_535
+
+/// True for a topic you can publish to: not empty, and without wildcards.
+pub fn is_topic(s: str) -> bool { !s.is_empty() && is_text(s) && !s.contains("+") && !s.contains("#") }
+
+/// True for a filter you can subscribe to: `+` stands for one level and `#`, at the end, for the rest.
+/// `$share/GROUP/FILTER` shares the messages between the members of a group.
+pub fn is_filter(s: str) -> bool {
+    if s.is_empty() || !is_text(s) { return false }
+    let levels = s.split("/")
+    if levels[0] == "$$share" {
+        if levels.len() < 3 || levels[1].is_empty() || levels[1].contains("+") || levels[1].contains("#") { return false }
+        if levels.len() == 3 && levels[2].is_empty() { return false }
+    }
+    for i in 0..levels.len() {
+        let level = levels[i]
+        if level == "#" && i + 1 == levels.len() || level == "+" { continue }
+        if level.contains("#") || level.contains("+") { return false }
+    }
+    true
+}
+
+/// Whether a message to `topic` reaches a subscription to `filter`. Every subscription of a client
+/// feeds the same `Client.next`, so use this to tell messages apart.
+pub fn matches(filter: str, topic: str) -> bool {
+    let f = filter.split("/")
+    let t = topic.split("/")
+    let from: u64 = if f[0] == "$$share" { 2 } else { 0 }
+    if f.len() <= from { return false }
+    // Wildcards at the front don't reach the broker's own topics, such as `$SYS`.
+    if topic.starts_with("$$") && (f[from] == "+" || f[from] == "#") { return false }
+    for i in from..f.len() {
+        // `a/#` covers `a` too.
+        if f[i] == "#" { return true }
+        let at = i - from
+        if at >= t.len() || (f[i] != "+" && f[i] != t[at]) { return false }
+    }
+    f.len() - from == t.len()
+}
+
+priv fn is_text(s: str) -> bool { s.len() <= MOST_TEXT && !s.contains("\u{0}") }

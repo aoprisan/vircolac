@@ -1,4 +1,4 @@
-# Needs Blood 0.0.25 on PATH. Nothing here needs a NATS server except the `example-*` targets.
+# Needs Blood 0.0.25 on PATH. Only the examples and self-checks at the end need a server.
 
 default: check test lint
 
@@ -33,3 +33,15 @@ example-secure *args:
 # Check the client against the real server
 selfcheck:
     blood run vircolac.examples.selfcheck.main
+
+# The rest needs an MQTT broker, such as Mosquitto, on localhost:1883
+
+example-mqtt-publish topic text:
+    blood run vircolac.examples.mqtt_publish.main -- {{topic}} {{text}}
+
+example-mqtt-subscribe filter:
+    blood run vircolac.examples.mqtt_subscribe.main -- '{{filter}}'
+
+# Over TLS: `just mqtt-selfcheck mqtts://HOST ca.pem`
+mqtt-selfcheck *args:
+    blood run vircolac.examples.mqtt_selfcheck.main -- {{args}}

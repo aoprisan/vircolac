@@ -1,0 +1,280 @@
+namespace vircolac.mqtt
+
+priv fn at(topic: str, qos: Qos) -> Message { Message { topic: topic.clone(), payload: b"x", qos } }
+
+/// Runs `body` with a client that talks to a fake broker, and returns what the broker heard.
+@inline
+priv fn with_client<E>(
+    scripts: Vec<Script>,
+    options: Options,
+    body: Client -> () from { body } fails E,
+) -> Vec<ClientPacket> needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error, std.sys.IoError, E } {
+    let f = fake_open()?
+    defer fake_close(move f)
+    scope {
+        let server = fork { serve(f, scripts) }
+        defer std.tasks.Task.cancel(move server)
+        // Runs first, so that the goodbye still arrives.
+        defer settle_down()
+        let c = Client.open(URL, options)?
+        defer Client.release(move c)
+        scope {
+            let io = fork { c.run() }
+            defer c.close(move io)
+            body(c)?
+        }
+    }
+    heard(f)
+}
+
+/// What opening a client fails with.
+priv fn open_fails(script: Script, options: Options) -> Option<Error> needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    let r: Result<Vec<ClientPacket>, Error> = try { .Ok(with_client<Error>([script.clone()], options) { _c => {} }?) } catch {
+        std.sys.IoError { .. } => return .None
+        e => .Err(e)
+    }
+    r.err()
+}
+
+test "sim: says who it is, and goodbye" {
+    provide { Sim } {
+        let o = Options { client_id: "me", will: .Some(at("gone", .AtLeastOnce)), auth: .UserPassword { user: "u", password: "p" }, session: std.time.seconds(9) }
+        let log = with_client<Error>([Script {}], o) { c => assert c.id() == "me" && c.status() is .Connected }?
+        assert log.len() == 2
+        assert log[0] == .Connect { client_id: "me", clean: true, keep_alive: 46, version: 5, session: 9, user: "u", password: "p", will: .Some(at("gone", .AtLeastOnce)) }
+        assert log[1] == .Disconnect { forget: true }
+        let kept = with_client<Error>([Script { present: true }], Options { client_id: "me", resume: true }) { c => assert c.welcome().resumed }?
+        assert kept[0] is .Connect { clean: false, .. }
+        assert kept[1] == .Disconnect { forget: false }
+    }
+}
+
+test "sim: handshakes that fail say why" {
+    provide { Sim } {
+        assert open_fails(Script { code: 0x86 }, Options {}) == .Some(.Refused(Refusal { code: 0x86 }))
+        assert open_fails(Script { babble: b"\xD0\x00" }, Options {}) == .Some(.Protocol(.BadPacket))
+        assert open_fails(Script { babble: b"HTTP/1.1 400" }, Options {}) is .Some(.Protocol(_))
+        // It was told to forget, so it can't remember.
+        assert open_fails(Script { present: true }, Options {}) == .Some(.Protocol(.BadPacket))
+        assert open_fails(Script { mute: true }, Options { connect_timeout: std.time.millis(50) }) == .Some(.Conn(.Timeout))
+        assert open_fails(Script {}, Options { resume: true }) == .Some(.Invalid(.ClientId))
+        assert open_fails(Script {}, Options { version: .V311, will_delay: std.time.seconds(1) }) == .Some(.Invalid(.NeedsV5))
+    }
+}
+
+test "sim: messages of every kind come back" {
+    provide { Sim } {
+        let log = with_client<Error>([Script {}], Options {}) { c =>
+            assert c.subscribe("a/#", SubscribeOptions { qos: .ExactlyOnce }, HALF)? == .ExactlyOnce
+            for q in [Qos.AtMostOnce, Qos.AtLeastOnce, Qos.ExactlyOnce] {
+                c.send(at("a/b", q))?
+                assert c.next_within(HALF)? == .Some(at("a/b", .AtMostOnce))
+            }
+            c.flush(HALF)?
+            c.send_confirmed(at("b", .ExactlyOnce), HALF)?
+            c.unsubscribe("a/#", HALF)?
+            c.publish("a/b", b"x")?
+            assert (try c.next_within(std.time.millis(20))) is .Err(.Conn(.Timeout))
+        }?
+        assert log[log.len() - 1] is .Disconnect { .. }
+    }
+}
+
+test "sim: refusals reach whoever asked" {
+    provide { Sim } {
+        let full = Refusal { code: 0x97 }
+        let _ = with_client<Error>([Script { grant: .Some(0x87) }], Options {}) { c =>
+            assert (try c.subscribe("a", SubscribeOptions {}, HALF)) == .Err(.Refused(Refusal { code: 0x87 }))
+            assert (try c.send_confirmed(at(FULL, .AtLeastOnce), HALF)) == .Err(.Refused(full.clone()))
+            assert (try c.send_confirmed(at(FULL, .ExactlyOnce), HALF)) == .Err(.Refused(full.clone()))
+            assert c.refused() == (2, .Some(full.clone()))
+            c.send(at(FULL, .AtLeastOnce))?
+            assert (try c.flush(HALF)) == .Err(.Refused(full.clone()))
+            c.flush(HALF)?
+            assert (try c.send_confirmed(at("a", .AtMostOnce), HALF)) == .Err(.Unsupported)
+        }?
+    }
+}
+
+test "sim: keeps to the limits the broker announces" {
+    provide { Sim } {
+        // At most quality 1, nothing retained, packets of 30 bytes, keep-alive of 7 seconds.
+        let block: Vec<u8> = b"\x24\x01\x25\x00\x27\x00\x00\x00\x1E\x13\x00\x07"
+        let log = with_client<Error>([Script { block }], Options {}) { c =>
+            assert (try c.send(at("a", .ExactlyOnce))) == .Err(.Unsupported)
+            assert (try c.send(Message { topic: "a", payload: [], retain: true })) == .Err(.Unsupported)
+            let long: Vec<u8> = Vec.filled(40, 'x')
+            assert (try c.publish("a", long)) is .Err(.TooLarge { max: 30, .. })
+            assert (try c.publish("a/+", b"")) == .Err(.Invalid(.Topic))
+            assert c.welcome().keep_alive == .Some(7)
+        }?
+        assert log.len() == 2
+    }
+}
+
+test "sim: comes back, subscribes again and repeats what had no answer" {
+    provide { Sim } {
+        let log = with_client<Error>([Script {}, Script {}], Options {}) { c =>
+            let _ = c.subscribe("a", SubscribeOptions {}, HALF)?
+            c.send(at(HUSH, .AtMostOnce))?
+            // Or the next one overtakes it.
+            settle_down()
+            c.send(at("a", .AtLeastOnce))?
+            settle_down()
+            c.send(at(QUIT, .AtMostOnce))?
+            assert returned(c, 1)
+            c.flush(HALF)?
+            assert c.next_within(HALF)? == .Some(at("a", .AtMostOnce))
+        }?
+        let from: u64 = 0
+        for i in 1..log.len() { if log[i] is .Connect { .. } { from = i } }
+        assert log[from] is .Connect { clean: false, .. }
+        assert log[from + 1] is .Subscribe { .. }
+        assert log[from + 2] is .Publish { .. }
+        // This broker had forgotten us, so it is a new message to it.
+        if log[from + 2] is .Publish { message, .. } { assert message == at("a", .AtLeastOnce) }
+    }
+}
+
+test "sim: with the session kept, it only repeats the message, marked" {
+    provide { Sim } {
+        let log = with_client<Error>([Script {}, Script { present: true }], Options {}) { c =>
+            let _ = c.subscribe("a", SubscribeOptions {}, HALF)?
+            c.send(at(HUSH, .AtMostOnce))?
+            // Or the next one overtakes it.
+            settle_down()
+            c.send(at("b", .ExactlyOnce))?
+            settle_down()
+            c.send(at(QUIT, .AtMostOnce))?
+            assert returned(c, 1)
+            c.flush(HALF)?
+        }?
+        let from: u64 = 0
+        for i in 1..log.len() { if log[i] is .Connect { .. } { from = i } }
+        assert log[from + 1] is .Publish { .. }
+        if log[from + 1] is .Publish { message, .. } { assert message.duplicate && message.topic == "b" }
+    }
+}
+
+test "sim: a silent broker is left" {
+    provide { Sim } {
+        let o = Options { keep_alive: vircolac.KeepAlive { every: std.time.millis(20) } }
+        let _ = with_client<Error>([Script {}, Script {}], o) { c =>
+            std.tasks.sleep(std.time.millis(100)) ?? ()
+            assert c.reconnects() == 0
+            c.send(at(HUSH, .AtMostOnce))?
+            assert returned(c, 1)
+        }?
+    }
+}
+
+test "sim: a client that was pushed out doesn't push back" {
+    provide { Sim } {
+        let log = with_client<Error>([Script {}, Script {}], Options {}) { c =>
+            c.send(at(OUST, .AtMostOnce))?
+            assert c.next() is .None
+            assert c.stopped() == .Some(.Refused(Refusal { code: 0x8E }))
+            assert (try c.publish("a", b"")) == .Err(.Refused(Refusal { code: 0x8E }))
+            assert (try c.subscribe("a", SubscribeOptions {}, HALF)) is .Err(.Refused(_))
+            assert (try c.flush(HALF)) is .Err(.Refused(_))
+        }?
+        let connects: u64 = 0
+        for p in log { if p is .Connect { .. } { connects += 1 } }
+        assert connects == 1
+    }
+}
+
+test "sim: gives up when no broker is left" {
+    provide { Sim } {
+        let o = Options { reconnect: vircolac.Reconnect { attempts: 0 } }
+        let _ = with_client<Error>([Script {}], o) { c =>
+            c.send(at(QUIT, .AtMostOnce))?
+            assert c.next() is .None
+            assert c.stopped() == .Some(.Conn(.Closed))
+        }?
+    }
+}
+
+test "sim: a full queue makes publishers wait" {
+    provide { Sim } {
+        let _ = with_client<Error>([Script {}], Options { max_pending: 1 }) { c =>
+            for _i in 0u64..5 { c.send(at("a", .AtLeastOnce))? }
+            c.flush(HALF)?
+            c.send(at(HUSH, .AtMostOnce))?
+            settle_down()
+            c.send(at("a", .AtLeastOnce))?
+            // Nothing answers this one's predecessor, so it waits.
+            assert too_late(c)
+        }?
+    }
+}
+
+test "sim: a message is acknowledged as soon as it is taken" {
+    provide { Sim } {
+        let greeting = std.bytes.Bytes.new()
+        broker_publish(mut greeting, at("b", .AtLeastOnce), 7, .V5)
+        let _ = with_client<Error>([Script { greeting: greeting.view_of().to_vec() }], Options {}) { c =>
+            assert c.next() == .Some(at("b", .AtLeastOnce))
+            let told = c.next_within(HALF)?
+            assert told is .Some(_)
+            if told is .Some(m) { assert m.topic == ACKED }
+        }?
+    }
+}
+
+test "sim: stopping wakes a publisher that waits" {
+    provide { Sim } {
+        let o = Options { max_pending: 1, keep_alive: vircolac.KeepAlive { every: std.time.millis(20) }, reconnect: vircolac.Reconnect { attempts: 0 } }
+        let _ = with_client<Error>([Script {}], o) { c =>
+            c.send(at(HUSH, .AtMostOnce))?
+            settle_down()
+            c.send(at("a", .AtLeastOnce))?
+            assert (try c.send(at("a", .AtLeastOnce))) == .Err(.Conn(.Timeout))
+        }?
+    }
+}
+
+test "sim: nothing meant for the lost connection reaches the next" {
+    provide { Sim } {
+        let _ = with_client<Error>([Script {}, Script {}], Options {}) { c =>
+            // Not connected again yet, so all of this waits in the buffer.
+            c.state.with { mut s => write_pingreq(mut s.wire) }
+            let _ = went_down(c, .Conn(.Closed))
+            assert c.state.with { mut s => s.wire.is_empty() }
+        }?
+    }
+}
+
+priv fn too_late(c: Client) -> bool needs { std.tasks.Tasks } {
+    let sent: Option<()> = try { with_timeout(std.time.millis(20)) { c.send(at("a", .AtLeastOnce))? } }
+    sent is .None
+}
+
+test "sim: unread messages are dropped or held back, by their kind" {
+    provide { Sim } {
+        let greeting = std.bytes.Bytes.new()
+        for _i in 0u64..3 { broker_publish(mut greeting, at("a", .AtMostOnce), 0, .V5) }
+        broker_publish(mut greeting, at("b", .AtLeastOnce), 7, .V5)
+        broker_publish(mut greeting, at("b", .ExactlyOnce), 8, .V5)
+        let log = with_client<Error>([Script { greeting: greeting.view_of().to_vec() }], Options { inbox: 2 }) { c =>
+            settle_down()
+            assert c.dropped() == 1
+            assert c.next() == .Some(at("a", .AtMostOnce)) && c.next() == .Some(at("a", .AtMostOnce))
+            settle_down()
+            assert c.next() == .Some(at("b", .AtLeastOnce))
+            settle_down()
+        }?
+        // Only what the reader took is acknowledged.
+        assert log.len() == 3
+        assert log[1] == .Ack { kind: .Puback, id: 7, code: 0 }
+    }
+}
+
+test "sim: a broker that breaks the rules is left" {
+    provide { Sim } {
+        let bads: Vec<Vec<u8>> = [b"\x00\x00", b"\x40\x02\x00\x00", b"\x90\x04\x00\x05\x00\x01", b"\x20\x03\x00\x00\x00"]
+        for bad in bads {
+            let _ = with_client<Error>([Script { greeting: bad.clone() }, Script {}], Options {}) { c => assert returned(c, 1) }?
+        }
+    }
+}

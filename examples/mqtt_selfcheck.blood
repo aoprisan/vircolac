@@ -1,0 +1,115 @@
+/// Manual: mqtt_selfcheck [URL [CA.pem]]. Checks the MQTT client against a real broker, in both
+/// versions, and prints what it measured. With a file of certificate authorities, over TLS.
+namespace vircolac.examples.mqtt_selfcheck
+
+const COUNT: u64 = 20_000
+
+priv fn limit() -> std.time.Duration { std.time.seconds(10) }
+
+priv fn message(topic: str, payload: Vec<u8>, qos: vircolac.mqtt.Qos) -> vircolac.mqtt.Message {
+    vircolac.mqtt.Message { topic: topic.clone(), payload: payload.clone(), qos }
+}
+
+priv fn run(url: str, version: vircolac.mqtt.Version) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.mqtt.Error } {
+    let v5 = version == .V5
+    let client = vircolac.mqtt.Client.open(url, vircolac.mqtt.Options { version })?
+    defer vircolac.mqtt.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        // The id keeps two runs apart.
+        let base = "check/${client.id()}"
+        std.sys.Stdio.eprintln("MQTT ${if v5 { "5" } else { "3.1.1" }}, as ${client.id()}")
+
+        assert client.subscribe("$base/#", vircolac.mqtt.SubscribeOptions { qos: .ExactlyOnce }, limit())? == .ExactlyOnce
+        for qos in [vircolac.mqtt.Qos.AtMostOnce, vircolac.mqtt.Qos.AtLeastOnce, vircolac.mqtt.Qos.ExactlyOnce] {
+            let m = message("$base/echo", b"\x00\xff\r\n", qos)
+            if v5 {
+                m.text = true
+                m.expires = .Some(60)
+                m.content_type = .Some("text/plain")
+                m.reply_to = .Some("back")
+                m.correlation = .Some(b"\x01\x00")
+                m.properties = [vircolac.mqtt.Property { name: "k", value: "1" }, vircolac.mqtt.Property { name: "k", value: "ü" }]
+            }
+            client.send(m)?
+            assert client.next_within(limit())? == .Some(m.clone())
+        }
+        std.sys.Stdio.eprintln("every quality of service, binary payload${if v5 { ", properties" } else { "" }}: ok")
+
+        let large: Vec<u8> = Vec.filled(1_000_000, 7)
+        client.send_confirmed(message("$base/large", large, .AtLeastOnce), limit())?
+        let got = client.next_within(limit())?
+        assert got is .Some(_)
+        if got is .Some(m) { assert m.payload == large }
+        std.sys.Stdio.eprintln("a megabyte, confirmed: ok")
+
+        client.unsubscribe("$base/#", limit())?
+        let kept = message("$base/kept", b"still here", .AtLeastOnce)
+        kept.retain = true
+        client.send_confirmed(kept, limit())?
+        let _ = client.subscribe("$base/+", vircolac.mqtt.SubscribeOptions {}, limit())?
+        assert client.next_within(limit())? == .Some(kept.clone())
+        kept.payload = []
+        client.send_confirmed(kept, limit())?
+        let _ = client.next_within(limit())?
+        client.unsubscribe("$base/+", limit())?
+        std.sys.Stdio.eprintln("unsubscribe, and a retained message: ok")
+
+        for qos in [vircolac.mqtt.Qos.AtMostOnce, vircolac.mqtt.Qos.AtLeastOnce, vircolac.mqtt.Qos.ExactlyOnce] {
+            load(client, "$base/load/${qos.level().to_u64()}", qos)?
+        }
+
+        let refused = try client.send(message("a/#", b"", .AtMostOnce))
+        assert refused == .Err(.Invalid(.Topic))
+        assert client.reconnects() == 0 && client.stopped() is .None
+    }
+}
+
+priv fn load(client: vircolac.mqtt.Client, topic: str, qos: vircolac.mqtt.Qos) needs { std.sys.Clock, std.sys.Stdio } fails { vircolac.mqtt.Error } {
+    let _ = client.subscribe(topic, vircolac.mqtt.SubscribeOptions { qos }, limit())?
+    let from = std.sys.Clock.now()
+    let right: u64 = 0
+    // In batches, as a broker drops messages once too many wait for one client. With ExactlyOnce,
+    // Mosquitto 2.0.18 stalls once more than its window of 20 wait; Paho sees the same.
+    let size: u64 = if qos == .ExactlyOnce { 20 } else { 500 }
+    for batch in 0..COUNT / size {
+        for i in 0..size { client.send(message(topic, std.bytes.of_str("${batch * size + i}"), qos))? }
+        for i in 0..size {
+            let .Some(m) = client.next_within(limit())? else { break }
+            if m.payload == std.bytes.of_str("${batch * size + i}") { right += 1 }
+        }
+    }
+    client.flush(limit())?
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    client.unsubscribe(topic, limit())?
+    std.sys.Stdio.eprintln("$right of $COUNT messages out and back in order with $qos, $ms ms, ${client.dropped()} dropped")
+    assert right == COUNT
+}
+
+priv fn both(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.mqtt.Error } {
+    run(url, .V311)?
+    run(url, .V5)?
+}
+
+priv fn secure(url: str, ca_file: str) needs { std.sys.Fs, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.mqtt.Error } {
+    let pem = std.sys.Fs.read(ca_file) catch { e => fail .Conn(vircolac.ConnError.from_io(e, "read $ca_file")) }
+    let roots = vircolac.tls.roots_from_pem(pem) catch { e => fail .Conn(e) }
+    provide { vircolac.tls.Tls(roots) } { both(url)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        try {
+            let url = if args.is_empty() { "mqtt://127.0.0.1" } else { args[0].clone() }
+            if args.len() > 1 { secure(url, args[1])? } else { both(url)? }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("mqtt_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

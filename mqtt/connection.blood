@@ -1,0 +1,163 @@
+namespace vircolac.mqtt
+
+const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "mqtt", tls: "mqtts", port: 1883, tls_port: vircolac.Port.check(8883) }
+
+const READ_CHUNK: u64 = 65_536
+
+pub struct Options {
+    pub version: Version = Version.V5
+    /// How the broker knows this client. Empty means a random one. Two clients with the same id
+    /// push each other out.
+    pub client_id: str = ""
+    /// Used unless the URL has credentials of its own.
+    pub auth: Auth = Auth.None
+    /// Take up what the broker remembers of this `client_id`, and leave it there on closing:
+    /// subscriptions, and messages that came while we were away. Otherwise start and end afresh.
+    pub resume: bool = false
+    /// How long the broker remembers us once the connection is gone. MQTT 3.1.1 has no such limit:
+    /// there the broker forgets us at once, or with `resume` never.
+    pub session: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+    /// What the broker publishes for us if we vanish without closing.
+    pub will: Option<Message> = .None
+    /// How long the broker waits with that. Needs MQTT 5.
+    pub will_delay: std.time.Duration = std.time.Duration { ns: 0 }
+    /// The broker may ask for more frequent signs of life.
+    pub keep_alive: vircolac.KeepAlive = vircolac.KeepAlive { every: std.time.Duration { ns: 30_000_000_000 } }
+    /// For the TCP connection and, again, for the handshake.
+    pub connect_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// How long closing waits for what is queued to go out.
+    pub close_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// `publish` waits once this many bytes are queued or unacknowledged.
+    pub max_pending: u64 = 8_388_608
+    /// Messages sent before the first is acknowledged. The broker may allow fewer.
+    pub max_inflight: u64 = 1_000
+    /// Unread messages held for `next`. Beyond it, those of `AtMostOnce` are dropped and counted,
+    /// and the broker holds the others back.
+    pub inbox: u16 = 1_000
+    /// The largest packet to accept, in bytes.
+    pub max_packet: u32 = 16_777_216
+    /// How to come back after losing a broker. Set `attempts: 0` to stop instead.
+    pub reconnect: vircolac.Reconnect = vircolac.Reconnect {}
+}
+
+/// An open connection that the broker has accepted.
+priv linear struct Connection {
+    fd: std.os.Fd
+    frames: vircolac.FrameBuffer
+    welcome: Welcome
+}
+
+/// Connects and shakes hands. `clean` tells the broker to forget what it knows about us.
+priv fn connect(to: vircolac.Endpoint, options: Options, client_id: str, clean: bool) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let me = greeting(to, options, client_id, clean)?
+    let hello = std.bytes.Bytes.new()
+    write_connect(mut hello, me, options.version) catch { e => fail .Invalid(e) }
+    let fd = vircolac.Transport.connect(to, options.connect_timeout) catch { e => fail .Conn(e) }
+    let shaken: Result<(Welcome, vircolac.FrameBuffer), Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(shake_hands(fd, to, hello, options, clean)?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    match move shaken {
+        .Ok((welcome, frames)) => Connection { fd, frames, welcome },
+        .Err(e) => {
+            vircolac.Transport.close(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn disconnect(move c: Connection) needs { vircolac.Transport } {
+    let Connection { fd, .. } = move c
+    vircolac.Transport.close(move fd)
+}
+
+priv fn greeting(to: vircolac.Endpoint, o: Options, client_id: str, clean: bool) -> Hello fails { Error } {
+    if o.version == .V311 && o.will_delay.ns > 0 { fail .Invalid(.NeedsV5) }
+    Hello {
+        client_id: client_id.clone()
+        auth: auth_of(to.userinfo, o.auth)?
+        clean
+        // Half as long again as the pause between our pings, so that a slow one is no disaster.
+        keep_alive: std.num.min(seconds(o.keep_alive.every) * 3 / 2 + 1, 65_535).to_u16()
+        will: o.will.clone()
+        will_delay: std.num.min(seconds(o.will_delay), 0xFFFF_FFFF).to_u32()
+        session: std.num.min(seconds(o.session), 0xFFFF_FFFF).to_u32()
+        receive_max: std.num.max(o.inbox, 1)
+        max_packet: std.num.max(o.max_packet, 1)
+    }
+}
+
+priv fn shake_hands(
+    fd: std.os.Fd,
+    to: vircolac.Endpoint,
+    hello: std.bytes.Bytes,
+    options: Options,
+    clean: bool,
+) -> (Welcome, vircolac.FrameBuffer) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    if to.tls { vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) } }
+    write_all(fd, hello)?
+    let frames = vircolac.FrameBuffer.new()
+    match read_packet(fd, mut frames, options)? {
+        .Connack { refusal: .Some(why), .. } => fail .Refused(why),
+        .Connack { refusal: .None, welcome } => {
+            // We asked it to forget, so it can't have remembered.
+            if clean && welcome.resumed { fail .Protocol(.BadPacket) }
+            (welcome, move frames)
+        }
+        _ => fail .Protocol(.BadPacket),
+    }
+}
+
+/// The next packet, waiting for one.
+priv fn read_packet(
+    fd: std.os.Fd,
+    mut frames: vircolac.FrameBuffer,
+    options: Options,
+) -> ServerPacket needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    loop {
+        let found: Option<ServerPacket> = frames.next<ServerPacket, ProtocolError>({ raw => decode(raw, options.version, options.max_packet.to_u64())? }) catch {
+            e => fail .Protocol(e)
+        }
+        if move found is .Some(p) { return p }
+        let got: vircolac.Read = frames.fill<vircolac.Read> { mut b =>
+            vircolac.Transport.read(fd, mut b, READ_CHUNK)?
+        } catch { e => fail .Conn(e) }
+        match got {
+            .Got(_) => {}
+            .Idle => pause()?,
+            .End => fail .Conn(.Closed),
+        }
+    }
+}
+
+priv fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = vircolac.Transport.write(fd, bytes, at) catch { e => fail .Conn(e) }
+        if n == 0 { pause()? }
+        at += n
+    }
+}
+
+/// Real sockets block, so this only runs over simulated ones.
+priv fn pause() needs { std.tasks.Tasks } fails { Error } {
+    std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => fail .Conn(.Cancelled) }
+}
+
+/// Rounded up.
+priv fn seconds(d: std.time.Duration) -> u64 { (std.num.max(d.ns, 0).to_u64() + 999_999_999) / 1_000_000_000 }
+
+/// Credentials in the URL win: `user:password@` or `user@`.
+priv fn auth_of(userinfo: str, fallback: Auth) -> Auth fails { Error } {
+    if userinfo.is_empty() { return fallback.clone() }
+    let colon = userinfo.find(":") catch { std.NotFound { .. } => return .User { name: unescape(userinfo)? } }
+    .UserPassword { user: unescape(userinfo[..colon])?, password: unescape(userinfo[colon + 1..])? }
+}
+
+priv fn unescape(s: str) -> str fails { Error } {
+    let text = ""
+    std.url.decode_segment(s, mut text) catch { std.Malformed { .. } => fail .Conn(.BadUrl { url: "credentials" }) }
+    text
+}

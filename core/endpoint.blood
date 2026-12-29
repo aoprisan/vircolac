@@ -7,6 +7,8 @@ pub struct Scheme {
     pub plain: str
     pub tls: str
     pub port: Port
+    /// The default port of the TLS scheme, where it has one of its own.
+    pub tls_port: Option<Port> = .None
 }
 
 /// Where to connect, and the credentials the URL carried.
@@ -30,7 +32,7 @@ pub fn Endpoint.parse(url: str, scheme: Scheme) -> Endpoint fails { ConnError } 
     if host.is_empty() { fail bad_url(url) }
     let port = match u.port {
         .Some(p) => Port.check(p) ?? { fail bad_url(url) },
-        .None => scheme.port,
+        .None => if tls { scheme.tls_port ?? scheme.port } else { scheme.port },
     }
     Endpoint { host, port, tls, userinfo: u.userinfo.clone() }
 }
