@@ -9,7 +9,7 @@ pub struct KeepAlive {
 }
 
 /// Matches the pings of one connection with their answers, which carry no number but keep their order.
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub struct Heartbeat {
     priv sent: u64 = 0
     priv answered: u64 = 0

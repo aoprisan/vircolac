@@ -1,7 +1,7 @@
 namespace vircolac
 
 /// Connection-level failures every protocol shares. Protocols add their own error types on top.
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub enum ConnError {
     /// The server URL is malformed or uses an unknown scheme.
     BadUrl { url: str }

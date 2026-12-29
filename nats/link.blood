@@ -1,0 +1,138 @@
+namespace vircolac.nats
+
+/// Where the client stands with its server: what it owes, what it waits for, and why it is down.
+///
+/// Internal, though not `priv`: Blood refuses `mut` methods on a `priv` struct from other files.
+/// Pure bookkeeping, kept under the outbox lock. `link_model_tests.blood` runs this very code
+/// through every order of events on a small unreliable network.
+@derive(Eq, Hash)
+struct Link {
+    /// Answers owed to the server's pings.
+    pongs: u64 = 0
+    /// Whether to send a ping after the queued data.
+    ping: bool = false
+    heart: vircolac.Heartbeat
+    /// Flushes that wait for the answer to a ping.
+    waiting: Vec<Waiting> = []
+    last_flush: u64 = 0
+    /// Set while moving away from a server that is shutting down: the ping whose answer proves
+    /// that it has everything we sent. Nothing but answers goes out after that ping.
+    leaving: Option<u64> = .None
+    /// Whether this connection has carried anything since the handshake.
+    proved: bool = false
+    /// Why there is no connection at the moment.
+    down: Option<Error> = .None
+    /// Why the client stopped, once it has.
+    stopped: Option<Error> = .None
+    reconnects: u64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Waiting {
+    flush: u64
+    ping: u64
+}
+
+/// What the writer sends next, in this order.
+@derive(Copy)
+priv struct Batch {
+    pongs: u64
+    /// Whether everything that is queued goes along.
+    data: bool
+    /// Whether to end all subscriptions first: the ping is the last thing this server gets.
+    farewell: bool
+    ping: bool
+}
+
+priv struct Lost {
+    /// The flushes that failed with the connection.
+    failed: Vec<u64>
+    /// Whether the connection had been of any use.
+    useful: bool
+}
+
+fn Link.new() -> Link { Link { heart: vircolac.Heartbeat.new() } }
+
+/// Starts a flush and returns its number. One ping serves all that ask before it goes out.
+fn Link.flush(mut l: Link) -> u64 {
+    l.last_flush += 1
+    l.waiting.push(Waiting { flush: l.last_flush, ping: l.heart.sent() + 1 })
+    l.ping = true
+    l.last_flush
+}
+
+/// Regular check on the server. `false` means that it is gone.
+fn Link.tick(mut l: Link, misses: u64) -> bool {
+    l.ping = true
+    l.heart.tick(misses)
+}
+
+/// Starts to move to another server.
+fn Link.leave(mut l: Link) {
+    if l.leaving is .None {
+        l.leaving = .Some(l.heart.sent() + 1)
+        l.ping = true
+    }
+}
+
+fn Link.batch(mut l: Link) -> Batch {
+    let pongs = std.mem.replace(mut l.pongs, 0)
+    // Once the client is closing, this is the last chance for what is queued.
+    let hold = l.stopped is .None && l.leaving is .Some(n) && l.heart.sent() >= n
+    if hold { return Batch { pongs, data: false, farewell: false, ping: false } }
+    let ping = std.mem.replace(mut l.ping, false)
+    if ping { let _ = l.heart.ping() }
+    let farewell = l.stopped is .None && l.leaving is .Some(n) && l.heart.sent() == n
+    Batch { pongs, data: true, farewell, ping }
+}
+
+/// Notes the answer to a ping and returns the flushes that succeed with it.
+fn Link.pong(mut l: Link) -> Vec<u64> {
+    l.proved = true
+    let n = l.heart.pong()
+    let done: Vec<u64> = []
+    let rest: Vec<Waiting> = []
+    for w in l.waiting { if w.ping <= n { done.push(w.flush) } else { rest.push(w) } }
+    l.waiting = rest
+    done
+}
+
+/// Whether the server we are leaving has everything, and we have all it sent, so that nothing is lost by going.
+fn Link.may_go(l: Link) -> bool { l.leaving is .Some(n) && l.heart.answered() >= n }
+
+/// The connection is gone.
+fn Link.lose(mut l: Link, why: Error) -> Lost {
+    l.down = .Some(why.clone())
+    let failed: Vec<u64> = []
+    if l.may_go() && l.stopped is .None {
+        // Nothing was lost, and these pings were never sent: the next connection sends them.
+        for w in mut l.waiting { w.ping = 1 }
+    } else {
+        failed = l.end_flushes()
+    }
+    l.ping = !l.waiting.is_empty()
+    l.pongs = 0
+    l.heart = vircolac.Heartbeat.new()
+    l.leaving = .None
+    Lost { failed, useful: std.mem.replace(mut l.proved, false) }
+}
+
+/// There is a new connection.
+fn Link.join(mut l: Link) {
+    l.down = .None
+    l.reconnects += 1
+}
+
+/// Ends the client. The first reason stays. Returns the flushes that nobody can answer any more:
+/// while connected, the last batch still goes out, and `lose` follows it.
+fn Link.stop(mut l: Link, why: Error) -> Vec<u64> {
+    if l.stopped is .None { l.stopped = .Some(why.clone()) }
+    if l.down is .None { [] } else { l.end_flushes() }
+}
+
+fn Link.end_flushes(mut l: Link) -> Vec<u64> {
+    let ended: Vec<u64> = []
+    for w in l.waiting { ended.push(w.flush) }
+    l.waiting = []
+    ended
+}

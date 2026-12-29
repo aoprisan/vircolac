@@ -1,7 +1,7 @@
 namespace vircolac.nats
 
 /// The server sent something that isn't the NATS protocol. The connection can't be used after it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum ProtocolError {
     UnknownOp
     /// A control line with missing, extra or malformed fields.
@@ -12,7 +12,7 @@ pub enum ProtocolError {
 }
 
 /// An argument the protocol can't carry. Nothing was sent.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub enum Invalid {
     Subject
     Reply
@@ -21,7 +21,7 @@ pub enum Invalid {
 }
 
 /// Everything a client call can fail with.
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub enum Error {
     Conn(vircolac.ConnError)
     Protocol(ProtocolError)

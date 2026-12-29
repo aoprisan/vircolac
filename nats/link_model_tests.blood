@@ -1,0 +1,402 @@
+/// Every order of events on a small unreliable network, checked against the client's own `Link`.
+///
+/// A state holds a real `Link`, the outbox, both directions of the wire, and what the server knows.
+/// Budgets keep it finite. The locks, the bell that wakes the writer and the sockets aren't modelled:
+/// the simulation tests cover those.
+namespace vircolac.nats
+
+/// Mistakes to plant. Each has to be caught, or the model proves nothing.
+@derive(Copy, Eq)
+priv enum Fault { None, KeepFlushes, OldHeart, WriteOn, NoFarewell, DrainInTwoSteps, StopForgets }
+
+/// How often each thing may happen.
+@derive(Copy)
+priv struct Net {
+    publishes: u8 = 0
+    flushes: u8 = 0
+    messages: u8 = 0
+    breaks: u8 = 0
+    hushes: u8 = 0
+    ducks: u8 = 0
+    ticks: u8 = 0
+    drains: u8 = 0
+    closes: u8 = 0
+    fault: Fault = .None
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Item { Data { n: u8 }, Unsub, Ping }
+
+@derive(Copy, Eq, Hash)
+priv enum Reply { Pong, Message, Duck }
+
+/// A flush somebody waits for, and what its success would mean.
+@derive(Eq, Hash)
+priv struct Promise {
+    flush: u64
+    /// Everything published before it, except what an earlier break took.
+    needs: Vec<u8>
+    drain: bool
+}
+
+@derive(Eq, Hash)
+priv struct World {
+    link: Link
+    left: Left
+    /// The outbox and the two directions of the wire, oldest first.
+    queued: Vec<Item> = []
+    out: Vec<Item> = []
+    back: Vec<Reply> = []
+    /// The wire is dead, whether or not the client has noticed.
+    cut: bool = false
+    /// The server still reads but says nothing.
+    hushed: bool = false
+    /// The keep-alive gave up, the reader saw the last answer, or the writer sent the last batch.
+    over: bool = false
+    subscribed: bool = true
+    draining: bool = false
+    /// Whether messages of this connection vanished with the wire.
+    dropped: bool = false
+    /// Whether a break took messages after the drain began.
+    robbed: bool = false
+    got: Vec<u8> = []
+    gone: Vec<u8> = []
+    promises: Vec<Promise> = []
+    /// Whether the second half of a faulty drain is due.
+    half_drained: bool = false
+    broken: Broken = .Nothing
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Left {
+    publishes: u8, flushes: u8, messages: u8, breaks: u8, hushes: u8, ducks: u8, ticks: u8, drains: u8, closes: u8
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Broken {
+    Nothing
+    /// A flush succeeded although the server lacks something.
+    FalseFlush
+    /// A drain succeeded although messages were lost or can still come.
+    FalseDrain
+    /// Moving to another server lost something, in either direction.
+    LossyMove
+    /// The server got something twice, or out of order.
+    Disorder
+    /// The client and the `Link` disagree on who waits.
+    Mismatch
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Act { Publish, Flush, Drain, DrainRest, Close, Write, Serve, Send, Duck, Hush, Read, Tick, Break, Reset, Lose, Join, GiveUp, Idle }
+
+const ACTS: [Act; 17] = [
+    Act.Publish, Act.Flush, Act.Drain, Act.DrainRest, Act.Close, Act.Write, Act.Serve, Act.Send, Act.Duck,
+    Act.Hush, Act.Read, Act.Tick, Act.Break, Act.Reset, Act.Lose, Act.Join, Act.GiveUp,
+]
+
+impl verify.Model<World, Act> for Net {
+    fn init(m: Self, mut out: Vec<World>) {
+        let left = Left {
+            publishes: m.publishes, flushes: m.flushes, messages: m.messages, breaks: m.breaks, hushes: m.hushes
+            ducks: m.ducks, ticks: m.ticks, drains: m.drains, closes: m.closes
+        }
+        out.push(World { link: Link.new(), left })
+    }
+
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        for a in ACTS { if happen(m, s, a) is .Some(next) && next != s { out.push(a) } }
+        // Without this, liveness would count on users to break or close something in the end.
+        out.push(.Idle)
+    }
+
+    fn step(m: Self, s: World, a: Act) -> Option<World> { happen(m, s, a) }
+
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        if s.broken != .Nothing { broken.push(verify.FailureId.invariant("${s.broken}", .Custom("invariant"))) }
+        // Connected, with nothing on its way, a subscription must be known to the server.
+        let quiet = s.link.down is .None && s.link.stopped is .None && s.link.leaving is .None && !s.cut
+            && s.queued.is_empty() && s.out.is_empty() && !s.draining
+        if quiet && !s.subscribed { broken.push(verify.FailureId.invariant("Deaf", .Custom("invariant"))) }
+        // Once stopped and disconnected, nobody may be left waiting.
+        if !(s.link.stopped is .None) && !(s.link.down is .None) && !s.promises.is_empty() {
+            broken.push(verify.FailureId.invariant("Forgotten", .Custom("invariant")))
+        }
+    }
+}
+
+impl verify.Named<Act> for Net {
+    fn action_name(m: Self, a: Act) -> str { "$a" }
+}
+
+/// What the world is after `a`, or `.None` if it can't happen now.
+priv fn happen(m: Net, before: World, a: Act) -> Option<World> {
+    let s = before.clone()
+    let up = s.link.down is .None
+    let open = s.link.stopped is .None
+    match a {
+        .Idle => {}
+        .Publish => {
+            if s.left.publishes == 0 || !open { return .None }
+            s.queued.push(.Data { n: m.publishes - s.left.publishes })
+            s.left.publishes -= 1
+        }
+        .Flush => {
+            if s.left.flushes == 0 || !open { return .None }
+            s.left.flushes -= 1
+            promise(m, mut s, false)
+        }
+        .Drain => {
+            if s.left.drains == 0 || !open { return .None }
+            s.left.drains -= 1
+            s.draining = true
+            s.queued.push(.Unsub)
+            if m.fault == .DrainInTwoSteps { s.half_drained = true } else { promise(m, mut s, true) }
+        }
+        .DrainRest => {
+            if !s.half_drained || !open { return .None }
+            s.half_drained = false
+            promise(m, mut s, true)
+        }
+        .Close => {
+            if s.left.closes == 0 || !open { return .None }
+            s.left.closes -= 1
+            let ended = s.link.stop(.Conn(.Closed))
+            if m.fault != .StopForgets { fail_flushes(mut s, ended) }
+        }
+        .Write => {
+            if !up || s.over { return .None }
+            if open && s.queued.is_empty() && !s.link.ping { return .None }
+            let due = s.link.batch()
+            let batch: Vec<Item> = []
+            if due.data || m.fault == .WriteOn {
+                for i in s.queued { batch.push(i) }
+                s.queued = []
+            }
+            if due.farewell && m.fault != .NoFarewell { batch.push(.Unsub) }
+            if due.ping { batch.push(.Ping) }
+            if !s.cut { for i in batch { s.out.push(i) } }
+            if !open { s.over = true }
+        }
+        .Serve => {
+            if !up || s.out.is_empty() { return .None }
+            match s.out[0] {
+                .Data { n } => {
+                    if s.got.len() > 0 && s.got[s.got.len() - 1] >= n { s.broken = .Disorder }
+                    s.got.push(n)
+                }
+                .Unsub => { s.subscribed = false }
+                .Ping => { if !s.hushed { s.back.push(.Pong) } }
+            }
+            s.out = s.out[1..].to_vec()
+        }
+        .Send => {
+            if !up || s.left.messages == 0 || !s.subscribed || s.cut || s.hushed { return .None }
+            s.left.messages -= 1
+            s.back.push(.Message)
+        }
+        .Duck => {
+            if !up || s.left.ducks == 0 || s.cut || s.hushed { return .None }
+            s.left.ducks -= 1
+            s.back.push(.Duck)
+        }
+        .Hush => {
+            if !up || s.left.hushes == 0 || s.cut || s.hushed { return .None }
+            s.left.hushes -= 1
+            s.hushed = true
+        }
+        .Read => {
+            if !up || s.over || s.back.is_empty() { return .None }
+            let first = s.back[0]
+            s.back = s.back[1..].to_vec()
+            match first {
+                .Message => {}
+                .Duck => s.link.leave(),
+                .Pong => {
+                    let done = s.link.pong()
+                    keep_flushes(mut s, done)
+                    if s.link.may_go() { s.over = true }
+                }
+            }
+        }
+        .Tick => {
+            if !up || s.over { return .None }
+            // A silent server is asked until the client gives it up, a healthy one only so often.
+            if !s.hushed {
+                if s.left.ticks == 0 { return .None }
+                s.left.ticks -= 1
+            }
+            if !s.link.tick(2) { s.over = true }
+        }
+        // The server goes away in good order: what it sent before still arrives.
+        .Break => {
+            if !up || s.left.breaks == 0 || s.cut { return .None }
+            s.left.breaks -= 1
+            s.cut = true
+            s.out = []
+        }
+        // The network drops everything.
+        .Reset => {
+            if !up || s.left.breaks == 0 || s.cut { return .None }
+            s.left.breaks -= 1
+            s.cut = true
+            s.out = []
+            s.dropped = s.back.contains(.Message)
+            s.back = []
+        }
+        .Lose => {
+            if !up || !(s.cut || s.over) { return .None }
+            lose(m, mut s)
+        }
+        .Join => {
+            if up || !open { return .None }
+            s.link.join()
+            s.subscribed = !s.draining
+        }
+        .GiveUp => {
+            if up || !open { return .None }
+            let ended = s.link.stop(.Conn(.Closed))
+            if m.fault != .StopForgets { fail_flushes(mut s, ended) }
+        }
+    }
+    let same = s.link.waiting.len() == s.promises.len()
+    for w in s.link.waiting {
+        let known = false
+        for p in s.promises { if p.flush == w.flush { known = true } }
+        same = same && known
+    }
+    if !same && m.fault == .None && s.broken == .Nothing { s.broken = .Mismatch }
+    .Some(s)
+}
+
+priv fn promise(m: Net, mut s: World, drain: bool) {
+    let needs: Vec<u8> = []
+    for n in 0..m.publishes - s.left.publishes { if !s.gone.contains(n) { needs.push(n) } }
+    s.promises.push(Promise { flush: s.link.flush(), needs, drain })
+}
+
+/// These flushes succeed: hold them to their promise.
+priv fn keep_flushes(mut s: World, done: Vec<u64>) {
+    let rest: Vec<Promise> = []
+    for p in s.promises {
+        if !done.contains(p.flush) {
+            rest.push(p.clone())
+            continue
+        }
+        for n in p.needs { if !s.got.contains(n) { s.broken = .FalseFlush } }
+        if p.drain && (s.subscribed || s.robbed || s.back.contains(.Message)) { s.broken = .FalseDrain }
+    }
+    s.promises = rest
+}
+
+priv fn fail_flushes(mut s: World, ended: Vec<u64>) {
+    let rest: Vec<Promise> = []
+    for p in s.promises { if !ended.contains(p.flush) { rest.push(p.clone()) } }
+    s.promises = rest
+}
+
+priv fn lose(m: Net, mut s: World) {
+    let moved = s.link.may_go() && s.link.stopped is .None
+    let old = s.link.clone()
+    let lost = s.link.lose(.Conn(.Closed))
+    if m.fault == .KeepFlushes {
+        for w in old.waiting { s.link.waiting.push(Waiting { flush: w.flush, ping: 1 }) }
+        s.link.ping = !s.link.waiting.is_empty()
+    } else {
+        fail_flushes(mut s, lost.failed)
+    }
+    if m.fault == .OldHeart { s.link.heart = old.heart.clone() }
+    let missing: Vec<u8> = []
+    for n in 0..m.publishes - s.left.publishes {
+        if !s.got.contains(n) && !s.queued.contains(.Data { n }) { missing.push(n) }
+    }
+    let silent = s.dropped || s.back.contains(.Message)
+    if moved && (missing.len() > s.gone.len() || silent) { s.broken = .LossyMove }
+    if s.draining && silent { s.robbed = true }
+    s.gone = missing
+    s.out = []
+    s.back = []
+    s.cut = false
+    s.hushed = false
+    s.over = false
+    s.dropped = false
+    s.subscribed = false
+}
+
+@derive(Copy, Eq)
+priv enum Law { Write, Serve, Read, Tick, Notice, ComeBack }
+
+@derive(Copy, Eq)
+priv enum Fact { Waits, Quiet }
+
+impl verify.Temporal<World, Act, Fact, Law> for Net {
+    fn holds(m: Self, p: Fact, s: World) -> bool { s.promises.is_empty() == (p == .Quiet) }
+
+    fn law(m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Write => .Some(.Write),
+            .Serve => .Some(.Serve),
+            .Read => .Some(.Read),
+            .Tick => .Some(.Tick),
+            .Lose => .Some(.Notice),
+            .Join | .GiveUp => .Some(.ComeBack),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(m: Self, law: Law) -> u8 {
+        match law { .Write => 0, .Serve => 1, .Read => 2, .Tick => 3, .Notice => 4, .ComeBack => 5 }
+    }
+
+    fn properties(m: Self, mut props: Vec<verify.Property<Fact>>, mut fair: Vec<verify.Fairness<Law>>) {
+        // Nobody waits for ever: once a flush waits, a moment comes when none does.
+        props.push(.LeadsTo { trigger: .Waits, response: .Quiet })
+        for law in [Law.Write, Law.Serve, Law.Read, Law.Tick, Law.Notice, Law.ComeBack] { fair.push(.Weak { law }) }
+    }
+}
+
+/// Explores every state, checks that flushes end, and that there was enough to explore.
+priv fn prove(m: Net, least: u64) needs { std.test.Asserts } {
+    let sp = verify.spec<Net, World, Act>(m)
+    let g = sp.explore(.{})
+    sp.liveness(g, .{})
+    assert g.states_len() >= least
+}
+
+/// The planted mistake has to break exactly this rule.
+priv fn catches(name: str, m: Net, rule: str) -> verify.BreakVerdict {
+    let found = verify.spec<Net, World, Act>(m).try_explore(.{})
+    verify.breaks(name, found.verdict, .{ op: .Some(rule.clone()) })
+}
+
+test "model: a flush tells the truth across breaks, and always ends" {
+    prove(Net { publishes: 2, flushes: 2, breaks: 2, closes: 1 }, 7_000)
+}
+
+test "model: a silent server is given up, and its flushes fail" {
+    prove(Net { publishes: 1, flushes: 2, hushes: 1, ticks: 1, closes: 1 }, 40_000)
+}
+
+test "model: moving to another server loses nothing either way" {
+    prove(Net { publishes: 2, flushes: 1, messages: 2, ducks: 1, breaks: 1, closes: 1 }, 40_000)
+}
+
+test "model: a drain that succeeds has every message" {
+    prove(Net { flushes: 1, messages: 2, drains: 1, breaks: 1, ducks: 1, closes: 1 }, 7_000)
+    prove(Net { messages: 1, drains: 1, breaks: 1, hushes: 1, closes: 1 }, 1_000)
+}
+
+test "model: planted mistakes are caught" {
+    verify.assert_all_break([
+        catches("flushes survive a break", Net { publishes: 1, flushes: 1, breaks: 1, fault: .KeepFlushes }, "Broken.FalseFlush")
+        catches("writing goes on after the last ping", Net { publishes: 1, ducks: 1, fault: .WriteOn }, "Broken.LossyMove")
+        catches("no farewell before moving", Net { messages: 1, ducks: 1, fault: .NoFarewell }, "Broken.LossyMove")
+        catches("drain in two steps", Net { messages: 1, drains: 1, breaks: 1, fault: .DrainInTwoSteps }, "Broken.FalseDrain")
+        catches("stopping forgets the flushes", Net { flushes: 1, breaks: 1, closes: 1, fault: .StopForgets }, "Forgotten")
+    ])
+    // Counting on from the old connection's pings leaves a later flush waiting for ever.
+    let sp = verify.spec<Net, World, Act>(Net { flushes: 2, breaks: 1, fault: .OldHeart })
+    let found = sp.try_explore(.{})
+    found.verdict.assert_proved()
+    verify.breaks("old ping count", sp.try_liveness(found.space, .{}), .{ kind: .Some(.Liveness) }).assert_caught()
+}

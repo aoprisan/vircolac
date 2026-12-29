@@ -66,7 +66,7 @@ The client connects to the next server and subscribes again, with random, growin
 
 - Publishes made meanwhile are queued, up to `max_pending`.
 - **Messages on their way when a connection breaks are lost**, in both directions, as in every core NATS client. `client.reconnects()` changes when that may have happened, and a `flush` fails if the connection breaks while it waits.
-- A server that announces its shutdown is left in good order: the client first makes sure that it has everything.
+- A server that announces its shutdown is left in good order: the client first makes sure that it has everything, and that nothing it sent is still on the way. Messages that others publish during the move itself can be missed.
 - A server that stops answering is given up after about six minutes. `Options.keep_alive` makes that shorter.
 - `client.status()` tells whether it is connected, reconnecting or stopped, and why.
 
@@ -97,11 +97,10 @@ just selfcheck  # needs nats-server on localhost:4222
 
 ## Roadmap
 
-1. NATS: a checked model of the connection states
-2. A TLS transport in a package of its own
-3. MQTT 3.1.1 and 5
-4. AMQP 0-9-1
-5. Kafka
+1. A TLS transport in a package of its own
+2. MQTT 3.1.1 and 5
+3. AMQP 0-9-1
+4. Kafka
 
 Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
 

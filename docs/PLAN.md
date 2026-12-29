@@ -10,9 +10,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 4. **Request/reply.** One inbox subscription for all requests, an unguessable inbox per connection, `.NoResponders` from a 503 status.
 5. **Resilience.** `run` is a loop over sessions, one per connection: `came_up` subscribes again, `went_down` clears what belonged to the old one. Back-off, server list and heartbeat are pure and live in core. `flush`, `drain`, lame duck and keep-alive share one ping counter.
 6. **Simulation.** Grew along with 2 to 5 (`just sim`). The fake server misbehaves on cue: see `QUIT`, `HUSH` and `DUCK`.
+7. **Model.** `nats/link.blood` holds the client's bookkeeping, pure, and `link_model_tests.blood` runs that same code through every order of events on a small network: flushes and drains tell the truth, a move loses nothing, nobody waits for ever. Not modelled: locks, the bell that wakes the writer, sockets.
 
 ## Next
 
-7. **Model.** Connected, Reconnecting, Draining and Stopped in `verify.spec`, with the ping counter: every `flush` ends, and none succeeds across a break.
-
-Then a TLS transport as its own package, so that only its users grant `.Fs`. `Transport.upgrade_tls` is its hook.
+A TLS transport as its own package, so that only its users grant `.Fs`. `Transport.upgrade_tls` is its hook.

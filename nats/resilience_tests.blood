@@ -467,6 +467,36 @@ test "sim: leaves a server that is shutting down without losing anything" {
     }
 }
 
+test "sim: the last thing a server hears before the move is an end to the subscriptions" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        let g = fake_open_at(4223)?
+        defer fake_close(move g)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let other = fork { serve(g, Script {}) }
+            defer std.tasks.Task.cancel(move other)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish(DUCK, b"")?
+                assert returned(c, 1)
+                c.publish("a", b"x")?
+                assert s.next_within(HALF)? is .Some(_)
+            }
+        }
+        let ops = heard(f)
+        assert ops[ops.len() - 2] == .Unsubscribe { sid: 1, after: .None }
+        assert ops[ops.len() - 1] == .Ping
+    }
+}
+
 test "sim: stays when it may not use servers it was told about" {
     provide { Sim } {
         let f = fake_open()?

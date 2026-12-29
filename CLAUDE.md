@@ -32,6 +32,9 @@ Message-broker clients for the Blood language: one repository, one package per p
 - A closure as the last expression of a `loop` in a function that returns a value is refused as a type mismatch. Bind it: `let _ = m.with { .. }`.
 - Core NATS ignores a second `SUB` with a known number, checked on 2.10.22. Subscribing again relies on it.
 - Every dependency of core that needs a capability costs each user a `Grant` line. Recheck the README's install steps from an outside project after adding one.
+- `mut` methods on a `priv struct` can't be called from other files of the namespace. Leave `priv` off and say in a comment that it is internal.
+- `verify` liveness doesn't assume that the environment may stop: without an always-enabled `Idle` action, an unused budget counts as something that must still happen, and stuck states pass.
+- Change `link.blood` and its model together, then plant a mistake and see the model catch it.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 
 ## Where things stand
