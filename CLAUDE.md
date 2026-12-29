@@ -36,6 +36,9 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - A channel closes when its last `Sink` is released. If sinks come and go, keep one of your own (`keeper` in `nats/jetstream.blood`).
 - JetStream doesn't answer pulls for a consumer that it doesn't know: silence. Ask for the consumer's info to find out.
 - "Wrong last sequence" after a repetition doesn't prove that the first copy wasn't stored: a server forgets the ids of messages that were replaced when it restarts. `settle_stored` in `nats/jetstream.blood` says `.Conn(.Closed)` then.
+- In a cluster a request can get lost while our own connection stays up, because the server behind it died. Never take "no reconnect" for "it arrived", and never count silence in a variable that starts anew with each call: callers may poll with short limits.
+- nats-server 2.10 loses confirmed writes of a cluster when leaders are killed. Check clusters on a newer one before you look for the fault here, and ask each copy with `DIRECT.GET` to see whether they differ.
+- An election in NATS takes 4 to 9 seconds, so a limit of 10 in a cluster check still gives some timeouts.
 - A server doesn't always tell a pull that its stream was deleted (seen on 2.10.22 and 2.15.4). Then only the missing heartbeats show it.
 - `std.test.assert_eq_str` takes a label first, then the two texts.
 - A filter with wildcards must not go into the subject of `CONSUMER.CREATE`; the body is enough.

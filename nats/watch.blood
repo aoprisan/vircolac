@@ -47,6 +47,8 @@ pub struct Watch {
     priv era: u64
     /// This consumer is of no use any more.
     priv stale: bool
+    /// How long nothing has come, also over several calls with a short limit.
+    priv quiet: u64
     /// How many entries are missing until `Ready`.
     priv left: u64
     priv ready: bool
@@ -62,7 +64,7 @@ pub fn Bucket.watch(b: Bucket, c: Client, filter: str, options: WatchOptions) ->
     let flow = new_flow(b.js, c, b.stream(), name, FlowOptions { ahead: 256, heartbeat: options.heartbeat })?
     // At once, or what is replaced before the first `next` would never come.
     refill(flow, c) ?? ()
-    Watch { bucket: b.clone(), filter: filter.clone(), options, flow, place: 0, last, era, stale: false, left: if options.from is .Now { 0 } else { left }, ready: false }
+    Watch { bucket: b.clone(), filter: filter.clone(), options, flow, place: 0, last, era, stale: false, quiet: 0, left: if options.from is .Now { 0 } else { left }, ready: false }
 }
 
 /// The next change, waiting for one. `.None` once the client has stopped, or when the calling task
@@ -76,7 +78,7 @@ pub fn Watch.next_within(mut w: Watch, c: Client, limit: std.time.Duration) -> O
 
 pub fn Client.end_watch(c: Client, move w: Watch) {
     drop_consumer(w.bucket, c, w.flow.consumer)
-    let Watch { flow, bucket: _, filter: _, options: _, place: _, last: _, era: _, stale: _, left: _, ready: _ } = move w
+    let Watch { flow, bucket: _, filter: _, options: _, place: _, last: _, era: _, stale: _, quiet: _, left: _, ready: _ } = move w
     let Flow { sub, pull, js: _, stream: _, consumer: _, heartbeat: _, inbox: _ } = move flow
     c.unsubscribe(move sub)
     let _ = std.sync.Mutex.into_inner(move pull)
@@ -120,11 +122,11 @@ fn Watch.renew(mut w: Watch, c: Client) needs { std.tasks.Tasks } fails { Error 
     w.left = left
     w.era = era
     w.stale = false
+    w.quiet = 0
 }
 
 fn Watch.wait(mut w: Watch, c: Client, limit: Option<u64>) -> Option<Change> needs { std.tasks.Tasks } fails { Error } {
     let slice = std.num.min(w.flow.heartbeat / 4, LOOK * 5)
-    let quiet: u64 = 0
     let waited: u64 = 0
     loop {
         if w.stale || c.reconnects() != w.era {
@@ -138,7 +140,6 @@ fn Watch.wait(mut w: Watch, c: Client, limit: Option<u64>) -> Option<Change> nee
                 if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
                 continue
             }
-            quiet = 0
         }
         if (try refill(w.flow, c)) is .Err(e) {
             if c.stopped() is .Some(_) { return .None }
@@ -152,16 +153,16 @@ fn Watch.wait(mut w: Watch, c: Client, limit: Option<u64>) -> Option<Change> nee
         let got = try w.flow.sub.next_within(std.time.Duration { ns: step.to_i64() })
         if got is .Ok(.None) { return .None }
         if got is .Ok(.Some(m)) {
-            quiet = 0
+            w.quiet = 0
             let found = if m.status is .Some(status) { w.heed(m, status.to_u64())? } else { w.accept(m)? }
             if found is .Some(e) { return .Some(.Entry(e.clone())) }
             if w.stale && (try std.tasks.sleep(LITTLE)) is .Err(_) { return .None }
             continue
         }
         waited += step
-        quiet += step
+        w.quiet += step
         // No sign of life: whatever was on its way is lost.
-        if quiet >= w.flow.heartbeat * 2 { w.stale = true }
+        if w.quiet >= w.flow.heartbeat * 2 { w.stale = true }
         if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
     }
 }

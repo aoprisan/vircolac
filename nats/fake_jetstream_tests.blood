@@ -27,6 +27,8 @@ priv struct FakePull {
 struct FakeStream {
     /// Stores this many messages without saying so.
     swallow: u64 = 0
+    /// Says this many times that a message it has is still being stored, in the old and the new way.
+    slow: u64 = 0
     /// Stores one message, then hangs up instead of answering.
     cut: bool = false
     /// There is no stream for this many publishes.
@@ -136,6 +138,10 @@ fn FakeStream.take(mut j: FakeStream, subject: str, reply: Option<str>, headers:
     if !double {
         j.kept.push(Kept { id, subject: subject.clone(), headers: headers.clone(), payload: payload.clone(), attempt: 0, out: false, done: false })
         at = j.kept.len()
+    }
+    if double && j.slow > 0 {
+        j.slow -= 1
+        return ([text_answer(to, if j.slow % 2 == 0 { "{\"stream\":\"KEEP\", \"seq\":0,\"duplicate\": true}" } else { "{\"error\":{\"code\":409,\"err_code\":10158,\"description\":\"duplicate message id is in process\"},\"stream\":\"KEEP\",\"seq\":0}" })], false)
     }
     if j.cut {
         j.cut = false

@@ -44,7 +44,7 @@ test "reads errors and answers to publishes" {
     assert read_stored(b"{\"stream\":\"T1\", \"seq\":1}")? == Stored { stream: "T1", sequence: 1, duplicate: false }
     assert read_stored(b"{\"stream\":\"T1\", \"seq\":1,\"duplicate\": true}")?.duplicate
     assert (try read_stored(b"{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence: 3\"},\"stream\":\"T1\",\"seq\":0}")) == .Err(.Api { code: 400, err_code: 10071, reason: "wrong last sequence: 3" })
-    for bad in ["", "+OK", "[]", "{}", "{\"stream\":\"T1\"}", "{\"seq\":3}", "{\"stream\":\"T1\",\"seq\":-1}"] { assert (try read_stored(std.bytes.of_str(bad))) == .Err(.BadReply) }
+    for bad in ["", "+OK", "[]", "{}", "{\"stream\":\"T1\"}", "{\"seq\":3}", "{\"stream\":\"T1\",\"seq\":-1}", "{\"stream\":\"T1\",\"seq\":0}"] { assert (try read_stored(std.bytes.of_str(bad))) == .Err(.BadReply) }
 }
 
 priv fn delivered(reply: str) -> Result<Delivery, Error> { try read_delivery(Message { subject: "a", reply: .Some(reply.clone()), headers: Headers.new(), status: .None, payload: [] }) }
@@ -159,6 +159,35 @@ test "sim: a publish survives a break and is stored once" {
     }
 }
 
+test "sim: a publish waits while a cluster is still storing the first copy" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            f.js.with { mut j =>
+                j.cut = true
+                j.slow = 2
+            }
+            assert within(9000).publish(c, "keep.a", b"a")? == Stored { stream: "KEEP", sequence: 1, duplicate: true }
+            f.js.with { mut j =>
+                assert j.publishes == 4 && j.clock < 1000
+                j.cut = true
+                j.slow = 99
+            }
+            // Nobody knows how that ends.
+            assert (try within(300).publish(c, "keep.b", b"b")) == .Err(.Conn(.Timeout))
+        }?
+    }
+}
+
+test "sim: a publish is repeated more than once if it has the time" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            f.js.with { mut j => j.swallow = 2 }
+            assert within(900).publish(c, "keep.a", b"a")?.duplicate
+            f.js.with { mut j => assert j.kept.len() == 1 && j.publishes == 3 }
+        }?
+    }
+}
+
 test "sim: a publish whose answer got lost is repeated once" {
     provide { Sim } {
         with_js<Error>(Options {}) { c, f =>
@@ -265,6 +294,48 @@ test "sim: silence means that a pull got lost, or that the consumer is gone" {
             assert (try flow.next_within(c, HALF)) is .Err(.Api { err_code: 10014, .. })
         }?
     }
+}
+
+/// Asks again and again with a short limit, until something comes.
+priv fn nibble(f: Flow, c: Client) -> Option<Delivery> needs { std.tasks.Tasks } fails { Error } {
+    for _i in 0u64..20 {
+        match (try f.next_within(c, std.time.millis(20))) {
+            .Ok(found) => return found.clone(),
+            .Err(.Conn(.Timeout)) => {}
+            .Err(e) => fail e.clone(),
+        }
+    }
+    .None
+}
+
+test "sim: a flow notices silence, however short the limit of each call is" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let js = within(100)
+            f.js.with { mut j => j.deaf = 1 }
+            let flow = js.flow(c, "KEEP", "w", FlowOptions {})?
+            defer c.end_flow(move flow)
+            flow.heartbeat = 40_000_000
+            fill(js, c, 0, 1)?
+            assert nibble(flow, c)? is .Some(d) && d.sequence == 1
+            f.js.with { mut j =>
+                j.gone = true
+                j.pulls = []
+            }
+            assert (try nibble(flow, c)) is .Err(.Api { err_code: 10014, .. })
+        }?
+    }
+}
+
+test "several readers of a flow don't add up their waiting" {
+    let p = Pull.new(10, 0)
+    assert p.ask(0) == .Some((1, 10))
+    for _i in 0u64..5 { assert !p.silence(0, 40, 100) }
+    assert !p.silence(0, 80, 100) && p.ask(0) is .None
+    // Somebody heard something meanwhile.
+    p.message()
+    assert !p.silence(0, 200, 100) && p.quiet == 0
+    assert p.silence(1, 100, 100) && p.quiet == 0 && p.ask(0) == .Some((2, 10))
 }
 
 test "sim: what nobody has read goes back when a flow ends" {

@@ -16,6 +16,9 @@ struct Pull {
     priv floor: u64
     /// Goes up with everything that arrives.
     priv heard: u64
+    /// How long readers have waited since then. Kept here, because a reader with a short limit
+    /// comes back again and again.
+    priv quiet: u64
     /// The connection the pulls were sent on. The server forgets them with it.
     priv era: u64
     /// The server refused, so somebody waits a little before the next pull.
@@ -34,7 +37,7 @@ priv enum Notice {
     Hopeless
 }
 
-fn Pull.new(ahead: u64, era: u64) -> Pull { Pull { ahead: std.num.max(ahead, 1), coming: 0, last: 0, floor: 1, heard: 0, era, resting: false } }
+fn Pull.new(ahead: u64, era: u64) -> Pull { Pull { ahead: std.num.max(ahead, 1), coming: 0, last: 0, floor: 1, heard: 0, quiet: 0, era, resting: false } }
 
 /// The number and size of the next pull, if it is time for one. Not for every single message: at
 /// half of what is wanted.
@@ -52,18 +55,32 @@ fn Pull.ask(mut p: Pull, era: u64) -> Option<(u64, u64)> {
 
 /// Nothing that was asked for will come. If it still does, that only makes a few too many.
 fn Pull.forget(mut p: Pull) {
+    p.quiet = 0
     p.coming = 0
     p.floor = p.last + 1
 }
 
+/// A reader has waited in vain. `heard` and `quiet` are what it knew before and how long it has been
+/// quiet since, as far as this reader can tell. Several can wait at once, so the times don't add up.
+/// Returns whether that is too long. Then nothing that was asked for counts any more.
+fn Pull.silence(mut p: Pull, heard: u64, quiet: u64, most: u64) -> bool {
+    if heard != p.heard { return false }
+    p.quiet = std.num.max(p.quiet, quiet)
+    if p.quiet < most { return false }
+    p.forget()
+    true
+}
+
 fn Pull.message(mut p: Pull) {
     p.heard += 1
+    p.quiet = 0
     if p.coming > 0 { p.coming -= 1 }
 }
 
 /// `left` is how many messages of the pull won't come any more, if the server says so.
 fn Pull.notice(mut p: Pull, number: u64, status: u64, reason: str, left: Option<u64>) -> Notice {
     p.heard += 1
+    p.quiet = 0
     if status == 100 { return .Fine }
     let hopeless = status == 400 || status == 409 && (reason.starts_with("Consumer ") || reason.starts_with("Exceeded MaxRequest"))
     if hopeless { return .Hopeless }

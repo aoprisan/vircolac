@@ -335,10 +335,18 @@ priv fn read_consumer(v: std.json.Value) -> ConsumerInfo fails { Error } {
     }
 }
 
+/// A cluster is still storing an earlier copy of the message.
+const IN_PROCESS: u64 = 10158
+
 priv fn read_stored(raw: [u8]) -> Stored fails { Error } {
     let v = read_reply(raw)?
     let found = Stored { stream: text(v, "stream"), sequence: num(v, "seq"), duplicate: (v.get("duplicate") ?? .Null).as_bool() ?? false }
-    if found.stream.is_empty() || found.sequence == 0 { fail .BadReply }
+    if found.stream.is_empty() { fail .BadReply }
+    if found.sequence == 0 {
+        // How servers before 2.11 say it. Newer ones send the error.
+        if found.duplicate { fail .Api { code: 409, err_code: IN_PROCESS, reason: "duplicate message id is in process" } }
+        fail .BadReply
+    }
     found
 }
 

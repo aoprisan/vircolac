@@ -101,6 +101,8 @@ while orders.next(client)? is .Some(order) {
 - **Messages can come more than once**: when an acknowledgement is lost, or takes longer than the consumer's `ack_wait`. `ack_confirmed` waits until the server has it. `retry` gives a message back, `working` asks for more time, and `reject` means never again.
 - Streams and consumers are created, changed, listed and deleted with the same `js`. Settings without a field of their own are in `other`, under the server's names, and survive a change.
 - Only consumers that are asked for messages (pull) are supported, not those that push.
+- **In a cluster**, set `replicas: 3`, and `JetStream { limit: std.time.seconds(15) }` or more. When a server dies, NATS can need ten seconds to choose a new leader, and calls fail until then, with `.Conn(.Timeout)` or `.Api` and code 503. Flows and watches go on by themselves.
+- **Don't run a cluster on NATS 2.10 if you can't afford to lose data.** When we killed servers of version 2.10.22 and 2.10.29 under load, a stream with three copies at times went back to an older state and lost writes it had confirmed, and its copies then differed. We didn't see that with 2.15.4.
 - If somebody else was faster (`Error.is_conflict`), nothing was stored. If the connection broke meanwhile and that can't be told for sure, the error is `.Conn(.Closed)` instead.
 
 ### Key-value store
@@ -410,7 +412,7 @@ just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STR
 
 ## Roadmap
 
-Next may be a check of JetStream on a cluster. Not planned for now: object stores, push consumers, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
+Not planned for now: object stores, push consumers, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
 
 ## Licence
 

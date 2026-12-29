@@ -13,7 +13,8 @@ namespace vircolac.nats
 pub struct JetStream {
     /// For a JetStream behind a leaf node or in another domain.
     pub domain: Option<str> = .None
-    /// For each call. Publishing repeats within it.
+    /// For each call. Publishing repeats within it. When a server of a cluster dies, the others can
+    /// take ten seconds to agree on a new leader, so give it 15 there to ride that out.
     pub limit: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
 }
 
@@ -161,7 +162,7 @@ pub fn JetStream.publish_with(js: JetStream, c: Client, message: NewMessage) -> 
 ///
 /// They are usually stored in this order, but not if some had to be sent again.
 pub fn JetStream.publish_all(js: JetStream, c: Client, messages: Vec<NewMessage>) -> Vec<Result<Stored, Error>> needs { std.tasks.Tasks } {
-    let work = std.sync.Mutex.new(Posting { fates: Vec.filled(messages.len(), .None), unheard: Vec.filled(messages.len(), 0), tokens: Map.new(), nobody: [], error: .None })
+    let work = std.sync.Mutex.new(Posting { fates: Vec.filled(messages.len(), .None), unheard: Vec.filled(messages.len(), 0), tokens: Map.new(), nobody: [], again: [], error: .None })
     // Room for repetitions. An answer that finds none only leads to another one.
     let inbox: std.sync.Channel<Message> = std.sync.Channel.new(std.num.min(messages.len(), WINDOW) * 2 + 8)
     // A channel closes with its last sink, and at times no request is open.
@@ -178,7 +179,7 @@ pub fn JetStream.publish_all(js: JetStream, c: Client, messages: Vec<NewMessage>
         std.tasks.Timeout { .. } => .Some(.Conn(.Timeout))
         e => .Some(e)
     }
-    let Posting { fates, unheard, tokens, nobody, error: _ } = std.sync.Mutex.into_inner(move work)
+    let Posting { fates, unheard, tokens, nobody, again: _, error: _ } = std.sync.Mutex.into_inner(move work)
     for token in tokens.keys() { close_request(c, token) }
     std.sync.Sink.release(move keeper)
     std.sync.Channel.release(move inbox)
@@ -202,6 +203,8 @@ priv struct Posting {
     tokens: Map<u64, u64>
     /// Those where the server said that no stream wants them. That can also mean that it is just starting.
     nobody: Vec<u64>
+    /// Those that the server is still storing.
+    again: Vec<u64>
     error: Option<Error>
 }
 
@@ -218,6 +221,7 @@ priv fn publish_loop(
     let open: u64 = 0
     let era = c.reconnects()
     let quiet: u64 = 0
+    let patience = std.num.max(std.num.max(limit.ns, 0).to_u64() / 8, LOOK * 4)
     while left > 0 {
         while next < messages.len() && open < WINDOW {
             open += 1
@@ -236,15 +240,18 @@ priv fn publish_loop(
             .Err(.Timeout) => {
                 if c.stopped() is .Some(e) { fail e.clone() }
                 quiet += LOOK
-                // What was on its way is lost with a connection. Without a break an answer can
-                // still get lost while a cluster changes its mind, so ask once more at half time.
+                // What was on its way is lost with a connection. In a cluster it can also get lost
+                // without a break, when another server dies. So ask again, but less and less often.
                 let now = c.reconnects()
-                let half = std.num.max(limit.ns, 0).to_u64() / 2
-                let all = now != era || quiet >= half && quiet < half + LOOK
+                let all = now != era || quiet >= patience
                 era = now
+                if all {
+                    quiet = 0
+                    patience *= 2
+                }
                 let again = work.with { mut w =>
                     let list: Vec<u64> = []
-                    for i in 0..next { if w.fates[i] is .None && (all || w.nobody.contains(i)) { list.push(i) } }
+                    for i in 0..next { if w.fates[i] is .None && (all || w.nobody.contains(i) || w.again.contains(i)) { list.push(i) } }
                     list
                 }
                 for i in again { let _ = submit(c, messages[i], first, i, inbox, work)? }
@@ -290,6 +297,12 @@ priv fn settle_stored(c: Client, m: Message, work: std.sync.Mutex<Posting>) -> b
             return false
         }
         let fate = try read_stored(m.payload)
+        if fate is .Err(.Api { err_code: IN_PROCESS, .. }) {
+            // Nothing is decided yet, so ask again. The earlier copy may still fail.
+            w.unheard[i] += 1
+            if !w.again.contains(i) { w.again.push(i) }
+            return false
+        }
         // Another copy was never answered. Maybe that one was stored, and the server has forgotten
         // its id because somebody replaced the message since. So this refusal proves nothing.
         if fate is .Err(e) && e.is_conflict() && w.unheard[i] > 0 { fate = .Err(.Conn(.Closed)) }

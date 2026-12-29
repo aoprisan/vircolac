@@ -250,6 +250,30 @@ test "sim: a watch doesn't trust silence, and sees that its bucket is gone" {
     }
 }
 
+test "sim: a watch notices silence, however short the limit of each call is" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let b = boxed(300)
+            let w = b.watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "ready"
+            w.flow.heartbeat = 40_000_000
+            c.flush(HALF)?
+            f.js.with { mut j =>
+                j.kv.lose = 1
+                j.kv.deaf = true
+            }
+            b.put(c, "a", b"1")?
+            f.js.with { mut j => j.kv.deaf = false }
+            let found: Option<Change> = .None
+            for _i in 0u64..20 {
+                if found is .None && (try w.next_within(c, std.time.millis(20))) is .Ok(x) { found = x.clone() }
+            }
+            assert found is .Some(.Entry(e)) && e.revision == 1
+        }?
+    }
+}
+
 test "sim: a watch starts over when a new bucket has taken the place of the old one" {
     provide { Sim } {
         with_js<Error>(QUICK) { c, f =>

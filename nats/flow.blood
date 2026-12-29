@@ -68,11 +68,10 @@ pub fn Flow.next_within(f: Flow, c: Client, limit: std.time.Duration) -> Option<
 
 priv fn wait(f: Flow, c: Client, limit: Option<u64>) -> Option<Delivery> needs { std.tasks.Tasks } fails { Error } {
     let slice = std.num.min(f.heartbeat / 4, LOOK * 5)
-    let quiet: u64 = 0
     let waited: u64 = 0
-    let heard = f.pull.with { mut p => p.heard }
     loop {
         refill(f, c)?
+        let (heard, quiet) = f.pull.with { mut p => (p.heard, p.quiet) }
         let step = if limit is .Some(l) { std.num.min(slice, std.num.max(l - std.num.min(waited, l), 1)) } else { slice }
         let got = try f.sub.next_within(std.time.Duration { ns: step.to_i64() })
         if got is .Ok(.None) { return .None }
@@ -82,17 +81,8 @@ priv fn wait(f: Flow, c: Client, limit: Option<u64>) -> Option<Delivery> needs {
             continue
         }
         waited += step
+        if f.pull.with({ mut p => p.silence(heard, quiet + step, f.heartbeat * 2) }) { still_there(f.js, c, f.stream, f.consumer)? }
         if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
-        quiet += step
-        let now = f.pull.with { mut p => p.heard }
-        // Another task may have heard something.
-        if now != heard { quiet = 0 }
-        heard = now
-        if quiet >= f.heartbeat * 2 {
-            quiet = 0
-            f.pull.with { mut p => p.forget() }
-            still_there(f.js, c, f.stream, f.consumer)?
-        }
     }
 }
 
