@@ -1,0 +1,11 @@
+/// TLS for any vircolac transport. A package of its own, because Blood's `tls` needs `.Fs` and
+/// only those who use TLS should have to grant that.
+Package {
+    name: "vircolac.tls"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "vircolac", caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

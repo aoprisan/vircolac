@@ -6,13 +6,14 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by `vircolac.nats` |
 | `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect |
+| `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by `vircolac.nats` |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
 The packages share plumbing, not an interface: each client keeps its protocol's own API.
 
 Blood is pre-alpha and so is this. It is pinned to Blood 0.0.25.
 
-> **No encryption yet.** `tls://` URLs, and servers that require TLS, are refused rather than downgraded. When a TLS transport arrives, it will use Blood's TLS and cryptography, which are unaudited: don't use encrypted connections in production.
+> **Not for production.** TLS here is Blood's own TLS and cryptography, which are unaudited.
 
 ## NATS quick start
 
@@ -70,6 +71,22 @@ The client connects to the next server and subscribes again, with random, growin
 - A server that stops answering is given up after about six minutes. `Options.keep_alive` makes that shorter.
 - `client.status()` tells whether it is connected, reconnecting or stopped, and why.
 
+### TLS
+
+Add the `vircolac.tls` package and put its layer on top of the plain one:
+
+```blood
+let roots = vircolac.tls.system_roots()?
+provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots) } { .. }
+```
+
+`examples/secure.blood` is a whole program. For servers with a private certificate authority, use `vircolac.tls.roots_from_pem(pem)`.
+
+- **Use `tls://` URLs.** Then the client never sends anything unencrypted, credentials included. With `nats://` it uses TLS only if the server's first, unencrypted message asks for it, and somebody on the way can change that message.
+- The certificate has to come from a trusted authority and carry the host name of the URL. There is no way to skip that. Servers the cluster announces by address have to carry the name of the server that announced them.
+- Without the layer, `tls://` URLs and servers that require TLS are refused, never downgraded.
+- TLS 1.3 only. Not supported: client certificates, and servers set to `handshake_first`.
+
 ## Adding it to a project
 
 Core uses Blood's own `schedule` package, which needs the clock. Allow that in your `package.blood`:
@@ -85,6 +102,12 @@ blood pkg add github:aoprisan/vircolac@v0.1.0 --path core --name vircolac --caps
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
 ```
 
+For TLS, also:
+
+```sh
+blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
+```
+
 `v0.1.0` isn't tagged yet. Until it is, put a full commit SHA after the `@`.
 
 ## Working on it
@@ -97,10 +120,9 @@ just selfcheck  # needs nats-server on localhost:4222
 
 ## Roadmap
 
-1. A TLS transport in a package of its own
-2. MQTT 3.1.1 and 5
-3. AMQP 0-9-1
-4. Kafka
+1. MQTT 3.1.1 and 5
+2. AMQP 0-9-1
+3. Kafka
 
 Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
 

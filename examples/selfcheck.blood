@@ -1,4 +1,5 @@
-/// Manual: selfcheck [URL]. Checks the client against a real server and prints what it measured.
+/// Manual: selfcheck [URL [CA.pem]]. Checks the client against a real server and prints what it
+/// measured. With a file of certificate authorities, connections may use TLS.
 namespace vircolac.examples.selfcheck
 
 const COUNT: u64 = 100_000
@@ -115,11 +116,23 @@ priv fn drain(s: vircolac.nats.Subscription) -> u64 {
     n
 }
 
+/// The same check over TLS.
+priv fn run_secure(url: str, ca_file: str) needs { std.sys.Fs, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let pem = std.sys.Fs.read(ca_file) catch { e => fail .Conn(vircolac.ConnError.from_io(e, "read $ca_file")) }
+    let roots = vircolac.tls.roots_from_pem(pem) catch { e => fail .Conn(e) }
+    provide { vircolac.tls.Tls(roots) } { run(url)? }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
         let args = std.os.args()
         try {
-            run(if args.is_empty() { "nats://127.0.0.1:4222" } else { args[0].clone() })?
+            let url = if args.is_empty() { "nats://127.0.0.1:4222" } else { args[0].clone() }
+            if args.len() > 1 {
+                run_secure(url, args[1])?
+            } else {
+                run(url)?
+            }
             0
         } catch {
             e => {

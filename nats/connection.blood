@@ -75,9 +75,11 @@ priv fn shake_hands(
     }
     let tls = to.tls || info.tls_required
     if tls {
+        // Say so before the server takes our handshake for bad NATS commands.
+        if !info.tls_required && !info.tls_available { fail .Conn(.TlsUnavailable) }
         // Plain bytes that arrived after INFO would be read as if TLS had protected them.
         if frames.pending() > 0 { fail .Protocol(.BadLine) }
-        vircolac.Transport.upgrade_tls(fd, to.host) catch { e => fail .Conn(e) }
+        vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) }
     }
     let out = std.bytes.Bytes.new()
     write_connect(mut out, Hello { name: options.name.clone(), auth: auth.clone(), echo: options.echo, tls })

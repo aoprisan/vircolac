@@ -1,0 +1,338 @@
+/// A TLS server on the simulated network. Its certificates are made on the spot.
+namespace vircolac.tls
+
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Dns.Memory,
+    std.sys.Random.Fixed,
+    std.tasks.Tasks.Deterministic,
+    std.tasks.SimClock,
+    vircolac.Transport.Tcp,
+}
+
+const CA_KEY: [u8; 32] = [7; 32]
+const LEAF_KEY: [u8; 32] = [9; 32]
+
+/// Years around the simulated clock, which starts at 1970.
+priv fn years(from: i64, to: i64) -> tls.CertValidity {
+    let year: i64 = 31_536_000_000_000_000
+    tls.CertValidity { not_before: std.time.Timestamp { ns: from * year }, not_after: std.time.Timestamp { ns: to * year } }
+}
+
+priv fn authority() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "Test CA", key: CA_KEY, serial: [1; 16], validity: years(0, 9) })?
+}
+
+priv fn trusted() -> tls.TrustStore fails { tls.CertWriteError, vircolac.ConnError } { roots_from_pem(tls.cert_pem(authority()?))? }
+
+/// What the fake server does once the handshake is over.
+@derive(Copy, Eq)
+priv enum Act { Echo, Goodbye, Garble, CutRecord, PlainText, NewKeys }
+
+/// The fake server: its certificate's name and years, and how it behaves.
+priv struct Script {
+    name: str = "broker.test"
+    from: i64 = 0
+    to: i64 = 9
+    act: Act = .Echo
+}
+
+priv fn certificate(script: Script) -> tls.ServerConfig fails { tls.CertWriteError, tls.ServerConfigError } {
+    let leaf = tls.cert_leaf_p256(script.name, years(script.from, script.to), authority()?, CA_KEY, LEAF_KEY, [2; 16])?
+    tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [leaf], key: tls.ServerKey.p256(LEAF_KEY)? }]
+        fallback: .Some(0)
+    }
+}
+
+/// Serves one connection.
+priv fn serve(
+    listener: std.os.Fd,
+    script: Script,
+) needs { std.sys.Net, std.tasks.Tasks } fails { tls.CertWriteError, tls.ServerConfigError } {
+    let act = script.act
+    let config = certificate(script)?
+    let server = tls.TlsServer.from_config(move config)?
+    let fd = loop {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(found) => break found,
+            .Err(_) => {}
+        }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) {
+            tls.TlsServer.close(move server)
+            return
+        }
+    }
+    if act == .PlainText {
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("-ERR 'what is this?'\r\n"))
+        std.sys.Net.close_quiet(move fd)
+        tls.TlsServer.close(move server)
+        return
+    }
+    let hs = server.handshake([3; 32])
+    tls.TlsServer.close(move server)
+    let rx = std.bytes.Bytes.new()
+    let session = loop {
+        let tx = std.bytes.Bytes.new()
+        let stepped = try tls.ServerHandshake.step(move hs, mut rx, mut tx)
+        let _ = try std.sys.Net.send(fd, tx)
+        match move stepped {
+            .Ok(.Established { session, .. }) => break session,
+            .Ok(.NeedMore { hs: next }) => {
+                if !more(fd, mut rx) {
+                    tls.ServerHandshake.abort(move next)
+                    std.sys.Net.close_quiet(move fd)
+                    return
+                }
+                hs = next
+            }
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+        }
+    }
+    let alive = true
+    while alive {
+        let plain = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        match (try session.open(mut rx, mut plain, mut tx)) {
+            .Ok(.NeedMore) => alive = more(fd, mut rx),
+            .Ok(.PeerClosed) | .Err(_) => alive = false,
+            .Ok(_) => {
+                if plain.len() == 0 { continue }
+                // Leave room for the key update.
+                let out = std.bytes.Bytes.with_capacity(tls.sealed_len(plain.len()) + 100)
+                if act == .NewKeys { let _ = session.update_keys(.Requested, mut out) }
+                let _ = session.seal(plain, mut out)
+                if act == .Echo || act == .NewKeys { let _ = try std.sys.Net.send(fd, out) }
+                if act == .Garble {
+                    let bad = std.bytes.Bytes.into_vec(move out)
+                    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
+                    let _ = try std.sys.Net.send(fd, bad)
+                } else {
+                    if act == .CutRecord {
+                        let _ = try std.sys.Net.send(fd, out.view_range(0, out.len() - 3))
+                        break
+                    }
+                    if act == .Goodbye {
+                        let bye = std.bytes.Bytes.new()
+                        let _ = try std.sys.Net.send(fd, out)
+                        tls.Session.close_notify(move session, mut bye)
+                        let _ = try std.sys.Net.send(fd, bye)
+                        std.sys.Net.close_quiet(move fd)
+                        return
+                    }
+                }
+            }
+        }
+    }
+    tls.Session.abort(move session)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn more(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        match (try std.sys.Net.recv_upto(fd, mut rx, 65_536)) {
+            .Ok(n) => return n > 0,
+            .Err(e) => if e.kind != .WouldBlock { return false },
+        }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return false }
+    }
+}
+
+/// Asks a fake server for an echo of `text`, expecting it to be `host`.
+priv fn ask(script: Script, host: str, text: str) -> Result<str, vircolac.ConnError> needs { vircolac.Transport, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(4222), std.sys.ListenOptions {})?
+    let got = scope {
+        let server = fork { let _served: Option<()> = try serve(listener, script) }
+        let r = try talk(host, text)
+        std.tasks.Task.cancel(move server)
+        r
+    }
+    std.sys.Net.close_quiet(move listener)
+    got
+}
+
+/// Connects, upgrades, sends `text` and reads until as much has come back.
+priv fn talk(host: str, text: str) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    let to = vircolac.Endpoint { host: "127.0.0.1", port: 4222, tls: true, userinfo: "" }
+    let fd = vircolac.Transport.connect(to, std.time.seconds(1))?
+    let r = try talk_on(fd, host, text)
+    vircolac.Transport.close(move fd)
+    r?
+}
+
+priv fn talk_on(fd: std.os.Fd, host: str, text: str) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    vircolac.Transport.upgrade_tls(fd, host)?
+    send_and_read(fd, text)?
+}
+
+/// Writes and reads in two tasks at once, as the clients do.
+priv fn send_and_read(fd: std.os.Fd, text: str) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    let read = scope {
+        let writer = fork { send_all(fd, out)? }
+        let read = try read_back(fd, text.len())
+        let wrote = std.tasks.Task.join(move writer)
+        if read is .Ok(_) && wrote is .Err(e) { Result<str, vircolac.ConnError>.Err(e.clone()) } else { read }
+    }
+    read?
+}
+
+priv fn read_back(fd: std.os.Fd, count: u64) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    let back = std.bytes.Bytes.new()
+    while back.len() < count { receive(fd, mut back)? }
+    std.bytes.Bytes.into_str_lossy(move back)
+}
+
+priv fn refusal(r: Result<str, vircolac.ConnError>) -> str {
+    if r is .Err(.TlsFailed { reason }) { reason.clone() } else { "$r" }
+}
+
+test "an upgraded connection carries bytes both ways" {
+    provide { Sim, Tls(trusted()?) } {
+        assert ask(Script {}, "broker.test", "hello")? == .Ok("hello")
+        // The next connection may get the same number and has to start afresh.
+        assert ask(Script {}, "broker.test", "again")? == .Ok("again")
+    }
+}
+
+test "more than one record, and more than one batch" {
+    provide { Sim, Tls(trusted()?) } {
+        let long = "0123456789abcdef".repeat(4_500)
+        assert ask(Script {}, "broker.test", long)? == .Ok(long.clone())
+    }
+}
+
+/// A socket that is full every other time, and takes little.
+priv layer Tight: vircolac.Transport needs { vircolac.Transport } {
+    let turn: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn write(fd: std.os.Fd, bytes: std.bytes.Bytes, at: u64) -> u64 fails { vircolac.ConnError } {
+        let full = turn.with { mut t =>
+            t = !t
+            !t
+        }
+        if full { return 0 }
+        let some = std.bytes.Bytes.new()
+        some.push_bytes(bytes.view_range(at, std.num.min(bytes.len(), at + 9_000)))
+        vircolac.Transport.write(fd, some, 0)?
+    }
+    ..
+}
+
+test "a full socket neither loses nor repeats anything" {
+    provide { Sim, Tight, Tls(trusted()?) } {
+        let long = "0123456789abcdef".repeat(4_500)
+        assert ask(Script {}, "broker.test", long)? == .Ok(long.clone())
+    }
+}
+
+test "the server may ask for new keys at any time" {
+    provide { Sim, Tls(trusted()?) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(4222), std.sys.ListenOptions {})?
+        let got = scope {
+            let server = fork { let _served: Option<()> = try serve(listener, Script { act: .NewKeys }) }
+            let r = try three_times()
+            std.tasks.Task.cancel(move server)
+            r
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert got == .Ok("onetwosix")
+    }
+}
+
+/// The second and third only come back if the server got its answer to each request for new keys.
+priv fn three_times() -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    let to = vircolac.Endpoint { host: "127.0.0.1", port: 4222, tls: true, userinfo: "" }
+    let fd = vircolac.Transport.connect(to, std.time.seconds(1))?
+    let a = try talk_on(fd, "broker.test", "one")
+    let b = try send_and_read(fd, "two")
+    let c = try send_and_read(fd, "six")
+    vircolac.Transport.close(move fd)
+    "${a?}${b?}${c?}"
+}
+
+test "a certificate for another name is refused" {
+    provide { Sim, Tls(trusted()?) } {
+        assert refusal(ask(Script {}, "other.test", "x")?) == "certificate refused: NameMismatch"
+        assert refusal(ask(Script {}, "no such name", "x")?).contains("not a name")
+    }
+}
+
+test "a certificate from the future is refused" {
+    provide { Sim, Tls(trusted()?) } {
+        assert refusal(ask(Script { from: 1 }, "broker.test", "x")?) == "certificate refused: NotYetValid"
+    }
+}
+
+test "an expired certificate is refused" {
+    provide { Sim, Tls(trusted()?) } {
+        assert refusal(ask(Script { from: -2, to: -1 }, "broker.test", "x")?) == "certificate refused: Expired"
+    }
+}
+
+test "an unknown authority is refused" {
+    provide { Sim, Tls(tls.TrustStore.new()) } {
+        assert refusal(ask(Script {}, "broker.test", "x")?) == "certificate refused: UnknownIssuer"
+    }
+}
+
+test "what isn't TLS fails, and so does a damaged record" {
+    provide { Sim, Tls(trusted()?) } {
+        assert ask(Script { act: .PlainText }, "broker.test", "x")? is .Err(.TlsFailed { .. })
+        assert refusal(ask(Script { act: .Garble }, "broker.test", "x")?).contains("BadRecordMac")
+    }
+}
+
+test "the end of the stream is an end, however it comes" {
+    provide { Sim, Tls(trusted()?) } {
+        assert ask(Script { act: .CutRecord }, "broker.test", "x")? == .Err(.Closed)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(4222), std.sys.ListenOptions {})?
+        let got = scope {
+            let server = fork { let _served: Option<()> = try serve(listener, Script { act: .Goodbye }) }
+            let r = try goodbye()
+            std.tasks.Task.cancel(move server)
+            r
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert got == .Ok("x")
+    }
+}
+
+/// Reads the echo and then the end.
+priv fn goodbye() -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    let to = vircolac.Endpoint { host: "127.0.0.1", port: 4222, tls: true, userinfo: "" }
+    let fd = vircolac.Transport.connect(to, std.time.seconds(1))?
+    let r = try talk_on(fd, "broker.test", "x")
+    let end = try read_back(fd, 1)
+    vircolac.Transport.close(move fd)
+    if end != .Err(.Closed) { return "no end: $end" }
+    r?
+}
+
+test "connections that aren't upgraded pass through" {
+    provide { Sim, Tls(trusted()?) } {
+        let (fd, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer)
+        defer vircolac.Transport.close(move fd)
+        let out = std.bytes.Bytes.new()
+        out.push_str("plain")
+        send_all(fd, out)?
+        let seen = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut seen, 100)?
+        assert seen.view_of() == out.view_of()
+        std.sys.Net.send(peer, out)?
+        assert read_back(fd, 5)? == "plain"
+    }
+}
+
+test "PEM text without a certificate is no trust store" {
+    assert (try roots_from_pem([])) is .Err(_)
+    assert (try roots_from_pem(std.bytes.of_str("not PEM"))) is .Err(_)
+}

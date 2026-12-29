@@ -13,8 +13,10 @@ pub enum ConnError {
     Timeout
     /// The calling task was cancelled while it waited.
     Cancelled
-    /// TLS was asked for, but the provided transport has none.
+    /// TLS was asked for, but the server doesn't offer it or the provided transport has none.
     TlsUnavailable
+    /// The TLS handshake or a later record was refused, for example because of the certificate.
+    TlsFailed { reason: str }
     /// The operating system reported a failure during `op`.
     Io { op: str, reason: str }
 }

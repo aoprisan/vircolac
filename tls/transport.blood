@@ -1,0 +1,262 @@
+/// TLS 1.3 on top of a plain transport.
+///
+/// Blood's TLS and cryptography are unaudited: don't rely on this in production.
+namespace vircolac.tls
+
+/// The certificate authorities this machine trusts.
+pub fn system_roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { vircolac.ConnError } {
+    tls.TrustStore.system() catch { e => fail failed(e) }
+}
+
+/// Only the certificate authorities in this PEM text, for servers with a private one.
+pub fn roots_from_pem(pem: [u8]) -> tls.TrustStore fails { vircolac.ConnError } {
+    let roots = tls.TrustStore.from_pem(pem) catch { e => fail failed(e) }
+    if roots.len() == 0 { fail .TlsFailed { reason: "no usable certificate in the PEM text" } }
+    roots
+}
+
+/// Adds `upgrade_tls` to the transport below it. Connections that aren't upgraded pass through.
+///
+/// ```
+/// let roots = vircolac.tls.system_roots()?
+/// provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots) } { .. }
+/// ```
+///
+/// The server has to prove its name with a certificate from `roots`; there is no way to skip that.
+/// Client certificates aren't supported, as Blood's `tls` has none.
+pub layer Tls(roots: tls.TrustStore): vircolac.Transport needs { vircolac.Transport, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new([])
+    defer end_lines(move lines)
+
+    fn connect(to: vircolac.Endpoint, timeout: std.time.Duration) -> std.os.Fd fails { vircolac.ConnError } {
+        vircolac.Transport.connect(to, timeout)?
+    }
+
+    fn upgrade_tls(fd: std.os.Fd, host: str) fails { vircolac.ConnError } {
+        let done = shake_hands(fd, host, roots)?
+        lines.with { mut all => all.push(Line { fd: number(fd), state: std.sync.Shared.new_mutex(move done) }) }
+    }
+
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> vircolac.Read fails { vircolac.ConnError } {
+        match move find(lines, fd) {
+            .Some(line) => {
+                defer end_line(move line)
+                read_line(fd, line, mut into, max)?
+            }
+            .None => vircolac.Transport.read(fd, mut into, max)?,
+        }
+    }
+
+    fn write(fd: std.os.Fd, bytes: std.bytes.Bytes, at: u64) -> u64 fails { vircolac.ConnError } {
+        match move find(lines, fd) {
+            .Some(line) => {
+                defer end_line(move line)
+                write_line(fd, line, bytes, at)?
+            }
+            .None => vircolac.Transport.write(fd, bytes, at)?,
+        }
+    }
+
+    /// Sends no `close_notify`: with a peer that has stopped reading, that could block for ever.
+    /// Protocols on top have to notice a missing end themselves, as NATS does.
+    fn close(move fd: std.os.Fd) {
+        forget(lines, fd)
+        vircolac.Transport.close(move fd)
+    }
+}
+
+/// Bytes sealed at a time.
+const CHUNK: u64 = 65_536
+
+/// One upgraded connection. One task may read while another writes; two readers may not.
+priv linear struct Secured {
+    session: tls.Session
+    /// Received and not yet opened.
+    rx: std.bytes.Bytes
+    /// What the session itself has to say, such as a key update. It goes out with the next write.
+    replies: std.bytes.Bytes
+    /// Sealed, but the socket was full.
+    unsent: std.bytes.Bytes
+    /// How many plain bytes `unsent` and the batch before it stand for.
+    owed: u64
+}
+
+priv linear struct Line {
+    fd: i32
+    state: std.sync.Shared<std.sync.Mutex<Secured>>
+}
+
+priv fn number(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }
+
+priv fn find(lines: std.sync.Mutex<Vec<Line>>, fd: std.os.Fd) -> Option<Line> {
+    let wanted = number(fd)
+    lines.with { mut all =>
+        for l in all { if l.fd == wanted { return .Some(Line { fd: wanted, state: l.state.share() }) } }
+        .None
+    }
+}
+
+priv fn forget(lines: std.sync.Mutex<Vec<Line>>, fd: std.os.Fd) {
+    let gone = number(fd)
+    lines.with { mut all =>
+        let old = std.mem.replace(mut all, [])
+        std.Vec.drain_with(move old) { move l => if l.fd == gone { end_line(move l) } else { all.push(move l) } }
+    }
+}
+
+priv fn end_lines(move lines: std.sync.Mutex<Vec<Line>>) {
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move lines)) { move l => end_line(move l) }
+}
+
+/// Lets go of a connection. The last one to do so wipes the keys.
+priv fn end_line(move l: Line) {
+    let Line { fd: _, state } = move l
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let Secured { session, .. } = move s
+        tls.Session.abort(move session)
+    }
+}
+
+priv fn shake_hands(
+    fd: std.os.Fd,
+    host: str,
+    roots: tls.TrustStore,
+) -> Secured needs { vircolac.Transport, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { vircolac.ConnError } {
+    let name = tls.ServerName.parse(host) catch {
+        tls.BadServerName { .. } => fail .TlsFailed { reason: "$host is not a name a certificate can have" }
+    }
+    let seed = std.sys.Random.bytes(32) catch { _ => fail .Io { op: "random", reason: "no random bytes" } }
+    let config = tls.ClientConfig { server_name: name, roots: roots.clone() }
+    let hs = tls.TlsHandshake.client(move config, tls.array32(seed), std.sys.Clock.wall())
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let tx = std.bytes.Bytes.new()
+        let stepped = try tls.TlsHandshake.step(move hs, mut rx, mut tx)
+        // On failure this is the alert that tells the server why.
+        let sent = try send_all(fd, tx)
+        match move stepped {
+            .Err(e) => fail failed(e),
+            .Ok(.Established { session, .. }) => {
+                if sent is .Err(e) {
+                    tls.Session.abort(move session)
+                    fail e.clone()
+                }
+                return Secured { session, rx, replies: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), owed: 0 }
+            }
+            .Ok(.NeedMore { hs: next }) => {
+                let more: Result<(), vircolac.ConnError> = if sent is .Err(e) { .Err(e.clone()) } else { try receive(fd, mut rx) }
+                if more is .Err(e) {
+                    let _ = tls.TlsHandshake.abort(move next)
+                    fail e.clone()
+                }
+                hs = next
+            }
+        }
+    }
+}
+
+/// Waits for more bytes.
+priv fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes) needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    loop {
+        match vircolac.Transport.read(fd, mut rx, CHUNK)? {
+            .Got { .. } => return,
+            .Idle => pause()?,
+            .End => fail .Closed,
+        }
+    }
+}
+
+priv fn send_all(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = vircolac.Transport.write(fd, bytes, at)?
+        if n == 0 { pause()? }
+        at += n
+    }
+}
+
+/// Real sockets block, so this only runs over simulated ones.
+priv fn pause() needs { std.tasks.Tasks } fails { vircolac.ConnError } {
+    std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
+}
+
+priv fn read_line(
+    fd: std.os.Fd,
+    line: Line,
+    mut into: std.bytes.Bytes,
+    max: u64,
+) -> vircolac.Read needs { vircolac.Transport } fails { vircolac.ConnError } {
+    loop {
+        let before = into.len()
+        let open = line.state.with_mutex { mut s => open_records(mut s, mut into, max) }
+        if open is .Err(e) { fail e.clone() }
+        if into.len() > before { return .Got { bytes: into.len() - before } }
+        if open is .Ok(false) { return .End }
+        // The lock is free while this waits, so that another task can write.
+        let raw = std.bytes.Bytes.new()
+        match vircolac.Transport.read(fd, mut raw, max)? {
+            .Got { .. } => { let _ = line.state.with_mutex { mut s => s.rx.push_bytes(raw) } }
+            .Idle => return .Idle,
+            .End => return .End,
+        }
+    }
+}
+
+/// Opens what has arrived, up to about `max` bytes. `.Ok(false)` once the peer has said goodbye.
+priv fn open_records(mut s: Secured, mut into: std.bytes.Bytes, max: u64) -> Result<bool, vircolac.ConnError> {
+    let full = into.len() + max
+    while into.len() < full {
+        match (try s.session.open(mut s.rx, mut into, mut s.replies)) {
+            .Ok(.Data) | .Ok(.Handled) => {}
+            .Ok(.NeedMore) => return .Ok(true),
+            .Ok(.PeerClosed) => return .Ok(false),
+            .Err(e) => return .Err(failed(e)),
+        }
+    }
+    .Ok(true)
+}
+
+/// Seals the next bytes and sends them. Answers `0` while the socket is full, and then expects the
+/// same bytes again: they are sealed already, and only what is left of them goes out.
+priv fn write_line(
+    fd: std.os.Fd,
+    line: Line,
+    bytes: std.bytes.Bytes,
+    at: u64,
+) -> u64 needs { vircolac.Transport } fails { vircolac.ConnError } {
+    if at >= bytes.len() { return 0 }
+    let batch = line.state.with_mutex { mut s => next_records(mut s, bytes, at) }
+    let sealed = batch?
+    let sent: u64 = 0
+    while sent < sealed.len() {
+        let n = vircolac.Transport.write(fd, sealed, sent)?
+        if n == 0 {
+            line.state.with_mutex { mut s => s.unsent.push_bytes(sealed.view_range(sent, sealed.len())) }
+            return 0
+        }
+        sent += n
+    }
+    line.state.with_mutex { mut s => std.mem.replace(mut s.owed, 0) }
+}
+
+/// What is left from last time, or else the next bytes, sealed.
+priv fn next_records(mut s: Secured, bytes: std.bytes.Bytes, at: u64) -> Result<std.bytes.Bytes, vircolac.ConnError> {
+    if s.owed > 0 { return .Ok(std.mem.replace(mut s.unsent, std.bytes.Bytes.new())) }
+    let size = std.num.min(bytes.len() - at, CHUNK)
+    let out = std.bytes.Bytes.with_capacity(s.replies.len() + tls.sealed_len(size))
+    // Anything the session has to say was sealed before this.
+    out.push_bytes(s.replies)
+    s.replies = std.bytes.Bytes.new()
+    if s.session.seal(bytes.view_range(at, at + size), mut out) is .Err(e) { return .Err(failed(e)) }
+    s.owed = size
+    .Ok(out)
+}
+
+priv fn failed(e: tls.Error) -> vircolac.ConnError {
+    match e {
+        .Cert { fault, .. } => .TlsFailed { reason: "certificate refused: ${"$fault".replace("CertError.", "")}" },
+        .Io { fault } => vircolac.ConnError.from_io(fault, "tls"),
+        .Alert { code, .. } => .TlsFailed { reason: "the server sent TLS alert $code" },
+        _ => .TlsFailed { reason: "$e" },
+    }
+}

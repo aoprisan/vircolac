@@ -89,7 +89,10 @@ pub fn Servers.learn(mut s: Servers, urls: Vec<str>, scheme: Scheme) {
         for n in s.named { if same_place(n, e) { known = true } }
         for f in found { if same_place(f, e) { known = true } }
         if known { continue }
-        found.push(Endpoint { host: e.host.clone(), port: e.port, tls: s.current.tls || e.tls, userinfo: s.current.userinfo.clone() })
+        // A cluster announces addresses, and certificates mostly carry names: expect the known one.
+        let is_address = !(parse_ip(e.host) is .None)
+        let tls_name: Option<str> = if is_address { .Some(s.current.certificate_name()) } else { .None }
+        found.push(Endpoint { host: e.host.clone(), port: e.port, tls: s.current.tls || e.tls, userinfo: s.current.userinfo.clone(), tls_name })
     }
     s.learned = found
 }

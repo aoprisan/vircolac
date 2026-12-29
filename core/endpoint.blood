@@ -17,6 +17,8 @@ pub struct Endpoint {
     pub tls: bool
     /// Everything before `@` in the URL, still percent-encoded. It can hold a password: don't log it.
     pub userinfo: str
+    /// The name the server's certificate has to carry, where that isn't `host`.
+    pub tls_name: Option<str> = .None
 }
 
 /// Parses `scheme://[userinfo@]host[:port]`, or a bare `host[:port]`, which means the plain scheme.
@@ -31,6 +33,11 @@ pub fn Endpoint.parse(url: str, scheme: Scheme) -> Endpoint fails { ConnError } 
         .None => scheme.port,
     }
     Endpoint { host, port, tls, userinfo: u.userinfo.clone() }
+}
+
+/// The name to check the server's certificate against.
+pub fn Endpoint.certificate_name(e: Endpoint) -> str {
+    match e.tls_name { .Some(name) => name.clone(), .None => e.host.clone() }
 }
 
 /// Leaves out the userinfo, so it is safe to log.

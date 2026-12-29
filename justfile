@@ -26,6 +26,10 @@ example-subscribe filter:
 example-request subject text:
     blood run vircolac.examples.request.main -- {{subject}} {{text}}
 
+# Over TLS: `just example-secure tls://HOST ca.pem`
+example-secure *args:
+    blood run vircolac.examples.secure.main -- {{args}}
+
 # Check the client against the real server
 selfcheck:
     blood run vircolac.examples.selfcheck.main

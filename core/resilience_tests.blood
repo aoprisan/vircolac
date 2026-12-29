@@ -54,6 +54,16 @@ test "learned servers inherit credentials and never lose TLS" {
     }
 }
 
+test "learned addresses keep the certificate name, learned names bring their own" {
+    let s = Servers.parse("tls://broker.test", TEST_SCHEME)?
+    s.learn(["10.0.0.2:4222", "other.test:4222", "[::1]:4222"], TEST_SCHEME)
+    assert s.next().certificate_name() == "broker.test"
+    s.learn(["10.0.0.3:4222", "other.test:4222"], TEST_SCHEME)
+    assert s.next().certificate_name() == "broker.test"
+    assert s.next().certificate_name() == "broker.test"
+    assert s.next().certificate_name() == "other.test"
+}
+
 test "a heartbeat matches answers to pings" {
     let h = Heartbeat {}
     assert h.pong() == 0

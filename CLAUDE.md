@@ -1,6 +1,6 @@
 # vircolac
 
-Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client. MQTT, AMQP and Kafka come later.
+Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `tls` a TLS layer for any transport. MQTT, AMQP and Kafka come later.
 
 ## Ground rules for Blood
 
@@ -17,7 +17,7 @@ Message-broker clients for the Blood language: one repository, one package per p
 - **Core may grow, but not break `nats`.** Add to it only what a second protocol will need too.
 - **Refinement types** for ranges the protocol fixes. A limit the server announces at run time, such as `max_payload`, needs a run-time check.
 - **Long-lived work is a loop**, run by a task inside a `scope`. Stored closures can't capture.
-- **TLS is an upgrade of an open connection.** NATS sends `INFO` in plain text first. TLS gets its own package, because it needs `.Fs`.
+- **TLS is an upgrade of an open connection.** NATS sends `INFO` in plain text first. TLS has its own package, because it needs `.Fs`: `core` and `nats` must never depend on it. Certificate checks can't be switched off.
 
 ## Traps found so far
 
@@ -31,6 +31,8 @@ Message-broker clients for the Blood language: one repository, one package per p
 - The VM stops a test after 64 MiB of allocations, and idle polling uses them up. Keep simulated waits under a second.
 - A closure as the last expression of a `loop` in a function that returns a value is refused as a type mismatch. Bind it: `let _ = m.with { .. }`.
 - Core NATS ignores a second `SUB` with a known number, checked on 2.10.22. Subscribing again relies on it.
+- One simulated TLS handshake takes much of a test's 64 MiB. Do one or two per test. A test that ends with "byte cap spent" may also be waiting for a fake server that never started.
+- `tls.cert_leaf_p256` refuses wildcard names.
 - Every dependency of core that needs a capability costs each user a `Grant` line. Recheck the README's install steps from an outside project after adding one.
 - `mut` methods on a `priv struct` can't be called from other files of the namespace. Leave `priv` off and say in a comment that it is internal.
 - `verify` liveness doesn't assume that the environment may stop: without an always-enabled `Idle` action, an unused budget counts as something that must still happen, and stuck states pass.
