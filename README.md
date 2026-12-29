@@ -5,7 +5,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | Package | What it is | State |
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
@@ -75,6 +75,32 @@ The client connects to the next server and subscribes again, with random, growin
 - A server that announces its shutdown is left in good order: the client first makes sure that it has everything, and that nothing it sent is still on the way. Messages that others publish during the move itself can be missed.
 - A server that stops answering is given up after about six minutes. `Options.keep_alive` makes that shorter.
 - `client.status()` tells whether it is connected, reconnecting or stopped, and why.
+
+### JetStream
+
+Core NATS forgets a message once it is delivered. JetStream keeps it in a stream, and sends it again until somebody acknowledges it. The server needs `nats-server -js`. JetStream uses the same client, inside the same `scope`:
+
+```blood
+let js = vircolac.nats.JetStream {}
+js.create_stream(client, vircolac.nats.StreamConfig { name: "ORDERS", subjects: ["orders.*"] })?
+js.publish(client, "orders.new", b"one coffee")?
+
+js.create_consumer(client, "ORDERS", vircolac.nats.ConsumerConfig { name: "kitchen" })?
+let orders = js.flow(client, "ORDERS", "kitchen", vircolac.nats.FlowOptions {})?
+defer client.end_flow(move orders)
+while orders.next(client)? is .Some(order) {
+    std.sys.Stdio.eprintln(std.text.from_utf8_lossy(order.message.payload))
+    order.ack(client)?
+}
+```
+
+- `publish` waits until the server has stored the message. If the connection breaks meanwhile, the client sends it again with the same id, and the stream keeps only one of them. `publish_all` does that for many at once and says what became of each.
+- **A failed publish may still have been stored**, unless the error comes from the server or from the client's own checks. If your program tries again itself, set `NewMessage.id`, so that the stream recognizes the message. It remembers ids for `StreamConfig.duplicate_window`, which is two minutes if not set.
+- `expect_last` and `expect_last_on_subject` store a message only if nobody else was faster.
+- A `flow` goes on after a reconnect, and several tasks or programs can share the work of one consumer. `fetch` takes a few messages at a time instead.
+- **Messages can come more than once**: when an acknowledgement is lost, or takes longer than the consumer's `ack_wait`. `ack_confirmed` waits until the server has it. `retry` gives a message back, `working` asks for more time, and `reject` means never again.
+- Streams and consumers are created, changed, listed and deleted with the same `js`. Settings without a field of their own are in `other`, under the server's names, and survive a change.
+- Only consumers that are asked for messages (pull) are supported, not those that push.
 
 ### TLS
 
@@ -311,13 +337,13 @@ grants: [Grant { via: ["vircolac", "schedule"], caps: [.Clock] }]
 Then add core first and the protocol after it. In the other order Blood asks for more grants:
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path iothub --name vircolac.iothub --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path signalr --name vircolac.signalr --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path iothub --name vircolac.iothub --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path signalr --name vircolac.signalr --caps Clock,Net,Random,Scheduler
 ```
 
 Take only the protocols you need. `iothub` needs `mqtt` before it, and always `tls`, too.
@@ -332,7 +358,7 @@ grants: [
 ```
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.4.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.5.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
 ```
 
 ## Working on it
@@ -343,6 +369,7 @@ CI runs this on every push, the self-checks included, against a real NATS server
 just          # check, test, lint; needs no server. The first run takes about two minutes
 just sim      # only the tests in virtual time
 just selfcheck  # needs nats-server on localhost:4222
+just jetstream-selfcheck  # needs nats-server -js on localhost:4222
 just mqtt-selfcheck  # needs an MQTT broker on localhost:1883
 just amqp-selfcheck  # needs RabbitMQ on localhost:5672
 just kafka-selfcheck  # needs Kafka 4.0 or later on localhost:9092
@@ -353,7 +380,7 @@ just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STR
 
 ## Roadmap
 
-Nothing is decided. Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
+The key-value store on top of JetStream may come next. Not planned for now: object stores, push consumers, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
 
 ## Licence
 

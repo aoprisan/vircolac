@@ -48,8 +48,12 @@ pub fn Client.respond(c: Client, request: Message, payload: [u8]) fails { Error 
     c.publish(to, payload)?
 }
 
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    std.sys.Random.bytes(n) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
+}
+
 priv fn random_seed() -> u64 needs { std.sys.Random } fails { Error } {
-    let raw = std.sys.Random.bytes(8) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
+    let raw = random(8)?
     let seed: u64 = 0
     for b in raw { seed = seed << 8 | b.to_u64() }
     seed
@@ -57,7 +61,7 @@ priv fn random_seed() -> u64 needs { std.sys.Random } fails { Error } {
 
 /// A reply subject prefix that other clients can't guess, so they can't forge replies.
 priv fn new_inbox() -> str needs { std.sys.Random } fails { Error } {
-    let raw = std.sys.Random.bytes(16) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
+    let raw = random(16)?
     "_INBOX.${std.enc.hex_str(raw)}"
 }
 

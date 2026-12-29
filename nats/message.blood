@@ -37,4 +37,6 @@ pub struct Message {
     /// Set by the server on its own replies, such as 503 when a request has no responders.
     pub status: Option<u16>
     pub payload: Vec<u8>
+    /// The words after `status`, if there were any.
+    pub reason: str = ""
 }

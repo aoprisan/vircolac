@@ -1,0 +1,186 @@
+/// Manual: jetstream_selfcheck [URL]. Needs a server with JetStream (`nats-server -js`). It makes
+/// and deletes the stream VIRCOLAC_CHECK.
+namespace vircolac.examples.jetstream_selfcheck
+
+const NAME: str = "VIRCOLAC_CHECK"
+const COUNT: u64 = 20_000
+
+priv fn limit() -> std.time.Duration { std.time.seconds(10) }
+
+priv fn refused(r: Result<vircolac.nats.Stored, vircolac.nats.Error>, number: u64) -> bool {
+    match r {
+        .Err(.Api { err_code, .. }) => err_code == number,
+        _ => false,
+    }
+}
+
+priv fn streams(js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    let config = vircolac.nats.StreamConfig { name: NAME, subjects: ["check.js.>"], storage: .Memory, max_messages: .Some(100_000), max_age: .Some(std.time.seconds(3600)) }
+    let made = js.create_stream(c, config)?
+    assert made.config.name == NAME && made.config.storage is .Memory && made.config.max_messages == .Some(100_000) && made.messages == 0
+    // Again is fine, and different isn't.
+    js.create_stream(c, config)?
+    assert (try js.create_stream(c, vircolac.nats.StreamConfig { name: NAME, subjects: ["check.other"] })) is .Err(.Api { err_code: 10058, .. })
+    let changed = js.stream(c, NAME)?.config
+    changed.description = "for a check"
+    assert js.update_stream(c, changed)?.config.description == "for a check"
+    assert js.streams(c)?.contains(NAME)
+    assert (try js.stream(c, "NO_SUCH_STREAM")) is .Err(.Api { code: 404, .. })
+}
+
+priv fn publishing(js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    let first = js.publish(c, "check.js.a", b"\x00one\r\n")?
+    assert first == vircolac.nats.Stored { stream: NAME, sequence: 1, duplicate: false }
+    let headers = vircolac.nats.Headers.new()
+    headers.add("Trace", "a:b")
+    let mine = vircolac.nats.NewMessage { subject: "check.js.b", payload: b"two".to_vec(), id: .Some("my id"), headers }
+    assert js.publish_with(c, mine)?.sequence == 2
+    let again = js.publish_with(c, mine)?
+    assert again.sequence == 2 && again.duplicate
+    assert refused(try js.publish_with(c, vircolac.nats.NewMessage { subject: "check.js.b", expect_last: .Some(1) }), 10071)
+    assert refused(try js.publish_with(c, vircolac.nats.NewMessage { subject: "check.js.b", expect_last_on_subject: .Some(0) }), 10071)
+    assert js.publish_with(c, vircolac.nats.NewMessage { subject: "check.js.c", expect_last_on_subject: .Some(0) })?.sequence == 3
+    let nowhere = vircolac.nats.JetStream { limit: std.time.millis(400) }
+    assert (try nowhere.publish(c, "nobody.stores.this", b"")) == .Err(.NoResponders)
+
+    let found = js.message(c, NAME, 2)?
+    assert found is .Some(r) && r.subject == "check.js.b" && r.payload == b"two" && r.headers.first("Trace") == .Some("a:b")
+    assert js.last_message(c, NAME, "check.js.a")? is .Some(r) && r.payload == b"\x00one\r\n" && r.headers.len() == 1
+    assert js.message(c, NAME, 99)? is .None && js.last_message(c, NAME, "check.js.z")? is .None
+    js.delete_message(c, NAME, 1)?
+    assert js.message(c, NAME, 1)? is .None && js.stream(c, NAME)?.first_sequence == 2
+    assert js.purge(c, NAME, .Some("check.js.b"))? == 1 && js.purge(c, NAME, .None)? == 1
+}
+
+priv fn consuming(js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    let wait = std.time.millis(1500)
+    let config = vircolac.nats.ConsumerConfig { name: "worker", filters: ["check.js.w.*"], ack_wait: .Some(wait), max_deliver: .Some(5) }
+    let made = js.create_consumer(c, NAME, config)?
+    assert made.config.filters == config.filters && made.config.durable && made.config.max_ack_pending == .Some(1000) && made.pending == 0
+    js.create_consumer(c, NAME, config)?
+    let changed = made.config.clone()
+    changed.description = "for a check"
+    assert js.update_consumer(c, NAME, changed)?.config.description == "for a check"
+    assert js.consumers(c, NAME)? == ["worker"]
+    assert js.fetch(c, NAME, "worker", 5, std.time.millis(0))?.is_empty() && js.fetch(c, NAME, "worker", 5, std.time.millis(100))?.is_empty()
+
+    let list: Vec<vircolac.nats.NewMessage> = []
+    for i in 0u64..4 { list.push(vircolac.nats.NewMessage { subject: "check.js.w.$i", payload: std.bytes.of_str("$i") }) }
+    for r in js.publish_all(c, list) { assert r is .Ok(_) }
+    let got = js.fetch(c, NAME, "worker", 10, std.time.millis(200))?
+    assert got.len() == 4 && got[0].message.subject == "check.js.w.0" && got[0].attempt == 1 && got[0].pending == 3 && got[0].stream == NAME && got[0].consumer == "worker"
+    got[0].ack_confirmed(c, limit())?
+    got[1].reject(c, "bad luck")?
+    got[2].retry(c, std.time.millis(0))?
+    // This one comes again by itself, but later, because we are still at it.
+    std.tasks.sleep(std.time.millis(500)) ?? ()
+    got[3].working(c)?
+    let back = js.fetch(c, NAME, "worker", 1, limit())?
+    assert back.len() == 1 && back[0].sequence == got[2].sequence && back[0].attempt == 2
+    back[0].ack(c)?
+    assert js.fetch(c, NAME, "worker", 1, std.time.millis(700))?.is_empty()
+    let late = js.fetch(c, NAME, "worker", 1, limit())?
+    assert late.len() == 1 && late[0].sequence == got[3].sequence && late[0].attempt == 2
+    late[0].ack_confirmed(c, limit())?
+    assert js.consumer(c, NAME, "worker")?.unacknowledged == 0
+
+    assert (try js.fetch(c, NAME, "nobody", 1, std.time.seconds(1))) is .Err(.Api { code: 404, .. })
+}
+
+/// One of several tasks that share a flow.
+priv fn work(c: vircolac.nats.Client, f: vircolac.nats.Flow, seen: std.sync.Mutex<Set<u64>>) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    while seen.with({ mut s => s.len() }) < COUNT {
+        let next = try f.next_within(c, std.time.millis(200))
+        if next is .Ok(.Some(d)) {
+            d.ack(c)?
+            seen.with { mut s => s.insert(d.sequence) }
+        }
+    }
+}
+
+priv fn flowing(js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    js.purge(c, NAME, .None)?
+    js.create_consumer(c, NAME, vircolac.nats.ConsumerConfig { name: "flow", durable: false, max_ack_pending: .Some(5000) })?
+    let f = js.flow(c, NAME, "flow", vircolac.nats.FlowOptions { ahead: 1000 })?
+    defer c.end_flow(move f)
+    let list: Vec<vircolac.nats.NewMessage> = []
+    let payload: Vec<u8> = Vec.filled(128, 'x')
+    for _i in 0..COUNT { list.push(vircolac.nats.NewMessage { subject: "check.js.load", payload: payload.clone() }) }
+    let start = std.sys.Clock.now()
+    let bad: u64 = 0
+    for r in js.publish_all(c, list) { if !(r is .Ok(s) && !s.duplicate) { if bad == 0 { std.sys.Stdio.eprintln("first bad one: $r") }; bad += 1 } }
+    assert bad == 0
+    let stored = std.sys.Clock.now()
+    let seen: std.sync.Mutex<Set<u64>> = std.sync.Mutex.new(Set.new())
+    defer { let _ = std.sync.Mutex.into_inner(move seen) }
+    scope {
+        let a = fork { work(c, f, seen)? }
+        let b = fork { work(c, f, seen)? }
+        let d = fork { work(c, f, seen)? }
+        let one = std.tasks.Task.join(move a)
+        let two = std.tasks.Task.join(move b)
+        let three = std.tasks.Task.join(move d)
+        assert one is .Ok(_) && two is .Ok(_) && three is .Ok(_)
+    }
+    std.sys.Stdio.eprintln("$COUNT messages: stored in ${(stored - start) / 1_000_000} ms, read by three tasks in ${(std.sys.Clock.now() - stored) / 1_000_000} ms")
+    c.flush(limit())?
+    let after = js.consumer(c, NAME, "flow")?
+    assert after.pending == 0 && after.unacknowledged == 0 && after.redelivered == 0
+
+    // What nobody has read goes back at once.
+    let single = vircolac.nats.JetStream {}.flow(c, NAME, "worker", vircolac.nats.FlowOptions {})?
+    js.publish(c, "check.js.w.x", b"") ?? vircolac.nats.Stored { stream: "", sequence: 0, duplicate: false }
+    std.tasks.sleep(std.time.millis(100)) ?? ()
+    let early = try single.next_within(c, std.time.millis(0))
+    c.end_flow(move single)
+    assert early is .Ok(.Some(d)) && d.attempt == 1
+}
+
+priv fn deleted(js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    js.purge(c, NAME, .None)?
+    let f = js.flow(c, NAME, "flow", vircolac.nats.FlowOptions {})?
+    defer c.end_flow(move f)
+    assert (try f.next_within(c, std.time.millis(100))) == .Err(.Conn(.Timeout))
+    js.delete_consumer(c, NAME, "flow")?
+    assert (try f.next_within(c, limit())) is .Err(.Api { code: 409, .. })
+}
+
+priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let c = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac jetstream selfcheck" })?
+    defer vircolac.nats.Client.release(move c)
+    scope {
+        let io = fork { c.run() }
+        defer c.close(move io)
+        let js = vircolac.nats.JetStream { limit: limit() }
+        // Left over from a run that failed.
+        if js.streams(c)?.contains(NAME) { js.delete_stream(c, NAME)? }
+        streams(js, c)?
+        std.sys.Stdio.eprintln("streams: ok")
+        publishing(js, c)?
+        std.sys.Stdio.eprintln("publishing, ids, expectations, looking up and deleting: ok")
+        consuming(js, c)?
+        std.sys.Stdio.eprintln("consumers, fetching and every kind of answer: ok")
+        flowing(js, c)?
+        std.sys.Stdio.eprintln("flows: ok")
+        deleted(js, c)?
+        std.sys.Stdio.eprintln("a consumer that goes away: ok")
+        js.delete_stream(c, NAME)?
+        assert (try js.stream(c, NAME)) is .Err(.Api { code: 404, .. })
+        assert c.reconnects() == 0
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        try {
+            run(if args.is_empty() { "nats://127.0.0.1:4222" } else { args[0].clone() })?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("jetstream_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

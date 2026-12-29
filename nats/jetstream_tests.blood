@@ -1,0 +1,319 @@
+/// JetStream: the pure parts, then the client against the fake server.
+namespace vircolac.nats
+
+const STREAM_REPLY: str = "{\"type\":\"io.nats.jetstream.api.v1.stream_create_response\",\"config\":{\"name\":\"T1\",\"subjects\":[\"t1.*\"],\"retention\":\"limits\",\"max_consumers\":-1,\"max_msgs\":-1,\"max_bytes\":5000,\"max_age\":0,\"max_msgs_per_subject\":-1,\"max_msg_size\":-1,\"discard\":\"old\",\"storage\":\"memory\",\"num_replicas\":1,\"duplicate_window\":120000000000,\"compression\":\"none\",\"allow_direct\":true,\"consumer_limits\":{}},\"created\":\"2026-12-29T14:36:20.948601929Z\",\"state\":{\"messages\":3,\"bytes\":265,\"first_seq\":1,\"last_seq\":4,\"consumer_count\":2},\"did_create\":true}"
+const CONSUMER_REPLY: str = "{\"type\":\"io.nats.jetstream.api.v1.consumer_create_response\",\"stream_name\":\"T1\",\"name\":\"w\",\"config\":{\"durable_name\":\"w\",\"name\":\"w\",\"deliver_policy\":\"all\",\"ack_policy\":\"explicit\",\"ack_wait\":30000000000,\"max_deliver\":-1,\"filter_subjects\":[\"t1.a\",\"t1.b\"],\"replay_policy\":\"instant\",\"max_waiting\":512,\"max_ack_pending\":1000,\"num_replicas\":0},\"delivered\":{\"consumer_seq\":0,\"stream_seq\":0},\"ack_floor\":{\"consumer_seq\":3,\"stream_seq\":7},\"num_ack_pending\":2,\"num_redelivered\":1,\"num_waiting\":0,\"num_pending\":5}"
+
+test "reads what a real server says about a stream, and loses nothing when it is written back" {
+    let v = read_reply(std.bytes.of_str(STREAM_REPLY))?
+    let s = read_stream(v)?
+    assert s.messages == 3 && s.bytes == 265 && s.first_sequence == 1 && s.last_sequence == 4 && s.consumers == 2
+    assert s.config.max_bytes == .Some(5000) && s.config.max_messages is .None && s.config.max_age is .None
+    assert s.config.duplicate_window == .Some(std.time.seconds(120)) && s.config.storage is .Memory
+    let back = write_stream(s.config)
+    assert back.get("allow_direct")? == .Bool { value: true } && back.get("max_consumers")? == std.json.Value.from_i64(-1)
+    let wrapped = std.json.object()
+    wrapped.push("config", back)
+    assert read_stream(std.json.ObjectBuilder.finish(move wrapped))?.config == s.config
+}
+
+test "reads what a real server says about a consumer, and loses nothing when it is written back" {
+    let c = read_consumer(read_reply(std.bytes.of_str(CONSUMER_REPLY))?)?
+    assert c.stream == "T1" && c.pending == 5 && c.unacknowledged == 2 && c.redelivered == 1 && c.acknowledged_sequence == 7
+    assert c.config.durable && c.config.filters == ["t1.a", "t1.b"] && c.config.ack_wait == .Some(std.time.seconds(30)) && c.config.max_deliver is .None
+    let back = write_consumer(c.config)
+    assert back.get("max_waiting")? == std.json.Value.from_u64(512)
+    let wrapped = std.json.object()
+    wrapped.push("name", .Str("w"))
+    wrapped.push("config", back)
+    assert read_consumer(std.json.ObjectBuilder.finish(move wrapped))?.config == c.config
+}
+
+test "every way to start a consumer survives the way there and back" {
+    let starts: Vec<Start> = [.First, .Last, .LastPerSubject, .New, .Sequence(9), .Time("2026-01-31T12:00:00Z")]
+    for start in starts {
+        let c = ConsumerConfig { name: "x", durable: false, start: start.clone(), filters: ["a.*"], ack: .UpTo, max_deliver: .Some(3) }
+        let wrapped = std.json.object()
+        wrapped.push("name", .Str("x"))
+        wrapped.push("config", write_consumer(c))
+        assert read_consumer(std.json.ObjectBuilder.finish(move wrapped))?.config == c
+    }
+}
+
+test "reads errors and answers to publishes" {
+    assert read_stored(b"{\"stream\":\"T1\", \"seq\":1}")? == Stored { stream: "T1", sequence: 1, duplicate: false }
+    assert read_stored(b"{\"stream\":\"T1\", \"seq\":1,\"duplicate\": true}")?.duplicate
+    assert (try read_stored(b"{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence: 3\"},\"stream\":\"T1\",\"seq\":0}")) == .Err(.Api { code: 400, err_code: 10071, reason: "wrong last sequence: 3" })
+    for bad in ["", "+OK", "[]", "{}", "{\"stream\":\"T1\"}", "{\"seq\":3}", "{\"stream\":\"T1\",\"seq\":-1}"] { assert (try read_stored(std.bytes.of_str(bad))) == .Err(.BadReply) }
+}
+
+priv fn delivered(reply: str) -> Result<Delivery, Error> { try read_delivery(Message { subject: "a", reply: .Some(reply.clone()), headers: Headers.new(), status: .None, payload: [] }) }
+
+test "reads where a delivery stands, on old and new servers" {
+    for reply in ["$$JS.ACK.S.w.2.10.7.1700.4", "$$JS.ACK._.acc.S.w.2.10.7.1700.4", "$$JS.ACK.hub.acc.S.w.2.10.7.1700.4.rand", "$$JS.ACK.hub.acc.S.w.2.10.7.1700.4.rand.more"] {
+        let d = delivered(reply)?
+        assert d.stream == "S" && d.consumer == "w" && d.attempt == 2 && d.sequence == 10 && d.time == 1700 && d.pending == 4
+    }
+    for bad in ["", "a.b", "$$JS.ACK.S.w.2.10.7.1700", "$$JS.ACK.S.w.2.10.7.1700.4.5", "$$JS.ACK.S.w.x.10.7.1700.4", "$$JS.API.S.w.2.10.7.1700.4"] { assert delivered(bad) == .Err(.BadReply) }
+}
+
+test "names can't leave their place in a subject" {
+    for good in ["A", "a-b_c", "ORDERS", "ö"] { check_name(good)? }
+    for bad in ["", "a.b", "a b", "*", "a>", "a/b", "a\\b", "a\r\nPUB x 0", "x".repeat(256)] { assert (try check_name(bad)) == .Err(.Invalid(.Name)) }
+}
+
+test "nothing from outside makes JetStream's decoders trap" {
+    let real = std.bytes.of_str(STREAM_REPLY)
+    let other = std.bytes.of_str(CONSUMER_REPLY)
+    verify.property(seed: 5, trials: 60) { mut t =>
+        let raw: Vec<u8> = if t.draw<bool>() { real.clone() } else { other.clone() }
+        for _i in 0..t.uint_span(0, 3) { raw[t.uint_span(0, raw.len() - 1)] = b"{}[]\",:0-9x"[t.uint_span(0, 10)] }
+        let v = (try read_reply(raw)).ok() ?? { return true }
+        let _ = try read_stream(v)
+        let _ = try read_consumer(v)
+        let _ = try read_record(v)
+        let _ = try read_stored(raw)
+        true
+    }
+}
+
+test "a flow asks at half, and never for more than it wants" {
+    let p = Pull.new(10, 0)
+    assert p.ask(0) == .Some((1, 10)) && p.ask(0) is .None
+    for _i in 0u64..4 { p.message() }
+    assert p.ask(0) is .None
+    p.message()
+    assert p.ask(0) == .Some((2, 5)) && p.ask(0) is .None
+    // The first pull ends with three missing: seven are still on the way.
+    assert p.notice(1, 408, "Request Timeout", .Some(3)) is .Fine && p.ask(0) is .None
+    assert p.notice(2, 408, "Request Timeout", .Some(5)) is .Fine && p.ask(0) == .Some((3, 8))
+    // A new connection knows nothing of all that, and late news about it doesn't count.
+    assert p.ask(1) == .Some((4, 10)) && p.notice(3, 408, "Request Timeout", .Some(8)) is .Fine && p.ask(1) is .None
+    assert p.notice(4, 100, "Idle Heartbeat", .None) is .Fine && p.ask(1) is .None
+    assert p.notice(4, 409, "Leadership Change", .None) is .Rest && p.ask(1) == .Some((5, 10))
+    assert p.notice(5, 503, "", .None) is .Nobody
+    assert p.notice(5, 409, "Consumer Deleted", .None) is .Hopeless && p.notice(5, 400, "Bad Request", .None) is .Hopeless
+    assert p.notice(5, 409, "Exceeded MaxRequestBatch of 5", .None) is .Hopeless
+    p.resting = true
+    assert p.ask(2) is .None
+}
+
+/// Runs a client against a fresh fake server.
+@inline
+priv fn with_js<E>(options: Options, body: (Client, Fake) -> () from { body } fails E) needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error, std.sys.IoError, E } {
+    let f = fake_open()?
+    defer fake_close(move f)
+    scope {
+        let server = fork { serve_each(f, [Script {}, Script {}, Script {}]) }
+        defer std.tasks.Task.cancel(move server)
+        let c = Client.open(URL, options)?
+        defer Client.release(move c)
+        scope {
+            let io = fork { c.run() }
+            defer c.close(move io)
+            body(c, f)?
+        }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+}
+
+const QUICK: Options = Options { reconnect: vircolac.Reconnect { first: std.time.Duration { ns: 1_000_000 }, most: std.time.Duration { ns: 5_000_000 }, attempts: 5 } }
+
+priv fn within(ms: i64) -> JetStream { JetStream { limit: std.time.millis(ms) } }
+
+priv fn letter(name: str) -> NewMessage { NewMessage { subject: "keep.$name", payload: std.bytes.of_str(name) } }
+
+test "sim: publishes, and says what became of each message" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let js = within(500)
+            assert js.publish(c, "keep.a", b"a")? == Stored { stream: "KEEP", sequence: 1, duplicate: false }
+            let mine = NewMessage { subject: "keep.b", id: .Some("b1"), expect_last: .Some(1), expect_last_on_subject: .Some(0) }
+            assert js.publish_with(c, mine)?.sequence == 2 && js.publish_with(c, mine)?.duplicate
+            f.js.with { mut j =>
+                j.refused = "keep.no"
+                assert j.kept[1].headers.first("Nats-Expected-Last-Sequence") == .Some("1") && j.kept[1].headers.first("Nats-Expected-Last-Subject-Sequence") == .Some("0")
+                assert !(j.kept[0].headers.first("Nats-Msg-Id") ?? "").is_empty()
+            }
+            let big = NewMessage { subject: "keep.c", payload: Vec.filled(2000, 0) }
+            let all = js.publish_all(c, [letter("c"), letter("no"), big, letter("b ad"), letter("d")])
+            assert all[0] is .Ok(s) && s.sequence == 3 && all[4] is .Ok(z) && z.sequence == 4
+            assert all[1] is .Err(.Api { err_code: 10071, .. }) && all[2] is .Err(.TooLarge { .. }) && all[3] == .Err(.Invalid(.Subject))
+            assert js.publish_all(c, []).is_empty()
+            // Nothing is left waiting.
+            let open = c.subs.with { mut r => r.requests.len() }
+            assert open == 0
+        }?
+    }
+}
+
+test "sim: a publish survives a break and is stored once" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            f.js.with { mut j => j.cut = true }
+            // It doesn't wait for half the time.
+            assert within(9000).publish(c, "keep.a", b"a")? == Stored { stream: "KEEP", sequence: 1, duplicate: true }
+            f.js.with { mut j => assert j.kept.len() == 1 && j.publishes == 2 && j.clock < 1000 }
+            assert c.reconnects() == 1
+        }?
+    }
+}
+
+test "sim: a publish whose answer got lost is repeated once" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            f.js.with { mut j => j.swallow = 1 }
+            assert within(400).publish(c, "keep.a", b"a")?.duplicate
+            f.js.with { mut j => j.swallow = 9 }
+            assert (try within(300).publish(c, "keep.b", b"b")) == .Err(.Conn(.Timeout))
+            f.js.with { mut j => assert j.kept.len() == 2 && j.publishes == 4 }
+        }?
+    }
+}
+
+test "sim: waits a while for a stream that isn't there" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            f.js.with { mut j => j.absent = 2 }
+            assert !within(500).publish(c, "keep.a", b"a")?.duplicate
+            f.js.with { mut j => j.absent = 99 }
+            assert (try within(200).publish(c, "keep.b", b"b")) == .Err(.NoResponders)
+        }?
+    }
+}
+
+test "sim: doesn't say that nobody took a message when one copy of it got no answer" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            f.js.with { mut j =>
+                j.cut = true
+                j.absent_later = 99
+            }
+            assert (try within(300).publish(c, "keep.a", b"a")) == .Err(.Conn(.Timeout))
+            f.js.with { mut j => assert j.kept.len() == 1 && j.publishes > 2 }
+        }?
+    }
+}
+
+priv fn fill(js: JetStream, c: Client, from: u64, to: u64) needs { std.tasks.Tasks } fails { Error } {
+    let list: Vec<NewMessage> = []
+    for i in from..to { list.push(letter("$i")) }
+    for r in js.publish_all(c, list) { if r is .Err(e) { fail e.clone() } }
+}
+
+priv fn read_some(f: Flow, c: Client, count: u64) -> Vec<u64> needs { std.tasks.Tasks } fails { Error } {
+    let got: Vec<u64> = []
+    for _i in 0..count {
+        if f.next_within(c, std.time.millis(900))? is .Some(d) {
+            got.push(d.sequence)
+            d.ack(c)?
+        }
+    }
+    got
+}
+
+test "sim: a flow brings every message once, over several pulls and connections" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let js = within(500)
+            let flow = js.flow(c, "KEEP", "w", FlowOptions { ahead: 4 })?
+            defer c.end_flow(move flow)
+            fill(js, c, 0, 10)?
+            assert read_some(flow, c, 10)? == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            c.publish(QUIT, b"")?
+            fill(js, c, 10, 12)?
+            assert read_some(flow, c, 2)? == [11, 12] && c.reconnects() == 1
+            c.flush(HALF)?
+            f.js.with { mut j => for i in 0u64..12 { assert j.acks[i] == "${i + 1} +ACK" } }
+        }?
+    }
+}
+
+test "sim: a flow goes on when the server moves, and stops when the consumer is deleted" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let js = within(500)
+            f.js.with { mut j => j.notice = "409 Leadership Change" }
+            let flow = js.flow(c, "KEEP", "w", FlowOptions { ahead: 2 })?
+            defer c.end_flow(move flow)
+            fill(js, c, 0, 1)?
+            assert read_some(flow, c, 1)? == [1]
+            // This one is about the pull that is due next.
+            f.js.with { mut j => j.notice = "409 Consumer Deleted" }
+            fill(js, c, 1, 2)?
+            assert read_some(flow, c, 1)? == [2]
+            assert (try flow.next_within(c, HALF)) == .Err(.Api { code: 409, err_code: 0, reason: "Consumer Deleted" })
+        }?
+    }
+}
+
+test "sim: silence means that a pull got lost, or that the consumer is gone" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let js = within(100)
+            f.js.with { mut j => j.deaf = 1 }
+            let flow = js.flow(c, "KEEP", "w", FlowOptions {})?
+            defer c.end_flow(move flow)
+            // The shortest heartbeat is half a second. That is long for a test, so change it here.
+            flow.heartbeat = 40_000_000
+            fill(js, c, 0, 1)?
+            assert read_some(flow, c, 1)? == [1]
+            f.js.with { mut j =>
+                j.gone = true
+                j.pulls = []
+            }
+            assert (try flow.next_within(c, HALF)) is .Err(.Api { err_code: 10014, .. })
+        }?
+    }
+}
+
+test "sim: what nobody has read goes back when a flow ends" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let js = within(500)
+            fill(js, c, 0, 3)?
+            let flow = js.flow(c, "KEEP", "w", FlowOptions {})?
+            let first = try flow.next_within(c, HALF)
+            c.end_flow(move flow)
+            assert first is .Ok(.Some(d)) && d.pending == 2
+            c.flush(HALF)?
+            f.js.with { mut j => assert j.acks == ["2 -NAK", "3 -NAK"] }
+        }?
+    }
+}
+
+test "sim: fetches what there is" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let js = within(300)
+            assert js.fetch(c, "KEEP", "w", 3, std.time.millis(0))?.is_empty() && js.fetch(c, "KEEP", "w", 3, std.time.millis(20))?.is_empty()
+            fill(js, c, 0, 3)?
+            let two = js.fetch(c, "KEEP", "w", 2, HALF)?
+            assert two.len() == 2 && two[1].sequence == 2 && two[0].attempt == 1 && two[0].message.subject == "keep.0"
+            assert js.fetch(c, "KEEP", "w", 2, std.time.millis(20))?.len() == 1
+            two[0].working(c)?
+            two[0].ack_confirmed(c, HALF)?
+            two[1].retry(c, std.time.millis(7))?
+            assert js.fetch(c, "KEEP", "w", 1, HALF)?[0].attempt == 2
+            two[1].reject(c, "bad")?
+            two[1].reject(c, "")?
+            c.flush(HALF)?
+            f.js.with { mut j => assert j.acks == ["1 +WPI", "1 +ACK", "2 -NAK {\"delay\":7000000}", "2 +TERM bad", "2 +TERM"] }
+        }?
+    }
+}
+
+test "sim: a fetch fails for the right reason" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let js = within(100)
+            f.js.with { mut j => j.deaf = 1 }
+            assert (try js.fetch(c, "KEEP", "w", 1, std.time.millis(400))) == .Err(.Conn(.Timeout))
+            assert (try js.fetch(c, "KEEP", "x.y", 1, HALF)) == .Err(.Invalid(.Name))
+            f.js.with { mut j => j.notice = "409 Exceeded MaxRequestBatch of 1" }
+            assert (try js.fetch(c, "KEEP", "w", 5, std.time.millis(50))) is .Err(.Api { code: 409, .. })
+            f.js.with { mut j => j.gone = true }
+            assert (try js.fetch(c, "KEEP", "w", 1, std.time.millis(400))) is .Err(.Api { err_code: 10014, .. })
+        }?
+    }
+}

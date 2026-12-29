@@ -67,7 +67,7 @@ priv fn test_sid(s: str) -> Sid fails { ProtocolError } { Sid.check(test_number(
 
 priv fn server_write_message(mut out: std.bytes.Bytes, sid: Sid, m: Message) {
     let head = std.bytes.Bytes.new()
-    if m.status is .Some(code) { head.push_str("NATS/1.0 ${code.to_u64()}\r\n") }
+    if m.status is .Some(code) { head.push_str("${"NATS/1.0 ${code.to_u64()} ${m.reason}".trim()}\r\n") }
     if m.status is .None && !m.headers.is_empty() { head.push_str("NATS/1.0\r\n") }
     for h in m.headers.pairs { head.push_str("${h.name}: ${h.value}\r\n") }
     if !head.is_empty() { head.push_str("\r\n") }

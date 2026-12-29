@@ -1,0 +1,341 @@
+/// JetStream: messages that the server keeps, and sends again until they are acknowledged.
+namespace vircolac.nats
+
+/// Where JetStream is and how long to wait for its answers. It holds no connection, so make as
+/// many as you like:
+///
+/// ```
+/// let js = vircolac.nats.JetStream {}
+/// js.create_stream(client, vircolac.nats.StreamConfig { name: "ORDERS", subjects: ["orders.*"] })?
+/// js.publish(client, "orders.new", b"one coffee")?
+/// ```
+@derive(Eq, Show)
+pub struct JetStream {
+    /// For a JetStream behind a leaf node or in another domain.
+    pub domain: Option<str> = .None
+    /// For each call. Publishing repeats within it.
+    pub limit: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+}
+
+/// A message to store.
+@derive(Eq, Show)
+pub struct NewMessage {
+    pub subject: str
+    pub payload: Vec<u8> = []
+    pub headers: Headers = Headers { pairs: [] }
+    /// The stream keeps only one message with the same id within its `duplicate_window`. Without
+    /// one, the client makes one up, so that its own repetitions don't count twice. Set your own
+    /// if your program may publish the same thing again, for example after a crash.
+    pub id: Option<str> = .None
+    /// Store it only if this is the last sequence of the stream. `0` for an empty one.
+    pub expect_last: Option<u64> = .None
+    /// Store it only if this is the last sequence with the same subject. `0` if there is none.
+    pub expect_last_on_subject: Option<u64> = .None
+}
+
+/// Messages to have on the way at once. The server refuses more than some thousands.
+const WINDOW: u64 = 1_000
+
+/// How often to look whether the connection has changed.
+const LOOK: u64 = 50_000_000
+
+// Streams.
+
+/// Creates a stream. If there is one with the same name and settings already, that is fine.
+pub fn JetStream.create_stream(js: JetStream, c: Client, config: StreamConfig) -> StreamInfo needs { std.tasks.Tasks } fails { Error } {
+    check_name(config.name)?
+    read_stream(call(js, c, "STREAM.CREATE.${config.name}", write_stream(config))?)?
+}
+
+/// Changes a stream. It gets exactly these settings, so start from those of `JetStream.stream`.
+pub fn JetStream.update_stream(js: JetStream, c: Client, config: StreamConfig) -> StreamInfo needs { std.tasks.Tasks } fails { Error } {
+    check_name(config.name)?
+    read_stream(call(js, c, "STREAM.UPDATE.${config.name}", write_stream(config))?)?
+}
+
+/// The settings and state of a stream. Fails with `.Api { code: 404, .. }` if there is none.
+pub fn JetStream.stream(js: JetStream, c: Client, name: str) -> StreamInfo needs { std.tasks.Tasks } fails { Error } {
+    check_name(name)?
+    read_stream(call(js, c, "STREAM.INFO.$name", .Null)?)?
+}
+
+/// The names of all streams.
+pub fn JetStream.streams(js: JetStream, c: Client) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    names(js, c, "STREAM.NAMES", "streams")?
+}
+
+/// Deletes a stream with all its messages and consumers.
+pub fn JetStream.delete_stream(js: JetStream, c: Client, name: str) needs { std.tasks.Tasks } fails { Error } {
+    check_name(name)?
+    let _ = call(js, c, "STREAM.DELETE.$name", .Null)?
+}
+
+/// Deletes the messages of a stream, or only those on subjects that match `filter`, and returns how many.
+pub fn JetStream.purge(js: JetStream, c: Client, stream: str, filter: Option<str>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    let o = std.json.object()
+    if filter is .Some(f) {
+        // An empty one would delete everything.
+        if !is_filter(f) { fail .Invalid(.Subject) }
+        put_text(mut o, "filter", f)
+    }
+    num(call(js, c, "STREAM.PURGE.$stream", std.json.ObjectBuilder.finish(move o))?, "purged")
+}
+
+/// The message with this sequence, or `.None` if it isn't there any more, or not yet.
+pub fn JetStream.message(js: JetStream, c: Client, stream: str, sequence: u64) -> Option<Record> needs { std.tasks.Tasks } fails { Error } {
+    let o = std.json.object()
+    put_num(mut o, "seq", .Some(std.num.max(sequence, 1)))
+    look_up(js, c, stream, std.json.ObjectBuilder.finish(move o))?
+}
+
+/// The last message on a subject, which may have wildcards.
+pub fn JetStream.last_message(js: JetStream, c: Client, stream: str, filter: str) -> Option<Record> needs { std.tasks.Tasks } fails { Error } {
+    if !is_filter(filter) { fail .Invalid(.Subject) }
+    let o = std.json.object()
+    put_text(mut o, "last_by_subj", filter)
+    look_up(js, c, stream, std.json.ObjectBuilder.finish(move o))?
+}
+
+/// Deletes one message. Fails with `.Api` if it isn't there.
+pub fn JetStream.delete_message(js: JetStream, c: Client, stream: str, sequence: u64) needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    let o = std.json.object()
+    put_num(mut o, "seq", .Some(sequence))
+    let _ = call(js, c, "STREAM.MSG.DELETE.$stream", std.json.ObjectBuilder.finish(move o))?
+}
+
+// Consumers.
+
+/// Creates a consumer. If there is one with the same name and settings already, that is fine.
+pub fn JetStream.create_consumer(js: JetStream, c: Client, stream: str, config: ConsumerConfig) -> ConsumerInfo needs { std.tasks.Tasks } fails { Error } {
+    put_consumer(js, c, stream, config, "create")?
+}
+
+/// Changes a consumer. It gets exactly these settings, so start from those of `JetStream.consumer`.
+pub fn JetStream.update_consumer(js: JetStream, c: Client, stream: str, config: ConsumerConfig) -> ConsumerInfo needs { std.tasks.Tasks } fails { Error } {
+    put_consumer(js, c, stream, config, "update")?
+}
+
+/// The settings and state of a consumer. Fails with `.Api { code: 404, .. }` if there is none.
+pub fn JetStream.consumer(js: JetStream, c: Client, stream: str, name: str) -> ConsumerInfo needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    check_name(name)?
+    read_consumer(call(js, c, "CONSUMER.INFO.$stream.$name", .Null)?)?
+}
+
+/// The names of all consumers of a stream.
+pub fn JetStream.consumers(js: JetStream, c: Client, stream: str) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    names(js, c, "CONSUMER.NAMES.$stream", "consumers")?
+}
+
+pub fn JetStream.delete_consumer(js: JetStream, c: Client, stream: str, name: str) needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    check_name(name)?
+    let _ = call(js, c, "CONSUMER.DELETE.$stream.$name", .Null)?
+}
+
+// Publishing.
+
+/// Stores a message and waits until the server says that it has it.
+///
+/// If the connection breaks, the message is sent again within `JetStream.limit`, and an id makes
+/// sure that it is stored only once. Fails with `.NoResponders` if no stream takes this subject.
+/// After a `.Conn` the message may be stored or not.
+pub fn JetStream.publish(js: JetStream, c: Client, subject: str, payload: [u8]) -> Stored needs { std.tasks.Tasks } fails { Error } {
+    js.publish_with(c, NewMessage { subject: subject.clone(), payload: payload.to_vec() })?
+}
+
+pub fn JetStream.publish_with(js: JetStream, c: Client, message: NewMessage) -> Stored needs { std.tasks.Tasks } fails { Error } {
+    let all = js.publish_all(c, [message.clone()])
+    match all[0] {
+        .Ok(s) => s.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Stores many messages without waiting for each. The result says for every one what became of it,
+/// in the same order.
+///
+/// They are usually stored in this order, but not if some had to be sent again.
+pub fn JetStream.publish_all(js: JetStream, c: Client, messages: Vec<NewMessage>) -> Vec<Result<Stored, Error>> needs { std.tasks.Tasks } {
+    let work = std.sync.Mutex.new(Posting { fates: Vec.filled(messages.len(), .None), unheard: Vec.filled(messages.len(), 0), tokens: Map.new(), nobody: [], error: .None })
+    // Room for repetitions. An answer that finds none only leads to another one.
+    let inbox: std.sync.Channel<Message> = std.sync.Channel.new(std.num.min(messages.len(), WINDOW) * 2 + 8)
+    // A channel closes with its last sink, and at times no request is open.
+    let keeper = inbox.sink()
+    let first = c.subs.with { mut r =>
+        let n = r.last + 1
+        r.last += messages.len()
+        n
+    }
+    let ended: Option<Error> = try {
+        with_timeout(js.limit) { publish_loop(c, js.limit, messages, first, inbox, work)? }
+        .None
+    } catch {
+        std.tasks.Timeout { .. } => .Some(.Conn(.Timeout))
+        e => .Some(e)
+    }
+    let Posting { fates, unheard, tokens, nobody, error: _ } = std.sync.Mutex.into_inner(move work)
+    for token in tokens.keys() { close_request(c, token) }
+    std.sync.Sink.release(move keeper)
+    std.sync.Channel.release(move inbox)
+    let why = ended ?? .Conn(.Timeout)
+    let all: Vec<Result<Stored, Error>> = []
+    for i in 0..fates.len() {
+        match fates[i] {
+            .Some(r) => all.push(r.clone()),
+            .None => all.push(.Err(if nobody.contains(i) && unheard[i] == 0 && why == .Conn(.Timeout) { .NoResponders } else { why.clone() })),
+        }
+    }
+    all
+}
+
+/// Where a call of `publish_all` stands.
+priv struct Posting {
+    fates: Vec<Option<Result<Stored, Error>>>
+    /// How many copies of each were sent and never answered. With one, it may be stored after all.
+    unheard: Vec<u64>
+    /// Which message an answer is for. Repetitions have a token of their own.
+    tokens: Map<u64, u64>
+    /// Those where the server said that no stream wants them. That can also mean that it is just starting.
+    nobody: Vec<u64>
+    error: Option<Error>
+}
+
+priv fn publish_loop(
+    c: Client,
+    limit: std.time.Duration,
+    messages: Vec<NewMessage>,
+    first: u64,
+    inbox: std.sync.Channel<Message>,
+    work: std.sync.Mutex<Posting>,
+) fails { Error } {
+    let next: u64 = 0
+    let left = messages.len()
+    let open: u64 = 0
+    let era = c.reconnects()
+    let quiet: u64 = 0
+    while left > 0 {
+        while next < messages.len() && open < WINDOW {
+            open += 1
+            if !submit(c, messages[next], first, next, inbox, work)? {
+                open -= 1
+                left -= 1
+            }
+            next += 1
+        }
+        if left == 0 { return }
+        match inbox.recv_timeout(LOOK) {
+            .Ok(m) => if settle_stored(c, m, work) {
+                open -= 1
+                left -= 1
+            },
+            .Err(.Timeout) => {
+                if c.stopped() is .Some(e) { fail e.clone() }
+                quiet += LOOK
+                // What was on its way is lost with a connection. Without a break an answer can
+                // still get lost while a cluster changes its mind, so ask once more at half time.
+                let now = c.reconnects()
+                let half = std.num.max(limit.ns, 0).to_u64() / 2
+                let all = now != era || quiet >= half && quiet < half + LOOK
+                era = now
+                let again = work.with { mut w =>
+                    let list: Vec<u64> = []
+                    for i in 0..next { if w.fates[i] is .None && (all || w.nobody.contains(i)) { list.push(i) } }
+                    list
+                }
+                for i in again { let _ = submit(c, messages[i], first, i, inbox, work)? }
+            }
+            .Err(.Closed) => {
+                // `with_timeout` cancels as well, and then doesn't always say that it did.
+                fail c.stopped() ?? .Conn(.Timeout)
+            }
+        }
+    }
+}
+
+/// Sends one message. Returns whether there is an answer to wait for.
+priv fn submit(c: Client, m: NewMessage, first: u64, i: u64, inbox: std.sync.Channel<Message>, work: std.sync.Mutex<Posting>) -> bool fails { Error } {
+    let headers = m.headers.clone()
+    headers.add("Nats-Msg-Id", m.id ?? "${c.mark}-${first + i}")
+    if m.expect_last is .Some(n) { headers.add("Nats-Expected-Last-Sequence", "$n") }
+    if m.expect_last_on_subject is .Some(n) { headers.add("Nats-Expected-Last-Subject-Sequence", "$n") }
+    let .Some(token) = open_request(c, inbox) else { fail c.stopped() ?? .Conn(.Closed) }
+    work.with { mut w =>
+        w.tokens.insert(token, i)
+        w.unheard[i] += 1
+    }
+    let sent = try c.publish_with(m.subject, m.payload, PublishOptions { reply: .Some("${c.inbox}.$token"), headers })
+    if sent is .Err(e) {
+        if e is .Conn(_) { fail e.clone() }
+        // The message itself is at fault.
+        work.with { mut w => w.fates[i] = .Some(.Err(e.clone())) }
+        return false
+    }
+    true
+}
+
+/// Takes an answer. Returns whether it decided the fate of a message.
+priv fn settle_stored(c: Client, m: Message, work: std.sync.Mutex<Posting>) -> bool {
+    let .Some(token) = (try std.num.parse_u64(m.subject[c.inbox.len() + 1..])).ok() else { return false }
+    work.with { mut w =>
+        let .Some(i) = w.tokens.remove(token) else { return false }
+        w.unheard[i] -= 1
+        if !(w.fates[i] is .None) { return false }
+        if m.status == .Some(503) && m.payload.is_empty() {
+            if !w.nobody.contains(i) { w.nobody.push(i) }
+            return false
+        }
+        w.fates[i] = .Some(try read_stored(m.payload))
+        true
+    }
+}
+
+// Helpers.
+
+priv fn prefix(js: JetStream) -> str {
+    match js.domain {
+        .Some(d) => "$$JS.$d.API",
+        .None => "$$JS.API",
+    }
+}
+
+priv fn call(js: JetStream, c: Client, what: str, body: std.json.Value) -> std.json.Value needs { std.tasks.Tasks } fails { Error } {
+    let text = if body.is_null() { "" } else { body.encode() }
+    read_reply(c.request("${prefix(js)}.$what", std.bytes.of_str(text), js.limit)?.payload)?
+}
+
+/// A list that comes in pages.
+priv fn names(js: JetStream, c: Client, what: str, key: str) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    let all: Vec<str> = []
+    loop {
+        let o = std.json.object()
+        put_num(mut o, "offset", .Some(all.len()))
+        let page = call(js, c, what, std.json.ObjectBuilder.finish(move o))?
+        let found = texts(page, key)
+        for x in found { all.push(x.clone()) }
+        if found.is_empty() || all.len() >= num(page, "total") { return all }
+    }
+}
+
+priv fn look_up(js: JetStream, c: Client, stream: str, body: std.json.Value) -> Option<Record> needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    match (try call(js, c, "STREAM.MSG.GET.$stream", body)) {
+        .Ok(v) => .Some(read_record(v)?),
+        // No message found. A missing stream has the same code, but another number.
+        .Err(.Api { err_code: 10037, .. }) => .None,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn put_consumer(js: JetStream, c: Client, stream: str, config: ConsumerConfig, action: str) -> ConsumerInfo needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    check_name(config.name)?
+    let o = std.json.object()
+    put_text(mut o, "stream_name", stream)
+    o.push("config", write_consumer(config))
+    put_text(mut o, "action", action)
+    read_consumer(call(js, c, "CONSUMER.CREATE.$stream.${config.name}", std.json.ObjectBuilder.finish(move o))?)?
+}

@@ -1,0 +1,392 @@
+/// What JetStream's calls look like. All of it is JSON. Pure: no I/O.
+namespace vircolac.nats
+
+/// What a stream keeps messages for.
+@derive(Copy, Eq, Show)
+pub enum Retention {
+    /// Until one of the limits is reached.
+    Limits
+    /// Until every consumer has acknowledged them. Without consumers nothing is kept.
+    Interest
+    /// Until one consumer has acknowledged them.
+    WorkQueue
+}
+
+@derive(Copy, Eq, Show)
+pub enum Storage { File, Memory }
+
+/// What happens at a limit: the oldest messages go, or new ones are refused.
+@derive(Copy, Eq, Show)
+pub enum Discard { Old, New }
+
+/// A stream stores what is published to its subjects. No limit means what the server allows.
+@derive(Eq, Show)
+pub struct StreamConfig {
+    pub name: str
+    pub subjects: Vec<str> = []
+    pub description: str = ""
+    pub storage: Storage = .File
+    pub retention: Retention = .Limits
+    pub discard: Discard = .Old
+    pub max_messages: Option<u64> = .None
+    pub max_per_subject: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+    pub max_message_size: Option<u64> = .None
+    pub max_age: Option<std.time.Duration> = .None
+    /// How long the server remembers ids, to drop messages that come again. Two minutes if not set.
+    pub duplicate_window: Option<std.time.Duration> = .None
+    /// How many servers of a cluster keep a copy.
+    pub replicas: u64 = 1
+    /// Every other setting, under the names the server uses. So a configuration that was read can
+    /// be changed and written back without losing anything.
+    pub other: Vec<Setting> = []
+}
+
+@derive(Eq, Show)
+pub struct Setting {
+    pub name: str
+    pub value: std.json.Value
+}
+
+@derive(Eq, Show)
+pub struct StreamInfo {
+    pub config: StreamConfig
+    pub messages: u64
+    pub bytes: u64
+    pub first_sequence: u64
+    pub last_sequence: u64
+    pub consumers: u64
+}
+
+/// Where a new consumer starts.
+@derive(Eq, Show)
+pub enum Start {
+    First
+    /// With the last message.
+    Last
+    /// With the last message of each subject.
+    LastPerSubject
+    /// With what is stored from now on.
+    New
+    Sequence(u64)
+    /// Like `2026-01-31T12:00:00Z`.
+    Time(str)
+}
+
+/// Which messages have to be acknowledged. The others come again.
+@derive(Copy, Eq, Show)
+pub enum AckPolicy {
+    Each
+    /// One acknowledgement covers all the messages before it, too.
+    UpTo
+    Nothing
+}
+
+/// A consumer is the server's note of how far the readers of a stream have come.
+@derive(Eq, Show)
+pub struct ConsumerConfig {
+    pub name: str
+    /// A consumer that isn't durable disappears once nobody has used it for `inactive_threshold`.
+    pub durable: bool = true
+    pub description: str = ""
+    pub start: Start = .First
+    /// Only messages on these subjects. All of them if it is empty.
+    pub filters: Vec<str> = []
+    pub ack: AckPolicy = .Each
+    /// How long the server waits for an acknowledgement before it sends a message again. 30 seconds if not set.
+    pub ack_wait: Option<std.time.Duration> = .None
+    /// How often to send a message at most. For ever if not set.
+    pub max_deliver: Option<u64> = .None
+    /// How many messages may wait for an acknowledgement at once. 1,000 if not set.
+    pub max_ack_pending: Option<u64> = .None
+    pub inactive_threshold: Option<std.time.Duration> = .None
+    /// Every other setting, as in `StreamConfig`.
+    pub other: Vec<Setting> = []
+}
+
+@derive(Eq, Show)
+pub struct ConsumerInfo {
+    pub stream: str
+    pub config: ConsumerConfig
+    /// Messages that were never sent to anyone.
+    pub pending: u64
+    /// Messages that were sent and wait for an acknowledgement.
+    pub unacknowledged: u64
+    pub redelivered: u64
+    /// Everything up to this one is acknowledged, counted in the stream.
+    pub acknowledged_sequence: u64
+}
+
+/// The server's word that a message is stored.
+@derive(Eq, Show)
+pub struct Stored {
+    pub stream: str
+    pub sequence: u64
+    /// The stream had a message with this id already, and kept that one. Normal after a repetition.
+    pub duplicate: bool
+}
+
+/// A message as it lies in a stream.
+@derive(Eq, Show)
+pub struct Record {
+    pub subject: str
+    pub sequence: u64
+    pub headers: Headers
+    pub payload: Vec<u8>
+    pub time: str
+}
+
+/// Names become tokens of subjects, and files on the server.
+priv fn check_name(name: str) fails { Error } {
+    let ok = !name.is_empty() && name.len() <= 255 && is_queue(name)
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '.' || b == '*' || b == '>' || b == '/' || b == '\\' { ok = false }
+    }
+    if !ok { fail .Invalid(.Name) }
+}
+
+/// The body of a reply, or the error in it.
+priv fn read_reply(raw: [u8]) -> std.json.Value fails { Error } {
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .BadReply }
+    if !v.is_object() { fail .BadReply }
+    if v.get_view("error") is .Some(e) && e.is_object() {
+        fail .Api { code: num(e, "code"), err_code: num(e, "err_code"), reason: text(e, "description") }
+    }
+    v
+}
+
+priv fn text(v: std.json.Value, name: str) -> str {
+    let .Some(x) = v.get_view(name) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// Zero if it is missing: the server leaves out many zeros.
+priv fn num(v: std.json.Value, name: str) -> u64 { positive(v, name) ?? 0 }
+
+/// `.None` if it is missing, zero or negative, which all mean "no limit".
+priv fn positive(v: std.json.Value, name: str) -> Option<u64> {
+    let .Some(x) = v.get_view(name) else { return .None }
+    let n = x.as_u64() ?? 0
+    if n == 0 { .None } else { .Some(n) }
+}
+
+priv fn span(v: std.json.Value, name: str) -> Option<std.time.Duration> {
+    let n = positive(v, name)?
+    if n > std.i64.MAX.to_u64() { return .None }
+    .Some(std.time.Duration { ns: n.to_i64() })
+}
+
+priv fn texts(v: std.json.Value, name: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let .Some(list) = v.get_view(name) else { return all }
+    if !list.is_array() { return all }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) && x.as_str() is .Some(s) { all.push(s.clone()) } }
+    all
+}
+
+/// The settings that aren't in `known`.
+priv fn others(v: std.json.Value, known: [str]) -> Vec<Setting> {
+    let all: Vec<Setting> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let mine = false
+            for k in known { if k == keys[i] { mine = true } }
+            if !mine { all.push(Setting { name: keys[i].clone(), value: values[i].clone() }) }
+        }
+    }
+    all
+}
+
+priv fn put_text(mut o: std.json.ObjectBuilder, name: str, value: str) {
+    if !value.is_empty() { o.push(name, .Str(value.clone())) }
+}
+
+priv fn put_num(mut o: std.json.ObjectBuilder, name: str, value: Option<u64>) {
+    if value is .Some(n) { o.push(name, std.json.Value.from_u64(n)) }
+}
+
+priv fn put_span(mut o: std.json.ObjectBuilder, name: str, value: Option<std.time.Duration>) {
+    if value is .Some(d) { o.push(name, std.json.Value.from_i64(d.ns)) }
+}
+
+priv fn put_texts(mut o: std.json.ObjectBuilder, name: str, value: Vec<str>) {
+    if value.is_empty() { return }
+    let items: buf<std.json.Value> = std.buf.new()
+    for x in value { items.push(.Str(x.clone())) }
+    o.push(name, .List { items })
+}
+
+priv fn write_stream(s: StreamConfig) -> std.json.Value {
+    let o = std.json.object()
+    put_text(mut o, "name", s.name)
+    put_text(mut o, "description", s.description)
+    put_texts(mut o, "subjects", s.subjects)
+    put_text(mut o, "storage", match s.storage { .File => "file", .Memory => "memory" })
+    put_text(mut o, "retention", match s.retention { .Limits => "limits", .Interest => "interest", .WorkQueue => "workqueue" })
+    put_text(mut o, "discard", match s.discard { .Old => "old", .New => "new" })
+    put_num(mut o, "max_msgs", s.max_messages)
+    put_num(mut o, "max_msgs_per_subject", s.max_per_subject)
+    put_num(mut o, "max_bytes", s.max_bytes)
+    put_num(mut o, "max_msg_size", s.max_message_size)
+    put_span(mut o, "max_age", s.max_age)
+    put_span(mut o, "duplicate_window", s.duplicate_window)
+    put_num(mut o, "num_replicas", .Some(s.replicas))
+    for x in s.other { o.push(x.name, x.value) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn read_stream(v: std.json.Value) -> StreamInfo fails { Error } {
+    let .Some(c) = v.get_view("config") else { fail .BadReply }
+    let name = text(c, "name")
+    if name.is_empty() { fail .BadReply }
+    let config = StreamConfig {
+        name
+        subjects: texts(c, "subjects")
+        description: text(c, "description")
+        storage: match text(c, "storage") { "file" => .File, "memory" => .Memory, _ => fail .BadReply }
+        retention: match text(c, "retention") { "limits" => .Limits, "interest" => .Interest, "workqueue" => .WorkQueue, _ => fail .BadReply }
+        discard: match text(c, "discard") { "old" => .Old, "new" => .New, _ => fail .BadReply }
+        max_messages: positive(c, "max_msgs")
+        max_per_subject: positive(c, "max_msgs_per_subject")
+        max_bytes: positive(c, "max_bytes")
+        max_message_size: positive(c, "max_msg_size")
+        max_age: span(c, "max_age")
+        duplicate_window: span(c, "duplicate_window")
+        replicas: std.num.max(num(c, "num_replicas"), 1)
+        other: others(c, ["name", "subjects", "description", "storage", "retention", "discard", "max_msgs", "max_msgs_per_subject", "max_bytes", "max_msg_size", "max_age", "duplicate_window", "num_replicas"])
+    }
+    let state = v.get("state") ?? .Null
+    StreamInfo {
+        config
+        messages: num(state, "messages")
+        bytes: num(state, "bytes")
+        first_sequence: num(state, "first_seq")
+        last_sequence: num(state, "last_seq")
+        consumers: num(state, "consumer_count")
+    }
+}
+
+priv fn write_consumer(c: ConsumerConfig) -> std.json.Value {
+    let o = std.json.object()
+    put_text(mut o, "name", c.name)
+    if c.durable { put_text(mut o, "durable_name", c.name) }
+    put_text(mut o, "description", c.description)
+    match c.start {
+        .First => put_text(mut o, "deliver_policy", "all"),
+        .Last => put_text(mut o, "deliver_policy", "last"),
+        .LastPerSubject => put_text(mut o, "deliver_policy", "last_per_subject"),
+        .New => put_text(mut o, "deliver_policy", "new"),
+        .Sequence(n) => {
+            put_text(mut o, "deliver_policy", "by_start_sequence")
+            put_num(mut o, "opt_start_seq", .Some(n))
+        }
+        .Time(t) => {
+            put_text(mut o, "deliver_policy", "by_start_time")
+            put_text(mut o, "opt_start_time", t)
+        }
+    }
+    // Servers before 2.10 know only the singular.
+    if c.filters.len() == 1 { put_text(mut o, "filter_subject", c.filters[0]) } else { put_texts(mut o, "filter_subjects", c.filters) }
+    put_text(mut o, "ack_policy", match c.ack { .Each => "explicit", .UpTo => "all", .Nothing => "none" })
+    put_span(mut o, "ack_wait", c.ack_wait)
+    put_num(mut o, "max_deliver", c.max_deliver)
+    put_num(mut o, "max_ack_pending", c.max_ack_pending)
+    put_span(mut o, "inactive_threshold", c.inactive_threshold)
+    for x in c.other { o.push(x.name, x.value) }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn read_consumer(v: std.json.Value) -> ConsumerInfo fails { Error } {
+    let .Some(c) = v.get_view("config") else { fail .BadReply }
+    let name = text(v, "name")
+    if name.is_empty() { fail .BadReply }
+    let filters = texts(c, "filter_subjects")
+    let one = text(c, "filter_subject")
+    if !one.is_empty() { filters.push(one) }
+    let config = ConsumerConfig {
+        name
+        durable: !text(c, "durable_name").is_empty()
+        description: text(c, "description")
+        start: match text(c, "deliver_policy") {
+            "all" => .First,
+            "last" => .Last,
+            "last_per_subject" => .LastPerSubject,
+            "new" => .New,
+            "by_start_sequence" => .Sequence(num(c, "opt_start_seq")),
+            "by_start_time" => .Time(text(c, "opt_start_time")),
+            _ => fail .BadReply,
+        }
+        filters
+        ack: match text(c, "ack_policy") { "explicit" => .Each, "all" => .UpTo, "none" => .Nothing, _ => fail .BadReply }
+        ack_wait: span(c, "ack_wait")
+        max_deliver: positive(c, "max_deliver")
+        max_ack_pending: positive(c, "max_ack_pending")
+        inactive_threshold: span(c, "inactive_threshold")
+        other: others(c, ["name", "durable_name", "description", "deliver_policy", "opt_start_seq", "opt_start_time", "filter_subject", "filter_subjects", "ack_policy", "ack_wait", "max_deliver", "max_ack_pending", "inactive_threshold"])
+    }
+    ConsumerInfo {
+        stream: text(v, "stream_name")
+        config
+        pending: num(v, "num_pending")
+        unacknowledged: num(v, "num_ack_pending")
+        redelivered: num(v, "num_redelivered")
+        acknowledged_sequence: num(v.get("ack_floor") ?? .Null, "stream_seq")
+    }
+}
+
+priv fn read_stored(raw: [u8]) -> Stored fails { Error } {
+    let v = read_reply(raw)?
+    let found = Stored { stream: text(v, "stream"), sequence: num(v, "seq"), duplicate: (v.get("duplicate") ?? .Null).as_bool() ?? false }
+    if found.stream.is_empty() || found.sequence == 0 { fail .BadReply }
+    found
+}
+
+priv fn read_record(v: std.json.Value) -> Record fails { Error } {
+    let .Some(m) = v.get_view("message") else { fail .BadReply }
+    let (_, _, headers) = parse_headers(unpack(text(m, "hdrs"))?)
+    let found = Record { subject: text(m, "subject"), sequence: num(m, "seq"), headers, payload: unpack(text(m, "data"))?, time: text(m, "time") }
+    if found.sequence == 0 { fail .BadReply }
+    found
+}
+
+priv fn unpack(data: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) catch { _ => fail .BadReply }
+}
+
+/// A message from a consumer, and where it stands. Acknowledge it when the work is done.
+@derive(Eq, Show)
+pub struct Delivery {
+    pub message: Message
+    pub stream: str
+    pub consumer: str
+    /// Its place in the stream. It stays the same when the message comes again.
+    pub sequence: u64
+    /// `1` the first time, more if it comes again.
+    pub attempt: u64
+    /// How many messages the consumer still has after this one.
+    pub pending: u64
+    /// When it was stored, in nanoseconds since 1970.
+    pub time: u64
+}
+
+/// Everything about a delivery stands in the subject for its acknowledgement:
+/// `$JS.ACK.<stream>.<consumer>.<attempt>.<sequence>.<consumer's sequence>.<time>.<pending>`, and
+/// on newer servers with `<domain>.<account>` after `ACK`, and maybe more at the end.
+priv fn read_delivery(m: Message) -> Delivery fails { Error } {
+    let .Some(reply) = m.reply else { fail .BadReply }
+    let parts = reply.split(".")
+    if parts.len() < 9 || parts[0] != "$$JS" || parts[1] != "ACK" { fail .BadReply }
+    let at: u64 = if parts.len() == 9 { 2 } else if parts.len() >= 11 { 4 } else { fail .BadReply }
+    Delivery {
+        message: m.clone()
+        stream: parts[at].clone()
+        consumer: parts[at + 1].clone()
+        attempt: digits(parts[at + 2])?
+        sequence: digits(parts[at + 3])?
+        time: digits(parts[at + 5])?
+        pending: digits(parts[at + 6])?
+    }
+}
+
+priv fn digits(s: str) -> u64 fails { Error } { std.num.parse_u64(s) catch { _ => fail .BadReply } }

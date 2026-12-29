@@ -11,6 +11,8 @@ pub struct Client {
     priv options: Options
     /// Replies to this client's requests arrive under this subject.
     priv inbox: str
+    /// Starts the ids that JetStream tells repeated messages by. Not the inbox, which must stay secret.
+    priv mark: str
     /// The connection `open` made, until `run` takes it.
     priv first: std.sync.Mutex<Option<Connection>>
     priv servers: std.sync.Mutex<vircolac.Servers>
@@ -109,12 +111,14 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
     let servers = vircolac.Servers.parse(urls, SCHEME) catch { e => fail .Conn(e) }
     let inbox = new_inbox()?
     let seed = random_seed()?
+    let mark = std.enc.hex_str(random(9)?)
     let first = open_any(mut servers, options)?
     if options.discover { servers.learn(first.info.connect_urls, SCHEME) }
     let info = first.info.clone()
     Client {
         options: options.clone()
         inbox
+        mark
         first: std.sync.Mutex.new(.Some(move first))
         servers: std.sync.Mutex.new(servers)
         seed
@@ -465,7 +469,7 @@ priv fn came_up(c: Client, info: Info) {
 priv fn subscribe_again(mut lines: std.bytes.Bytes, sid: Sid, slot: Slot) {
     if slot.ending { return }
     // It was valid the first time.
-    write_subscribe(mut lines, slot.filter, slot.queue, sid) catch { Invalid.Subject | Invalid.Queue | Invalid.Reply | Invalid.Header => return }
+    write_subscribe(mut lines, slot.filter, slot.queue, sid) catch { Invalid.Subject | Invalid.Queue | Invalid.Reply | Invalid.Header | Invalid.Name => return }
     if slot.after is .Some(n) && n > slot.delivered {
         if MaxMessages.check(n - slot.delivered) is .Some(left) { write_unsubscribe(mut lines, sid, .Some(left)) }
     }

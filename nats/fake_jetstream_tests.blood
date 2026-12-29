@@ -1,0 +1,179 @@
+/// JetStream for the fake server: one stream, KEEP, which takes `keep.>`, and one consumer, `w`.
+/// It outlives connections. Tests make it misbehave by changing its fields.
+namespace vircolac.nats
+
+priv struct Kept {
+    id: str
+    subject: str
+    headers: Headers
+    payload: Vec<u8>
+    /// How often it was sent to the consumer.
+    attempt: u64
+    /// On its way to be acknowledged.
+    out: bool
+    done: bool
+}
+
+priv struct FakePull {
+    reply: str
+    left: u64
+    /// In milliseconds.
+    time: u64
+    beat: u64
+    quiet: u64
+}
+
+struct FakeStream {
+    /// Stores this many messages without saying so.
+    swallow: u64 = 0
+    /// Stores one message, then hangs up instead of answering.
+    cut: bool = false
+    /// There is no stream for this many publishes.
+    absent: u64 = 0
+    /// The same, but after the next `cut`.
+    absent_later: u64 = 0
+    /// Refuses this subject.
+    refused: str = ""
+    /// The consumer isn't there. Like the real one, it doesn't answer pulls then.
+    gone: bool = false
+    /// Loses this many pulls.
+    deaf: u64 = 0
+    /// Ends the next pull with this, for example `409 Leadership Change`.
+    notice: str = ""
+
+    kept: Vec<Kept> = []
+    pulls: Vec<FakePull> = []
+    /// What clients did with deliveries, such as `1 +ACK`.
+    acks: Vec<str> = []
+    /// The bodies of the pulls that arrived.
+    asked: Vec<str> = []
+    publishes: u64 = 0
+    /// About how many milliseconds have passed.
+    clock: u64 = 0
+}
+
+/// Where a message goes, and the message.
+priv struct Answer {
+    to: str
+    message: Message
+}
+
+priv fn is_stored(subject: str) -> bool { subject.starts_with("keep.") || subject.starts_with("$$JS.") }
+
+/// Delivers by reply subject: messages of a consumer keep the subject they were published to.
+priv fn route(subs: Vec<FakeSub>, answers: Vec<Answer>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for a in answers { for s in subs { if s.left != .Some(0) && filter_matches(s.filter, a.to) { server_write_message(mut out, s.sid, a.message) } } }
+    out
+}
+
+priv fn notice(to: str, status: u16, reason: str, left: Option<u64>) -> Answer {
+    let headers = Headers.new()
+    if left is .Some(n) { headers.add("Nats-Pending-Messages", "$n") }
+    Answer { to: to.clone(), message: Message { subject: to.clone(), reply: .None, headers, status: .Some(status), payload: [], reason: reason.clone() } }
+}
+
+priv fn text_answer(to: str, body: str) -> Answer {
+    Answer { to: to.clone(), message: Message { subject: to.clone(), reply: .None, headers: Headers.new(), status: .None, payload: std.bytes.of_str(body) } }
+}
+
+/// The answers, and whether to hang up afterwards.
+fn FakeStream.take(mut j: FakeStream, subject: str, reply: Option<str>, headers: Headers, payload: Vec<u8>) -> (Vec<Answer>, bool) {
+    let to = (reply ?? "").clone()
+    let body = std.text.from_utf8_lossy(payload)
+    if subject.starts_with("$$JS.ACK.KEEP.w.") {
+        let n = (try std.num.parse_u64(subject.split(".")[5])).ok() ?? 1
+        j.acks.push("$n $body")
+        if body == "+ACK" || body.starts_with("+TERM") { j.kept[n - 1].done = true }
+        if body.starts_with("-NAK") { j.kept[n - 1].out = false }
+        let out = j.deliver()
+        if !to.is_empty() { out.push(text_answer(to, "")) }
+        return (out, false)
+    }
+    if subject == "$$JS.API.CONSUMER.MSG.NEXT.KEEP.w" {
+        j.asked.push(body.clone())
+        if j.gone { return ([], false) }
+        if j.deaf > 0 {
+            j.deaf -= 1
+            return ([], false)
+        }
+        if !j.notice.is_empty() {
+            let code = (try std.num.parse_u64(j.notice[..3])).ok() ?? 409
+            let words = j.notice[4..].clone()
+            j.notice = ""
+            return ([notice(to, code.to_u16(), words, .None)], false)
+        }
+        let v = std.json.Value.parse(body) ?? .Null
+        // One that doesn't say how long to wait would wait for long.
+        let time = if body.contains("\"no_wait\":true") { 0 } else if v.get_view("expires") is .Some(_) { num(v, "expires") / 1_000_000 } else { 60_000 }
+        j.pulls.push(FakePull { reply: to.clone(), left: num(v, "batch"), time, beat: num(v, "idle_heartbeat") / 1_000_000, quiet: 0 })
+        let out = j.deliver()
+        // Without time to wait, it says at once that there is no more.
+        for i in 0..j.pulls.len() { if j.pulls[i].time == 0 && j.pulls[i].left > 0 { out.push(notice(j.pulls[i].reply, 404, "No Messages", .None)) } }
+        j.pulls.retain({ p => p.time > 0 })
+        return (out, false)
+    }
+    if subject.starts_with("$$JS.API.CONSUMER.INFO.KEEP.") {
+        let there = subject.ends_with(".w") && !j.gone
+        return ([text_answer(to, if there { "{\"stream_name\":\"KEEP\",\"name\":\"w\",\"config\":{\"durable_name\":\"w\",\"deliver_policy\":\"all\",\"ack_policy\":\"explicit\"}}" } else { "{\"error\":{\"code\":404,\"err_code\":10014,\"description\":\"consumer not found\"}}" })], false)
+    }
+    if subject.starts_with("$$JS.") { return ([notice(to, 503, "", .None)], false) }
+
+    j.publishes += 1
+    if j.absent > 0 {
+        j.absent -= 1
+        return ([notice(to, 503, "", .None)], false)
+    }
+    if subject == j.refused { return ([text_answer(to, "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence\"}}")], false) }
+    let id = headers.first("Nats-Msg-Id") ?? ""
+    let at: u64 = 0
+    for i in 0..j.kept.len() { if j.kept[i].id == id { at = i + 1 } }
+    let double = at > 0
+    if !double {
+        j.kept.push(Kept { id, subject: subject.clone(), headers: headers.clone(), payload: payload.clone(), attempt: 0, out: false, done: false })
+        at = j.kept.len()
+    }
+    if j.cut {
+        j.cut = false
+        j.absent = j.absent_later
+        return ([], true)
+    }
+    let out = j.deliver()
+    if j.swallow > 0 { j.swallow -= 1 } else { out.push(text_answer(to, if double { "{\"stream\":\"KEEP\", \"seq\":$at,\"duplicate\": true}" } else { "{\"stream\":\"KEEP\", \"seq\":$at}" })) }
+    (out, false)
+}
+
+fn FakeStream.deliver(mut j: FakeStream) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    for i in 0..j.kept.len() {
+        if j.kept[i].out || j.kept[i].done { continue }
+        if j.pulls.is_empty() { break }
+        j.kept[i].out = true
+        j.kept[i].attempt += 1
+        let k = j.kept[i].clone()
+        let back = "$$JS.ACK.KEEP.w.${k.attempt}.${i + 1}.${i + 1}.1700000000000000000.${j.kept.len() - i - 1}"
+        out.push(Answer { to: j.pulls[0].reply.clone(), message: Message { subject: k.subject, reply: .Some(back), headers: k.headers, status: .None, payload: k.payload } })
+        j.pulls[0].left -= 1
+        j.pulls[0].quiet = 0
+        if j.pulls[0].left == 0 { let _ = try j.pulls.remove(0) }
+    }
+    out
+}
+
+/// A millisecond has passed.
+fn FakeStream.tick(mut j: FakeStream) -> Vec<Answer> {
+    j.clock += 1
+    let out = j.deliver()
+    for i in 0..j.pulls.len() {
+        let p = j.pulls[i].clone()
+        p.time -= 1
+        p.quiet += 1
+        if p.time == 0 { out.push(notice(p.reply, 408, "Request Timeout", .Some(p.left))) } else if p.beat > 0 && p.quiet >= p.beat {
+            p.quiet = 0
+            out.push(notice(p.reply, 100, "Idle Heartbeat", .None))
+        }
+        j.pulls[i] = p
+    }
+    j.pulls.retain({ p => p.time > 0 })
+    out
+}
