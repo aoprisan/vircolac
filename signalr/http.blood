@@ -1,18 +1,11 @@
-/// The little HTTP/1.1 that it takes to negotiate and to open a WebSocket.
+/// The HTTP/1.1 for the negotiation, beyond what core has for WebSockets.
 namespace vircolac.signalr
 
-const MOST_HEAD: u64 = 65_536
 const MOST_BODY: u64 = 1_048_576
 
 pub struct Header {
     pub name: str
     pub value: str
-}
-
-struct Head {
-    status: u16
-    /// With names in lower case.
-    headers: Vec<Header>
 }
 
 /// Headers that belong to the client or the protocol.
@@ -22,21 +15,12 @@ const TAKEN: Vec<str> = ["host", "connection", "upgrade", "content-length", "tra
 priv fn check_headers(headers: Vec<Header>) fails { Invalid } {
     for h in headers {
         let name = std.text.lower(h.name)
-        if name.is_empty() || !is_name(name) || TAKEN.contains(name) || name.starts_with("sec-websocket-") { fail .Header }
+        if name.is_empty() || !vircolac.is_http_name(name) || TAKEN.contains(name) || name.starts_with("sec-websocket-") { fail .Header }
         for b in std.bytes.of_str(h.value) { if b < 0x20 && b != 9 || b == 0x7F { fail .Header } }
     }
 }
 
-priv fn check_token(token: str) fails { Invalid } { if token.is_empty() || !is_visible(token) { fail .Token } }
-
-priv fn is_name(name: str) -> bool {
-    let marks = b"!#$%&'*+-.^_`|~"
-    for b in std.bytes.of_str(name) {
-        let ok = b >= 0x30 && b <= 0x39 || b >= 0x41 && b <= 0x5A || b >= 0x61 && b <= 0x7A || std.bytes.find_byte_opt(marks, b) is .Some(_)
-        if !ok { return false }
-    }
-    true
-}
+priv fn check_token(token: str) fails { Invalid } { if token.is_empty() || !vircolac.is_visible(token) { fail .Token } }
 
 /// A request without a body. The parts were checked before.
 priv fn write_request(mut out: std.bytes.Bytes, method: str, target: str, host: str, token: Option<str>, headers: Vec<Header>, last: str) {
@@ -46,46 +30,8 @@ priv fn write_request(mut out: std.bytes.Bytes, method: str, target: str, host: 
     out.push_str("$last\r\n")
 }
 
-/// Everything up to the empty line of a response.
-priv fn decode_head(raw: [u8]) -> vircolac.Step<Head> fails { ProtocolError } {
-    let end = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
-    if end >= MOST_HEAD { fail .Http }
-    if end == raw.len() { return .More }
-    let lines = std.text.from_utf8_lossy(raw[..end]).split("\r\n")
-    let first = lines[0]
-    // `HTTP/1.1 101 Switching Protocols`. The words are optional.
-    if !first.starts_with("HTTP/1.") || first.len() < 12 { fail .Http }
-    let parts = first.split(" ")
-    if parts.len() < 2 || parts[0].len() != 8 || parts[1].len() != 3 { fail .Http }
-    let status = std.num.parse_u64(parts[1]) catch { _ => fail .Http }
-    if status < 100 { fail .Http }
-    let headers: Vec<Header> = []
-    for i in 1..lines.len() {
-        let line = lines[i]
-        let colon = line.find(":") catch { std.NotFound { .. } => fail .Http }
-        // This also refuses lines that go on from the one before, which HTTP has given up.
-        if colon == 0 || !is_name(line[..colon]) { fail .Http }
-        headers.push(Header { name: std.text.lower(line[..colon]), value: line[colon + 1..].trim().clone() })
-    }
-    .Frame { value: Head { status: status.to_u16(), headers }, used: end + 4 }
-}
-
-fn Head.get(h: Head, name: str) -> Option<str> {
-    for x in h.headers { if x.name == name { return .Some(x.value.clone()) } }
-    .None
-}
-
-/// Whether a header that lists words has this one.
-fn Head.lists(h: Head, name: str, word: str) -> bool {
-    for x in h.headers {
-        if x.name != name { continue }
-        for part in x.value.split(",") { if std.text.lower(part.trim()) == word { return true } }
-    }
-    false
-}
-
 /// The body, once all of it is there. `ended` says that nothing more will come.
-priv fn whole_body(h: Head, raw: [u8], ended: bool) -> Option<Vec<u8>> fails { ProtocolError } {
+priv fn whole_body(h: vircolac.HttpHead, raw: [u8], ended: bool) -> Option<Vec<u8>> fails { ProtocolError } {
     if raw.len() > MOST_BODY { fail .Http }
     if !(h.get("transfer-encoding") is .None) {
         if !h.lists("transfer-encoding", "chunked") { fail .Http }

@@ -35,6 +35,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 19. **Services.** In `nats/`: `service_codec.blood` (pure) says what services tell about themselves, after ADR-32 of `nats-io/nats-architecture-and-design`; `service.blood` runs and finds them. Endpoints are loops like subscriptions, so there are no groups: a group is only the beginning of a subject. Checked by hand against nats-server 2.10.22 and 2.15.4, with the Go client on either side.
 
+20. **NATS over WebSocket.** `core/web_transport.blood` is a layer over any transport, like the one for TLS, so the NATS client only had to accept `ws://` and `wss://`. The frames and the bit of HTTP moved from `signalr` to `core`, which both now use. Checked with all NATS self-checks against nats-server 2.10.22 and 2.15.4, and over `wss://`.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

@@ -77,6 +77,10 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 
+- Only whoever has claimed a WebSocket (`Web.busy`) may send on it: a pong in the middle of a frame breaks the connection. Never mask while holding the lock: a slow reader gets cut off by the server.
+- A layer that gets a write of `0` from below has to keep what it framed or sealed already, and must not frame it again (`owed` in `core/web_transport.blood` and `tls/transport.blood`).
+- In `INFO`, `tls_required` is about the plain port, also when it comes over a WebSocket.
+
 ## Where things stand
 
 `docs/PLAN.md` has the remaining milestones. Commit per milestone.

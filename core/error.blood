@@ -17,6 +17,8 @@ pub enum ConnError {
     TlsUnavailable
     /// The TLS handshake or a later record was refused, for example because of the certificate.
     TlsFailed { reason: str }
+    /// No WebSocket: the server declined, broke the rules, or the provided transport has none.
+    WebSocketFailed { reason: str }
     /// The operating system reported a failure during `op`.
     Io { op: str, reason: str }
 }

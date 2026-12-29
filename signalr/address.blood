@@ -23,7 +23,7 @@ priv fn read_address(url: str) -> Address fails { vircolac.ConnError } {
     let path: str = if u.path.is_empty() { "/" } else { u.path.clone() }
     let query: str = u.query ?? ""
     // These end up in the first line of a request.
-    if !path.starts_with("/") || !is_visible(path) || !is_visible(query) || !is_visible(u.host) { fail bad_url(url) }
+    if !path.starts_with("/") || !vircolac.is_visible(path) || !vircolac.is_visible(query) || !vircolac.is_visible(u.host) { fail bad_url(url) }
     Address { to, path, query }
 }
 
@@ -33,18 +33,8 @@ priv fn bad_url(url: str) -> vircolac.ConnError {
     .BadUrl { url: if shown.contains("@") { "***" } else { shown } }
 }
 
-/// ASCII without blanks or control characters.
-priv fn is_visible(text: str) -> bool {
-    for b in std.bytes.of_str(text) { if b < 0x21 || b > 0x7E { return false } }
-    true
-}
-
 /// What goes into the header `Host`.
-fn Address.host(a: Address) -> str {
-    let usual: u64 = if a.to.tls { 443 } else { 80 }
-    let host: str = if a.to.host.contains(":") { "[${a.to.host}]" } else { a.to.host.clone() }
-    if a.to.port.to_u64() == usual { host } else { "$host:${a.to.port.to_u64()}" }
-}
+fn Address.host(a: Address) -> str { a.to.http_host() }
 
 /// The path and query of the negotiation.
 fn Address.negotiation(a: Address) -> str {

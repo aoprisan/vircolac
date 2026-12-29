@@ -1,0 +1,146 @@
+/// WebSocket frames (RFC 6455), for the clients that need them. Pure: the client half, and enough
+/// of the server's for tests.
+namespace vircolac
+
+/// The server sent something that makes no sense.
+@derive(Copy, Eq, Show)
+pub enum WebFault {
+    /// The answer to a request.
+    Http
+    /// A frame, or the order of frames.
+    Frame
+    /// More than was allowed.
+    TooLarge
+}
+
+@derive(Copy, Eq, Show)
+pub enum WebKind { More, Text, Binary, Close, Ping, Pong }
+
+@derive(Eq, Show)
+pub struct WebFrame {
+    /// The last one of its message.
+    pub last: bool
+    pub kind: WebKind
+    pub payload: Vec<u8>
+}
+
+/// What comes before the payload of a frame.
+@derive(Copy, Eq, Show)
+pub struct WebFrameHead {
+    pub last: bool
+    pub kind: WebKind
+    pub size: u64
+}
+
+/// What the server has to answer to this key.
+pub fn accept_key(key: str) -> str {
+    std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard)
+}
+
+priv fn number_of(k: WebKind) -> u8 {
+    match k { .More => 0, .Text => 1, .Binary => 2, .Close => 8, .Ping => 9, .Pong => 10 }
+}
+
+priv fn kind_of(n: u8) -> Option<WebKind> {
+    match n {
+        0 => .Some(.More),
+        1 => .Some(.Text),
+        2 => .Some(.Binary),
+        8 => .Some(.Close),
+        9 => .Some(.Ping),
+        10 => .Some(.Pong),
+        _ => .None,
+    }
+}
+
+/// `mask` is four bytes that nobody can guess, or nothing for a server.
+pub fn write_web_frame(mut out: std.bytes.Bytes, kind: WebKind, payload: [u8], mask: [u8]) {
+    let masked: u8 = if mask.is_empty() { 0 } else { 0x80 }
+    out.push_byte(0x80 | number_of(kind))
+    let size = payload.len()
+    if size < 126 {
+        out.push_byte(masked | size.to_u8())
+    } else if size < 65_536 {
+        out.push_byte(masked | 126)
+        out.push_u16_be(size.to_u16())
+    } else {
+        out.push_byte(masked | 127)
+        out.push_u64_be(size)
+    }
+    if mask.is_empty() {
+        out.push_bytes(payload)
+        return
+    }
+    out.push_bytes(mask)
+    // The mask over and over, because long pieces go much faster than single bytes.
+    let pattern: Vec<u8> = []
+    for i in 0..std.num.min(size, 4096) { pattern.push(mask[i % mask.len()]) }
+    let _ = out.write_spare(size) { mut w =>
+        let at: u64 = 0
+        while at < size {
+            let n = std.num.min(size - at, pattern.len())
+            w.push_xor(payload[at..at + n], pattern[..n])
+            at += n
+        }
+    }
+}
+
+/// The start of a frame, without its payload. `masked` says whether the frames come from a client:
+/// it has to mask them, and a server must not.
+pub fn decode_web_head(raw: [u8], masked: bool) -> Step<WebFrameHead> fails { WebFault } {
+    if raw.len() < 2 { return .More }
+    // The bits in between are for extensions, and we agreed to none.
+    if raw[0] & 0x70 != 0 { fail .Frame }
+    let last = raw[0] & 0x80 != 0
+    let kind = kind_of(raw[0] & 0x0F) ?? { fail .Frame }
+    if (raw[1] & 0x80 != 0) != masked { fail .Frame }
+    let size = raw[1].to_u64() & 0x7F
+    let at: u64 = 2
+    // Frames that steer the connection are short and in one piece.
+    if kind.steers() && (size > 125 || !last) { fail .Frame }
+    if size == 126 {
+        if raw.len() < 4 { return .More }
+        size = raw[2].to_u64() << 8 | raw[3].to_u64()
+        at = 4
+        if size < 126 { fail .Frame }
+    } else if size == 127 {
+        if raw.len() < 10 { return .More }
+        size = 0
+        for i in 2u64..10 { size = size << 8 | raw[i].to_u64() }
+        at = 10
+        // The highest bit has to be clear.
+        if size < 65_536 || size > std.i64.MAX.to_u64() { fail .Frame }
+    }
+    if masked {
+        at += 4
+        if raw.len() < at { return .More }
+    }
+    .Frame { value: WebFrameHead { last, kind, size }, used: at }
+}
+
+/// A whole frame with at most `max` bytes in it.
+pub fn decode_web_frame(raw: [u8], max: u64, masked: bool) -> Step<WebFrame> fails { WebFault } {
+    let .Frame { value: head, used: at } = decode_web_head(raw, masked)? else { return .More }
+    if head.size > max { fail .TooLarge }
+    if raw.len() - at < head.size { return .More }
+    let payload = raw[at..at + head.size].to_vec()
+    if masked { for i in 0..head.size { payload[i] = payload[i] ^ raw[at - 4 + i % 4] } }
+    .Frame { value: WebFrame { last: head.last, kind: head.kind, payload }, used: at + head.size }
+}
+
+/// Whether this kind steers the connection, instead of carrying a message.
+pub fn WebKind.steers(k: WebKind) -> bool { number_of(k) >= 8 }
+
+/// Checks that the frames of a message come one after the other, as they must. `open` says whether
+/// a message has begun, and so does the answer.
+pub fn WebFrameHead.follow(h: WebFrameHead, open: bool) -> bool fails { WebFault } {
+    if h.kind.steers() { return open }
+    // Only a message that has begun can go on, and only one at a time.
+    if (h.kind == .More) != open { fail .Frame }
+    !h.last
+}
+
+/// The same for a whole frame.
+pub fn WebFrame.follow(f: WebFrame, open: bool) -> bool fails { WebFault } {
+    WebFrameHead { last: f.last, kind: f.kind, size: f.payload.len() }.follow(open)?
+}

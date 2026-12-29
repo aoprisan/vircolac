@@ -1,0 +1,267 @@
+/// A web server on the simulated network that sends back what it gets.
+namespace vircolac
+
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Dns.Memory,
+    std.sys.Random.Fixed,
+    std.tasks.Tasks.Deterministic,
+    std.tasks.SimClock,
+    Transport.Tcp,
+}
+
+/// A poor connection: it takes a few bytes at a time, and often none. It brings five, even if asked
+/// for fewer, as TLS can.
+priv layer Narrow: Transport needs { Transport, std.tasks.Tasks } {
+    let turn: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn connect(to: Endpoint, timeout: std.time.Duration) -> std.os.Fd fails { ConnError } { Transport.connect(to, timeout)? }
+    fn upgrade_tls(fd: std.os.Fd, host: str) fails { ConnError } { Transport.upgrade_tls(fd, host)? }
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, _max: u64) -> Read fails { ConnError } { Transport.read(fd, mut into, 5)? }
+    fn write(fd: std.os.Fd, bytes: std.bytes.Bytes, at: u64) -> u64 fails { ConnError } {
+        let n = turn.with { mut t =>
+            t += 1
+            t
+        }
+        if n % 5 == 0 { return 0 }
+        // Lets the other task in, as a socket does that is slow.
+        std.tasks.sleep(std.time.millis(1)) ?? ()
+        let some = std.bytes.Bytes.new()
+        some.push_bytes(bytes.view_range(at, std.num.min(bytes.len(), at + 7)))
+        Transport.write(fd, some, 0)?
+    }
+    fn close(move fd: std.os.Fd) { Transport.close(move fd) }
+}
+
+/// What the fake server does.
+@derive(Copy, Eq)
+priv enum Act {
+    /// Every message comes back in two pieces, with a ping between them.
+    Echo
+    /// The first message comes back, then a goodbye.
+    Goodbye
+    /// The answer to the request.
+    Status { code: u16 }
+    WrongKey
+    Extension
+    NotHttp
+    Mute
+    /// Instead of the message, a frame that nobody may send.
+    Masked
+    Unasked
+}
+
+priv struct Seen {
+    request: str
+    pongs: u64
+    closes: u64
+    /// Everything it got in messages.
+    text: Vec<u8>
+}
+
+priv fn serve(listener: std.os.Fd, act: Act, seen: std.sync.Mutex<Seen>) needs { std.sys.Net, std.tasks.Tasks } {
+    let fd = loop {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(found) => break found,
+            .Err(_) => {}
+        }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+    }
+    let _done: Option<()> = try serve_one(fd, act, seen)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn hear(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop {
+        match (try std.sys.Net.recv_upto(fd, mut into, 4096)) {
+            .Ok(n) => return n > 0,
+            .Err(e) => if e.kind != .WouldBlock { return false },
+        }
+        std.tasks.sleep(std.time.millis(1))?
+    }
+}
+
+priv fn say(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } { let _ = std.sys.Net.send(fd, std.bytes.of_str(text))? }
+
+priv fn serve_one(fd: std.os.Fd, act: Act, seen: std.sync.Mutex<Seen>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled, WebFault } {
+    let raw = std.bytes.Bytes.new()
+    let end: u64 = loop {
+        let at = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+        if at < raw.len() { break at + 4 }
+        if !hear(fd, mut raw)? { return }
+    }
+    let request = std.text.from_utf8_lossy(raw.view_range(0, end))
+    seen.with { mut s => s.request = request.clone() }
+    raw.consume(end)
+    if act == .Mute {
+        while hear(fd, mut raw)? {}
+        return
+    }
+    if act is .Status { code } {
+        say(fd, "HTTP/1.1 $code No\r\n\r\n")?
+        return
+    }
+    if act == .NotHttp {
+        say(fd, "INFO {}\r\n\r\n")?
+        return
+    }
+    let key = request.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0].clone()
+    let accept = accept_key(if act == .WrongKey { "x" } else { key })
+    let more = if act == .Extension { "Sec-WebSocket-Extensions: permessage-deflate\r\n" } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n$more\r\n")
+    // Right behind the answer, as NATS does with its INFO.
+    write_web_frame(mut out, .Binary, b"hi ", [])
+    let _ = std.sys.Net.send(fd, out)?
+    let frames = FrameBuffer.new()
+    frames.push(raw)
+    loop {
+        while frames.next<WebFrame, WebFault>({ b => decode_web_frame(b, 100_000, true)? })? is .Some(f) {
+            let back = std.bytes.Bytes.new()
+            match f.kind {
+                .Pong => seen.with { mut s => if f.payload == b"there?" { s.pongs += 1 } },
+                .Close => {
+                    seen.with { mut s => s.closes += 1 }
+                    return
+                }
+                _ => {
+                    seen.with { mut s => for b in f.payload { s.text.push(b) } }
+                    if act == .Masked { write_web_frame(mut back, .Binary, f.payload, [1, 2, 3, 4]) }
+                    if act == .Unasked { write_web_frame(mut back, .More, f.payload, []) }
+                    if act == .Echo {
+                        let half = f.payload.len() / 2
+                        back.push_byte(2)
+                        back.push_byte(half.to_u8())
+                        back.push_bytes(f.payload[..half])
+                        write_web_frame(mut back, .Ping, b"there?", [])
+                        write_web_frame(mut back, .More, f.payload[half..], [])
+                    }
+                    if act == .Goodbye {
+                        write_web_frame(mut back, .Binary, f.payload, [])
+                        write_web_frame(mut back, .Close, [3, 232], [])
+                    }
+                }
+            }
+            let _ = std.sys.Net.send(fd, back)?
+        }
+        let some = std.bytes.Bytes.new()
+        if !hear(fd, mut some)? { return }
+        frames.push(some)
+    }
+}
+
+/// Connects, writes `texts` one by one while reading, until `want` bytes have come or it is over.
+priv fn talk(url: str, texts: Vec<str>, want: u64) -> str needs { Transport, std.tasks.Tasks } fails { ConnError } {
+    let to = Endpoint.parse(url, Scheme { plain: "nats", tls: "tls", port: 4222, web: true })?
+    let fd = Transport.connect(to, std.time.millis(200))?
+    let got = scope {
+        let out = fork { send_each(fd, texts) }
+        let r = try read_until(fd, want)
+        // Lets the last answers go out.
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+        std.tasks.Task.cancel(move out)
+        r
+    }
+    Transport.close(move fd)
+    got?
+}
+
+priv fn send_each(fd: std.os.Fd, texts: Vec<str>) needs { Transport, std.tasks.Tasks } {
+    for t in texts {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(t)
+        if (try write_all(fd, raw)) is .Err(_) { return }
+    }
+}
+
+priv fn read_until(fd: std.os.Fd, want: u64) -> str needs { Transport, std.tasks.Tasks } fails { ConnError } {
+    let all = std.bytes.Bytes.new()
+    while all.len() < want {
+        match Transport.read(fd, mut all, 9)? {
+            .Idle => std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => fail .Cancelled },
+            .End => break,
+            .Got { .. } => {}
+        }
+    }
+    std.text.from_utf8_lossy(all)
+}
+
+/// Runs `talk` against the fake server.
+priv fn visit(act: Act, texts: Vec<str>, want: u64) -> (Result<str, ConnError>, Seen) needs { Transport, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(80), std.sys.ListenOptions {})?
+    let seen = std.sync.Mutex.new(Seen { request: "", pongs: 0, closes: 0, text: [] })
+    let got = scope {
+        let server = fork { serve(listener, act, seen) }
+        let r = try talk("ws://me:secret@127.0.0.1/in?a=b", texts, want)
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+        std.tasks.Task.cancel(move server)
+        r
+    }
+    std.sys.Net.close_quiet(move listener)
+    (got, std.sync.Mutex.into_inner(move seen))
+}
+
+priv fn lines(n: u64) -> Vec<str> {
+    let all: Vec<str> = []
+    for i in 0..n { all.push("line number $i;") }
+    all
+}
+
+test "sim: a stream of bytes comes through a WebSocket whole" {
+    provide { Sim, WebSockets } {
+        let texts = lines(8)
+        let whole = std.text.join(texts, "")
+        let (got, seen) = visit(.Echo, texts, whole.len() + 3)?
+        assert got == .Ok("hi $whole")
+        assert seen.pongs > 0
+        assert seen.request.starts_with("GET /in?a=b HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        // Passwords go to NATS, not into the request.
+        assert !seen.request.contains("secret")
+    }
+}
+
+test "sim: answers never land in the middle of a frame, however narrow the way" {
+    provide { Sim, Narrow, WebSockets } {
+        let texts = lines(12)
+        let whole = std.text.join(texts, "")
+        let (got, seen) = visit(.Echo, texts, whole.len() + 3)?
+        std.test.assert_eq_str("came back", if got is .Ok(x) { x.clone() } else { "$got" }, "hi $whole")
+        std.test.assert_eq_str("arrived", std.text.from_utf8_lossy(seen.text), whole)
+        assert seen.pongs > 0
+    }
+}
+
+test "sim: a goodbye ends the stream and gets its answer" {
+    provide { Sim, WebSockets } {
+        let (got, seen) = visit(.Goodbye, ["one"], 1000)?
+        assert got == .Ok("hi one") && seen.closes == 1
+    }
+}
+
+test "sim: says why there is no WebSocket" {
+    provide { Sim, WebSockets } {
+        for (act, why) in [
+            (Act.Status { code: 404 }, "the server answered with status 404"),
+            (Act.WrongKey, "the server didn't agree"),
+            (Act.Extension, "the server didn't agree"),
+            (Act.NotHttp, "the answer isn't HTTP"),
+            (Act.Masked, "broken frame"),
+            (Act.Unasked, "frames in the wrong order"),
+        ] {
+            let (got, _) = visit(act, ["x"], 100)?
+            assert got == .Err(.WebSocketFailed { reason: why.clone() })
+        }
+        let (late, _) = visit(.Mute, ["x"], 100)?
+        assert late == .Err(.Timeout)
+    }
+}
+
+test "sim: without the layer, or without TLS below it, nothing is sent" {
+    provide { Sim } {
+        let (got, seen) = visit(.Echo, ["x"], 100)?
+        assert got is .Err(.WebSocketFailed { .. }) && seen.request.is_empty()
+        provide { WebSockets } { assert (try talk("wss://127.0.0.1:80/", ["x"], 100)) is .Err(_) }
+    }
+}

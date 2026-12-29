@@ -19,6 +19,39 @@ test "a TLS scheme can have a port of its own" {
     assert Endpoint.parse("h", s)?.port == 1883
 }
 
+test "reads the URLs of WebSockets, where the protocol has them" {
+    let s = Scheme { plain: "nats", tls: "tls", port: 4222, web: true }
+    let a = Endpoint.parse("wss://u:p@Example.org/nats/in?tenant=a%20b", s)?
+    assert a == Endpoint { host: "example.org", port: 443, tls: true, userinfo: "u:p", web: .Some("/nats/in?tenant=a%20b") }
+    assert a.http_host() == "example.org"
+    let b = Endpoint.parse("ws://[::1]:8080", s)?
+    assert b.web == .Some("/") && b.port == 8080 && !b.tls && b.http_host() == "[::1]:8080"
+    assert Endpoint.parse("ws://h", s)?.port == 80
+    assert Endpoint.parse("h", s)?.web is .None
+    assert (try Endpoint.parse("ws://h", test_scheme())) is .Err(.BadUrl { .. })
+    // A path can't end a line of the request early.
+    let odd = Endpoint.parse("ws://h/a b\r\nX: y?\r\nZ: ö", s)?
+    assert is_visible(odd.web ?? "")
+    assert (try Endpoint.parse("ws://h:0/x?token=secret", s)) == .Err(.BadUrl { url: "ws://h:0/x" })
+}
+
+test "servers that are announced over a WebSocket get one, too" {
+    let s = Scheme { plain: "nats", tls: "tls", port: 4222, web: true }
+    let all = Servers.parse("wss://u:p@a.test/in, nats://b", s)?
+    all.learn(["10.0.0.2:443", "a.test:443"], s)
+    assert all.count() == 3
+    assert all.next().web is .None
+    let found = all.next()
+    assert found.web == .Some("/in") && found.tls && found.userinfo == "u:p" && found.certificate_name() == "a.test"
+    assert all.next().host == "a.test"
+}
+
+test "two paths of one web server are two servers" {
+    let s = Scheme { plain: "nats", tls: "tls", port: 4222, web: true }
+    let all = Servers.parse("ws://h/a,ws://h/b", s)?
+    assert all.next().web == .Some("/b") && all.next().web == .Some("/a")
+}
+
 test "refuses bad endpoints without leaking the password" {
     let s = test_scheme()
     for bad in ["http://h", "nats://", "nats://h:0", "nats://h:99999", ""] {

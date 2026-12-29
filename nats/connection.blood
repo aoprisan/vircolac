@@ -1,6 +1,6 @@
 namespace vircolac.nats
 
-const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "nats", tls: "tls", port: 4222 }
+const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "nats", tls: "tls", port: 4222, web: true }
 
 pub struct Options {
     /// Shown in the server's monitoring.
@@ -76,8 +76,9 @@ priv fn shake_hands(
         .Err(why) => fail .Rejected(why),
         _ => fail .Protocol(.UnknownOp),
     }
-    let tls = to.tls || info.tls_required
-    if tls {
+    // Over a WebSocket, TLS came first, and what INFO says is about the plain port.
+    let upgrade = to.web is .None && (to.tls || info.tls_required)
+    if upgrade {
         // Say so before the server takes our handshake for bad NATS commands.
         if !info.tls_required && !info.tls_available { fail .Conn(.TlsUnavailable) }
         // Plain bytes that arrived after INFO would be read as if TLS had protected them.
@@ -85,7 +86,7 @@ priv fn shake_hands(
         vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) }
     }
     let out = std.bytes.Bytes.new()
-    write_connect(mut out, Hello { name: options.name.clone(), auth: auth.clone(), echo: options.echo, tls, nonce: info.nonce.clone() })
+    write_connect(mut out, Hello { name: options.name.clone(), auth: auth.clone(), echo: options.echo, tls: to.tls || upgrade, nonce: info.nonce.clone() })
     write_ping(mut out)
     vircolac.write_all(fd, out) catch { e => fail .Conn(e) }
     // The server answers a bad CONNECT with -ERR, and a good one only with our PONG.

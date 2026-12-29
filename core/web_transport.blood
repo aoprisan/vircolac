@@ -1,0 +1,299 @@
+/// WebSockets on top of a plain transport, for protocols that are a stream of bytes.
+namespace vircolac
+
+/// Adds `ws://` and `wss://` to the transport below it. Other connections pass through.
+///
+/// ```
+/// provide { vircolac.Transport.Tcp, vircolac.WebSockets } { .. }
+/// ```
+///
+/// `wss://` also needs a TLS layer, between the two. Then TLS comes first, before any request.
+pub layer WebSockets: Transport needs { Transport, std.sys.Random, std.tasks.Tasks } {
+    let lines: std.sync.Mutex<Vec<WebLine>> = std.sync.Mutex.new([])
+    defer end_lines(move lines)
+
+    fn connect(to: Endpoint, timeout: std.time.Duration) -> std.os.Fd fails { ConnError } {
+        let .Some(path) = to.web else { return Transport.connect(to, timeout)? }
+        let plain = Endpoint { host: to.host.clone(), port: to.port, tls: to.tls, userinfo: "" }
+        let fd = Transport.connect(plain, timeout)?
+        let opened: Result<Web, ConnError> = try { with_timeout(timeout) { .Ok(open_web(fd, to, path)?) } } catch {
+            std.tasks.Timeout { .. } => .Err(.Timeout)
+            e => .Err(e)
+        }
+        match move opened {
+            .Ok(web) => {
+                lines.with { mut all => all.push(WebLine { fd: number(fd), state: std.sync.Shared.new_mutex(move web) }) }
+                fd
+            }
+            .Err(e) => {
+                Transport.close(move fd)
+                fail e
+            }
+        }
+    }
+
+    fn upgrade_tls(fd: std.os.Fd, host: str) fails { ConnError } { Transport.upgrade_tls(fd, host)? }
+
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Read fails { ConnError } {
+        match move find(lines, fd) {
+            .Some(line) => {
+                defer end_line(move line)
+                read_web(fd, line, mut into, max)?
+            }
+            .None => Transport.read(fd, mut into, max)?,
+        }
+    }
+
+    fn write(fd: std.os.Fd, bytes: std.bytes.Bytes, at: u64) -> u64 fails { ConnError } {
+        match move find(lines, fd) {
+            .Some(line) => {
+                defer end_line(move line)
+                write_web(fd, line, bytes, at)?
+            }
+            .None => Transport.write(fd, bytes, at)?,
+        }
+    }
+
+    /// Doesn't say goodbye: with a peer that has stopped reading, that could block for ever.
+    fn close(move fd: std.os.Fd) {
+        forget(lines, fd)
+        Transport.close(move fd)
+    }
+}
+
+/// The most that goes into one frame.
+const WEB_CHUNK: u64 = 65_536
+
+/// One WebSocket. One task may read while another writes; two readers may not.
+priv struct Web {
+    /// Received and not yet read.
+    rx: std.bytes.Bytes
+    /// What is still to come of the current frame.
+    left: u64
+    /// A message is still going on.
+    open: bool
+    /// The server has said goodbye.
+    over: bool
+    /// The answer to a ping or a goodbye. A newer one replaces it, which the protocol allows.
+    reply: Option<WebFrame>
+    /// Somebody is sending. Both the reader, with its answers, and the writer can.
+    busy: bool
+    /// Framed, but the socket was full.
+    unsent: std.bytes.Bytes
+    /// How many bytes of the writer are in frames already, though it wasn't told yet.
+    owed: u64
+}
+
+priv linear struct WebLine {
+    fd: i32
+    state: std.sync.Shared<std.sync.Mutex<Web>>
+}
+
+priv fn number(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }
+
+priv fn find(lines: std.sync.Mutex<Vec<WebLine>>, fd: std.os.Fd) -> Option<WebLine> {
+    let wanted = number(fd)
+    lines.with { mut all =>
+        for l in all { if l.fd == wanted { return .Some(WebLine { fd: wanted, state: l.state.share() }) } }
+        .None
+    }
+}
+
+priv fn forget(lines: std.sync.Mutex<Vec<WebLine>>, fd: std.os.Fd) {
+    let gone = number(fd)
+    lines.with { mut all =>
+        let old = std.mem.replace(mut all, [])
+        std.Vec.drain_with(move old) { move l => if l.fd == gone { end_line(move l) } else { all.push(move l) } }
+    }
+}
+
+priv fn end_lines(move lines: std.sync.Mutex<Vec<WebLine>>) {
+    std.Vec.drain_with(std.sync.Mutex.into_inner(move lines)) { move l => end_line(move l) }
+}
+
+priv fn end_line(move l: WebLine) {
+    let WebLine { fd: _, state } = move l
+    std.sync.Shared.release_mutex_with(move state) { move _s => }
+}
+
+/// TLS if the URL asks for it, then the request, then the server's yes.
+priv fn open_web(fd: std.os.Fd, to: Endpoint, path: str) -> Web needs { Transport, std.sys.Random, std.tasks.Tasks } fails { ConnError } {
+    if to.tls { Transport.upgrade_tls(fd, to.certificate_name())? }
+    let key = std.enc.base64_str(random(16)?, .Standard)
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET $path HTTP/1.1\r\nHost: ${to.http_host()}\r\n${upgrade_headers(key)}\r\n")
+    write_all(fd, request)?
+    let frames = FrameBuffer.new()
+    loop {
+        let head = frames.next<HttpHead, WebFault>({ raw => decode_http_head(raw)? }) catch { _ => fail refused("the answer isn't HTTP") }
+        if head is .Some(h) {
+            if h.status != 101 { fail refused("the server answered with status ${h.status}") }
+            if !h.upgrades(key) { fail refused("the server didn't agree") }
+            break
+        }
+        frames.read_more(fd)?
+    }
+    // The first frames can come right behind the answer.
+    compact(mut frames)
+    Web { rx: frames.bytes, left: 0, open: false, over: false, reply: .None, busy: false, unsent: std.bytes.Bytes.new(), owed: 0 }
+}
+
+priv fn refused(reason: str) -> ConnError { .WebSocketFailed { reason: reason.clone() } }
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ConnError } {
+    std.sys.Random.bytes(n) catch { _ => fail .Io { op: "random", reason: "no random bytes" } }
+}
+
+priv fn read_web(
+    fd: std.os.Fd,
+    line: WebLine,
+    mut into: std.bytes.Bytes,
+    max: u64,
+) -> Read needs { Transport, std.sys.Random } fails { ConnError } {
+    loop {
+        let before = into.len()
+        let going = line.state.with_mutex { mut w => open_frames(mut w, mut into, max) }
+        if going is .Err(e) { fail e.clone() }
+        // If the writer is at it, it takes the answer along.
+        let mine = line.state.with_mutex { mut w => if w.reply is .None { false } else { claim(mut w) } }
+        if mine { let _ = send_frames(fd, line, std.bytes.Bytes.new(), 0)? }
+        if into.len() > before { return .Got { bytes: into.len() - before } }
+        if going is .Ok(false) { return .End }
+        // The lock is free while this waits, so that another task can write.
+        let rest = line.state.with_mutex { mut w => if w.rx.is_empty() { w.left } else { 0 } }
+        if rest > 0 {
+            // Inside a frame there is nothing to unpack.
+            let start = into.len()
+            let got = Transport.read(fd, mut into, std.num.min(rest, max))?
+            let .Got { .. } = got else { return got }
+            // The layer below may bring more than that, as TLS does: it is part of the next frame.
+            let mine = std.num.min(into.len() - start, rest)
+            line.state.with_mutex { mut w =>
+                w.rx.push_bytes(into.view_range(start + mine, into.len()))
+                w.left -= mine
+            }
+            into.truncate(start + mine)
+            return .Got { bytes: mine }
+        }
+        let raw = std.bytes.Bytes.new()
+        match Transport.read(fd, mut raw, max)? {
+            .Got { .. } => { let _ = line.state.with_mutex { mut w => w.rx.push_bytes(raw) } }
+            .Idle => return .Idle,
+            .End => return .End,
+        }
+    }
+}
+
+/// Unpacks what has arrived, up to `max` bytes. `.Ok(false)` once the server has said goodbye.
+priv fn open_frames(mut w: Web, mut into: std.bytes.Bytes, max: u64) -> Result<bool, ConnError> {
+    let full = into.len() + max
+    let at: u64 = 0
+    let going: Result<bool, ConnError> = loop {
+        if w.over { break .Ok(false) }
+        if w.left > 0 {
+            // Large frames pass through piece by piece, so nobody can make us keep one.
+            let n = std.num.min(std.num.min(w.left, w.rx.len() - at), full - into.len())
+            if n == 0 { break .Ok(true) }
+            into.push_bytes(w.rx.view_range(at, at + n))
+            at += n
+            w.left -= n
+            continue
+        }
+        let head = match (try decode_web_head(w.rx.view_range(at, w.rx.len()), false)) {
+            .Ok(.Frame { value, used }) => (value, used),
+            .Ok(.More) => break .Ok(true),
+            .Err(_) => break .Err(refused("broken frame")),
+        }
+        let (h, used) = head
+        if h.kind.steers() {
+            if w.rx.len() - at < used + h.size { break .Ok(true) }
+            let payload = w.rx.view_range(at + used, at + used + h.size).to_vec()
+            at += used + h.size
+            match h.kind {
+                .Ping => { w.reply = .Some(WebFrame { last: true, kind: .Pong, payload }) }
+                .Close => {
+                    w.reply = .Some(WebFrame { last: true, kind: .Close, payload })
+                    w.over = true
+                }
+                _ => {}
+            }
+            continue
+        }
+        match (try h.follow(w.open)) {
+            .Ok(open) => { w.open = open }
+            .Err(_) => break .Err(refused("frames in the wrong order")),
+        }
+        at += used
+        w.left = h.size
+    }
+    w.rx.consume(at)
+    going
+}
+
+/// Asks for the right to send.
+priv fn claim(mut w: Web) -> bool {
+    if w.busy { return false }
+    w.busy = true
+    true
+}
+
+/// Frames the next bytes and sends them. Answers `0` while the socket is full or the reader sends
+/// an answer, and then expects the same bytes again.
+priv fn write_web(
+    fd: std.os.Fd,
+    line: WebLine,
+    bytes: std.bytes.Bytes,
+    at: u64,
+) -> u64 needs { Transport, std.sys.Random } fails { ConnError } {
+    if at >= bytes.len() { return 0 }
+    let mine = line.state.with_mutex { mut w => claim(mut w) }
+    if !mine { return 0 }
+    if !send_frames(fd, line, bytes, at)? { return 0 }
+    line.state.with_mutex { mut w => std.mem.replace(mut w.owed, 0) }
+}
+
+/// Sends the bytes from `at` on, if there are any, and answers of the reader. Only for whoever has
+/// claimed that. Returns whether all of it went out.
+priv fn send_frames(fd: std.os.Fd, line: WebLine, bytes: std.bytes.Bytes, at: u64) -> bool needs { Transport, std.sys.Random } fails { ConnError } {
+    let from = at
+    loop {
+        let masks = random(8)?
+        // Masking takes a while, and the reader needs the lock: so that happens outside of it.
+        let next = line.state.with_mutex { mut w => next_frames(mut w, bytes.len() - from) }
+        let Next { out: batch, size, reply } = move next
+        if size > 0 { write_web_frame(mut batch, .Binary, bytes.view_range(from, from + size), masks[..4]) }
+        if reply is .Some(f) { write_web_frame(mut batch, f.kind, f.payload, masks[4..]) }
+        if batch.is_empty() { return true }
+        from = bytes.len()
+        let sent: u64 = 0
+        while sent < batch.len() {
+            let n = Transport.write(fd, batch, sent)?
+            if n == 0 {
+                line.state.with_mutex { mut w =>
+                    w.unsent.push_bytes(batch.view_range(sent, batch.len()))
+                    w.busy = false
+                }
+                return false
+            }
+            sent += n
+        }
+    }
+}
+
+/// What has to go out next: the rest of last time, new bytes, and an answer.
+priv struct Next {
+    out: std.bytes.Bytes
+    size: u64
+    reply: Option<WebFrame>
+}
+
+/// `more` says how many new bytes there are. With nothing left, this gives back the right to send.
+priv fn next_frames(mut w: Web, more: u64) -> Next {
+    let out = std.mem.replace(mut w.unsent, std.bytes.Bytes.new())
+    // Bytes that are in frames already must not go out again.
+    let size: u64 = if w.owed == 0 { std.num.min(more, WEB_CHUNK) } else { 0 }
+    w.owed += size
+    let reply: Option<WebFrame> = std.mem.replace(mut w.reply, .None)
+    if out.is_empty() && size == 0 && reply is .None { w.busy = false }
+    Next { out, size, reply }
+}

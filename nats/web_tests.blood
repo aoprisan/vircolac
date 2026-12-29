@@ -1,0 +1,108 @@
+/// The client over a WebSocket: a gateway in front of the fake server.
+namespace vircolac.nats
+
+/// Lets one client after the other in on port 80, and passes everything on to port 4222.
+priv fn gateway(front: std.os.Fd, clients: u64) needs { vircolac.Transport, std.sys.Net, std.tasks.Tasks } {
+    for _i in 0..clients {
+        let near = loop {
+            match move (try std.sys.Net.accept_nonblocking(front)) {
+                .Ok(found) => break found,
+                .Err(_) => {}
+            }
+            if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+        }
+        let to = vircolac.Endpoint { host: "127.0.0.1", port: 4222, tls: false, userinfo: "" }
+        match move (try vircolac.Transport.connect(to, std.time.seconds(1))) {
+            .Ok(far) => {
+                let _over: Option<()> = try pass_on(near, far)
+                vircolac.Transport.close(move far)
+            }
+            .Err(_) => {}
+        }
+        std.sys.Net.close_quiet(move near)
+    }
+}
+
+/// Reads what is there. `false` when it is over.
+priv fn sip(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { vircolac.Transport } {
+    match (try vircolac.Transport.read(fd, mut into, 4096)) {
+        .Ok(.End) | .Err(_) => false,
+        .Ok(_) => true,
+    }
+}
+
+priv fn pass_on(near: std.os.Fd, far: std.os.Fd) needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError, vircolac.WebFault } {
+    let request = std.bytes.Bytes.new()
+    let end: u64 = loop {
+        let at = std.bytes.find(request, 0, request.len(), b"\r\n\r\n")
+        if at < request.len() { break at + 4 }
+        if !sip(near, mut request) { return }
+        std.tasks.sleep(std.time.millis(1)) ?? ()
+    }
+    let text = std.text.from_utf8_lossy(request)
+    let key = text.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0].clone()
+    let hello = std.bytes.Bytes.new()
+    hello.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${vircolac.accept_key(key)}\r\n\r\n")
+    vircolac.write_all(near, hello)?
+    let frames = vircolac.FrameBuffer.new()
+    frames.push(request.view_range(end, request.len()))
+    loop {
+        let up = std.bytes.Bytes.new()
+        while frames.next<vircolac.WebFrame, vircolac.WebFault>({ b => vircolac.decode_web_frame(b, 1_000_000, true)? })? is .Some(f) { up.push_bytes(f.payload) }
+        vircolac.write_all(far, up)?
+        let down = std.bytes.Bytes.new()
+        let alive = sip(far, mut down)
+        if down.len() > 0 {
+            let out = std.bytes.Bytes.new()
+            vircolac.write_web_frame(mut out, .Binary, down, [])
+            vircolac.write_all(near, out)?
+        }
+        if !alive { return }
+        let more = std.bytes.Bytes.new()
+        if !sip(near, mut more) { return }
+        frames.push(more)
+        std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled { .. } => return }
+    }
+}
+
+test "sim: works over a WebSocket, and comes back over one" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(80), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move front)
+        scope {
+            // What INFO says about TLS is for the plain port, and doesn't matter here.
+            let server = fork { serve_each(f, [Script { tls_required: true }, Script { tls_required: true }]) }
+            defer std.tasks.Task.cancel(move server)
+            let door = fork { gateway(front, 2) }
+            defer std.tasks.Task.cancel(move door)
+            provide { vircolac.WebSockets } { over_the_web()? }
+        }
+        let logins: u64 = 0
+        for op in heard(f) { if op is .Connect { json } { if json.contains("\"tls_required\":false") { logins += 1 } } }
+        assert logins == 2
+    }
+}
+
+priv fn over_the_web() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.test.Asserts } fails { Error } {
+    let c = Client.open("ws://127.0.0.1", Options {})?
+    defer Client.release(move c)
+    scope {
+        let io = fork { c.run() }
+        defer c.close(move io)
+        let s = c.subscribe("a", SubscribeOptions {})?
+        defer c.unsubscribe(move s)
+        c.publish("a", b"one")?
+        std.test.assert_eq_str("before", text_of(s.next_within(HALF)?), "one")
+        c.publish(QUIT, b"")?
+        blink()
+        c.publish("a", b"two")?
+        std.test.assert_eq_str("after", text_of(s.next_within(HALF)?), "two")
+        assert c.reconnects() == 1
+    }
+}
+
+priv fn text_of(m: Option<Message>) -> str {
+    if m is .Some(x) { std.text.from_utf8_lossy(x.payload) } else { "nothing" }
+}

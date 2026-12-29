@@ -139,7 +139,7 @@ priv fn serve_one(fd: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.N
         return
     }
     world.with { mut w => w.connections += 1 }
-    say(fd, w, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n"))?
+    say(fd, w, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${vircolac.accept_key(key)}\r\n\r\n"))?
     talk(fd, world, w)?
 }
 
@@ -152,19 +152,21 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
         let raw = std.bytes.Bytes.new()
         if !hear(fd, mut raw)? { return }
         frames.push(raw)
-        while frames.next<Frame, ProtocolError>({ b => decode_frame(b, 100_000, true)? })? is .Some(f) {
+        loop {
+            let next = frames.next<vircolac.WebFrame, vircolac.WebFault>({ b => vircolac.decode_web_frame(b, 100_000, true)? }) catch { e => fail told(e) }
+            let .Some(f) = next else { break }
             match f.kind {
                 .Text => records.push(f.payload),
                 .Pong => world.with { mut w => if f.payload == b"are you there" { w.pongs += 1 } },
                 .Ping => {
                     let back = std.bytes.Bytes.new()
-                    write_frame(mut back, .Pong, f.payload, [])
+                    vircolac.write_web_frame(mut back, .Pong, f.payload, [])
                     if !hushed { say(fd, w, back)? }
                 }
                 .Close => {
                     world.with { mut w => w.goodbye = f.payload == [0x03, 0xE8] }
                     let back = std.bytes.Bytes.new()
-                    write_frame(mut back, .Close, f.payload, [])
+                    vircolac.write_web_frame(mut back, .Close, f.payload, [])
                     say(fd, w, back)?
                     return
                 }
@@ -189,7 +191,7 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                     if target == HUSH { hushed = true }
                     if target == PING {
                         let ping = std.bytes.Bytes.new()
-                        write_frame(mut ping, .Ping, b"are you there", [])
+                        vircolac.write_web_frame(mut ping, .Ping, b"are you there", [])
                         say(fd, w, ping)?
                     }
                     respond(mut out, id, target, arguments, stream)
@@ -228,9 +230,9 @@ priv fn speak(fd: std.os.Fd, w: World, records: std.bytes.Bytes) needs { std.sys
     if records.is_empty() { return }
     let half = records.len() / 2
     let out = std.bytes.Bytes.new()
-    write_frame(mut out, .Text, records.view_range(0, half), [])
+    vircolac.write_web_frame(mut out, .Text, records.view_range(0, half), [])
     out.set(0, 0x01)
-    write_frame(mut out, .More, records.view_range(half, records.len()), [])
+    vircolac.write_web_frame(mut out, .More, records.view_range(half, records.len()), [])
     say(fd, w, out)?
 }
 

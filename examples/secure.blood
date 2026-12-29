@@ -1,5 +1,5 @@
-/// Manual: secure URL [CA.pem]. Asks for its own echo over TLS. Trusts what this machine trusts, or
-/// only the certificate authorities in the file.
+/// Manual: secure URL [CA.pem]. Asks for its own echo over TLS, also with a `wss://` URL. Trusts
+/// what this machine trusts, or only the certificate authorities in the file.
 namespace vircolac.examples.secure
 
 priv fn echo(url: str) -> str needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { vircolac.nats.Error } {
@@ -33,7 +33,7 @@ pub fn main() -> u8 {
         }
         try {
             let trusted = roots(args) catch { e => fail vircolac.nats.Error.Conn(e) }
-            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted) } { std.sys.Stdio.eprintln(echo(args[0])?) }
+            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted), vircolac.WebSockets } { std.sys.Stdio.eprintln(echo(args[0])?) }
             0
         } catch {
             e => {

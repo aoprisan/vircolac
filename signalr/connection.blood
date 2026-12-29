@@ -64,9 +64,9 @@ fn Feed.record(mut f: Feed, max: u64) -> Option<Vec<u8>> fails { ProtocolError }
 /// Handles the next whole frame. `.None` means that more bytes are needed.
 fn Feed.turn(mut f: Feed, max: u64) -> Option<Turn> fails { ProtocolError } {
     // A frame can hold several messages, so its own limit is only there to save memory.
-    let got = f.frames.next<Frame, ProtocolError>({ raw => decode_frame(raw, max + 1_048_576, false)? })?
+    let got = f.frames.next<vircolac.WebFrame, vircolac.WebFault>({ raw => vircolac.decode_web_frame(raw, max + 1_048_576, false)? }) catch { e => fail told(e) }
     let .Some(frame) = got else { return .None }
-    f.open = follows(f.open, frame)?
+    f.open = frame.follow(f.open) catch { e => fail told(e) }
     match frame.kind {
         .Ping => .Some(.Ping(frame.payload.clone())),
         .Pong => .Some(.Pong),
@@ -76,6 +76,11 @@ fn Feed.turn(mut f: Feed, max: u64) -> Option<Turn> fails { ProtocolError } {
             .Some(.Data)
         }
     }
+}
+
+/// What core says about broken input, in this client's words.
+priv fn told(e: vircolac.WebFault) -> ProtocolError {
+    match e { .Http => .Http, .Frame => .WebSocket, .TooLarge => .TooLarge }
 }
 
 /// Finds out where to connect, connects there and shakes hands.
@@ -199,9 +204,9 @@ priv fn post(fd: std.os.Fd, at: Address, token: Option<str>, headers: Vec<Header
     }
 }
 
-priv fn read_head(fd: std.os.Fd, mut frames: vircolac.FrameBuffer) -> Head needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+priv fn read_head(fd: std.os.Fd, mut frames: vircolac.FrameBuffer) -> vircolac.HttpHead needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
     loop {
-        let found = frames.next<Head, ProtocolError>({ raw => decode_head(raw)? }) catch { e => fail .Protocol(e) }
+        let found = frames.next<vircolac.HttpHead, vircolac.WebFault>({ raw => vircolac.decode_http_head(raw)? }) catch { e => fail .Protocol(told(e)) }
         if found is .Some(h) { return h.clone() }
         frames.read_more(fd) catch { e => fail .Conn(e) }
     }
@@ -218,16 +223,14 @@ priv fn shake_hands(
 ) -> Feed needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
     let key = std.enc.base64_str(random(16)?, .Standard)
     let request = std.bytes.Bytes.new()
-    write_request(mut request, "GET", at.socket(ticket), at.host(), token, headers, "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n")
+    write_request(mut request, "GET", at.socket(ticket), at.host(), token, headers, vircolac.upgrade_headers(key))
     vircolac.write_all(fd, request) catch { e => fail .Conn(e) }
     let feed = Feed.new()
     let head = read_head(fd, mut feed.frames)?
     if head.status != 101 { fail .Refused { status: head.status } }
-    let agreed = head.lists("connection", "upgrade") && head.lists("upgrade", "websocket")
-        && head.get("sec-websocket-accept") == .Some(accept_key(key)) && head.get("sec-websocket-extensions") is .None
-    if !agreed { fail .Protocol(.WebSocket) }
+    if !head.upgrades(key) { fail .Protocol(.WebSocket) }
     let hello = std.bytes.Bytes.new()
-    write_frame(mut hello, .Text, std.bytes.of_str(HANDSHAKE), random(4)?)
+    vircolac.write_web_frame(mut hello, .Text, std.bytes.of_str(HANDSHAKE), random(4)?)
     vircolac.write_all(fd, hello) catch { e => fail .Conn(e) }
     loop {
         let first = feed.record(options.max_message) catch { e => fail .Protocol(e) }

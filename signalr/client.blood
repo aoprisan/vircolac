@@ -567,8 +567,8 @@ priv fn write_loop(c: Client, fd: std.os.Fd, over: std.sync.Channel<Error>) need
 }
 
 /// What to write next, as frames of a kind and their content.
-priv fn next_batch(c: Client, last: bool) -> Vec<(Kind, Vec<u8>)> {
-    let frames: Vec<(Kind, Vec<u8>)> = []
+priv fn next_batch(c: Client, last: bool) -> Vec<(vircolac.WebKind, Vec<u8>)> {
+    let frames: Vec<(vircolac.WebKind, Vec<u8>)> = []
     c.state.with { mut s =>
         if std.mem.replace(mut s.ping, .None) is .Some(payload) { frames.push((.Pong, payload)) }
         if std.mem.replace(mut s.poke, false) {
@@ -587,10 +587,10 @@ priv fn next_batch(c: Client, last: bool) -> Vec<(Kind, Vec<u8>)> {
     frames
 }
 
-priv fn put(fd: std.os.Fd, frames: Vec<(Kind, Vec<u8>)>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+priv fn put(fd: std.os.Fd, frames: Vec<(vircolac.WebKind, Vec<u8>)>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
     if frames.is_empty() { return }
     let bytes = std.bytes.Bytes.new()
-    for (kind, payload) in frames { write_frame(mut bytes, kind, payload, random(4)?) }
+    for (kind, payload) in frames { vircolac.write_web_frame(mut bytes, kind, payload, random(4)?) }
     vircolac.write_all(fd, bytes) catch { e => fail .Conn(e) }
 }
 

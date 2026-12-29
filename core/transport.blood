@@ -18,6 +18,7 @@ pub enum Read {
 pub shareable service Transport {
     fn connect(to: Endpoint, timeout: std.time.Duration) -> std.os.Fd fails { ConnError }
     fn upgrade_tls(fd: std.os.Fd, host: str) fails { ConnError }
+    /// Appends about `max` bytes at most. A layer that unpacks, such as TLS, can bring a few more.
     fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Read fails { ConnError }
     /// Sends from `at` on and returns how many bytes went out, `0` when the socket is full.
     fn write(fd: std.os.Fd, bytes: std.bytes.Bytes, at: u64) -> u64 fails { ConnError }
@@ -28,6 +29,8 @@ pub shareable service Transport {
 /// `tls` needs `.Fs` and every user of core would have to grant it.
 pub layer Transport.Tcp: Transport needs { std.sys.Dns, std.sys.Net } {
     fn connect(to: Endpoint, timeout: std.time.Duration) -> std.os.Fd fails { ConnError } {
+        // Speaking plainly to a web server would only confuse both sides.
+        if !(to.web is .None) { fail .WebSocketFailed { reason: "no WebSocket layer was provided" } }
         dial(to, timeout)?
     }
 

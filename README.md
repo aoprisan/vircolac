@@ -5,7 +5,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | Package | What it is | State |
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, object store, services, logins with a key |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, object store, services, logins with a key, WebSockets |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
@@ -201,6 +201,24 @@ while down.next(client)? is .Some(piece) { use(piece) }
 - If you give up an upload yourself, call `cancel`. If your program dies in the middle, or the server is killed while it cleans up, pieces stay in the store: nobody sees them, but they take up room.
 - `delete`, `list`, `watch`, `describe` (rename, description, headers), `link` and `seal` do what the other clients do.
 - The library doesn't read or write files. Your program does that.
+
+### NATS over WebSocket
+
+Where only web ports are open, use a `ws://` or `wss://` URL and one more layer:
+
+```blood
+let roots = vircolac.tls.system_roots()?
+provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots), vircolac.WebSockets } { .. }
+```
+
+- Everything else stays the same, coming back after a break included. Both kinds of URL can stand in one list of servers.
+- For `ws://` alone, leave the TLS layer out. `ws://` is not encrypted, passwords included.
+- With `wss://`, TLS comes before anything else, and the certificate is checked as below.
+- The default ports are 80 and 443. A path and a query go into the request: `wss://example.org/nats?tenant=a`.
+- Credentials in the URL are for NATS. They don't go into the web request.
+- Not supported: compression, headers of your own, and web proxies.
+
+The server needs a `websocket` block in its configuration. `examples/nats-web/web.conf` is one for trying it out, and all NATS examples take `ws://` URLs.
 
 ### TLS
 
@@ -481,7 +499,7 @@ just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STR
 
 ## Roadmap
 
-Not planned for now: push consumers, NATS over WebSocket, leaf nodes.
+Not planned for now: push consumers, leaf nodes.
 
 ## Licence
 

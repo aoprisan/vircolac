@@ -78,18 +78,19 @@ pub fn Servers.next(mut s: Servers) -> Endpoint {
 
 /// Replaces what was learned before. Addresses that don't parse are ignored.
 ///
-/// The new ones take over the credentials and the TLS setting of the current server, so that a
+/// The new ones take over the credentials, the TLS setting and the WebSocket of the current server, so that a
 /// peer can't make us send a password in the clear.
 pub fn Servers.learn(mut s: Servers, urls: Vec<str>, scheme: Scheme) {
     let found: Vec<Endpoint> = []
     for url in urls {
         if found.len() == MOST_LEARNED { break }
         let .Some(e) = (try Endpoint.parse(url, scheme)).ok() else { continue }
+        let peer = s.current.beside(e)
         let known = false
-        for n in s.named { if same_place(n, e) { known = true } }
-        for f in found { if same_place(f, e) { known = true } }
+        for n in s.named { if same_place(n, peer) { known = true } }
+        for f in found { if same_place(f, peer) { known = true } }
         if known { continue }
-        found.push(s.current.beside(e))
+        found.push(peer)
     }
     s.learned = found
 }
@@ -102,7 +103,7 @@ priv fn Endpoint.beside(known: Endpoint, e: Endpoint) -> Endpoint {
     // A cluster announces addresses, and certificates mostly carry names: expect the known one.
     let is_address = !(parse_ip(e.host) is .None)
     let tls_name: Option<str> = if is_address { .Some(known.certificate_name()) } else { .None }
-    Endpoint { host: e.host.clone(), port: e.port, tls: known.tls || e.tls, userinfo: known.userinfo.clone(), tls_name }
+    Endpoint { host: e.host.clone(), port: e.port, tls: known.tls || e.tls, userinfo: known.userinfo.clone(), tls_name, web: known.web.clone() }
 }
 
-priv fn same_place(a: Endpoint, b: Endpoint) -> bool { a.host == b.host && a.port == b.port }
+priv fn same_place(a: Endpoint, b: Endpoint) -> bool { a.host == b.host && a.port == b.port && a.web == b.web }

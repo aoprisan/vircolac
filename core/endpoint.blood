@@ -9,6 +9,8 @@ pub struct Scheme {
     pub port: Port
     /// The default port of the TLS scheme, where it has one of its own.
     pub tls_port: Option<Port> = .None
+    /// Whether `ws://` and `wss://` do as well.
+    pub web: bool = false
 }
 
 /// Where to connect, and the credentials the URL carried.
@@ -21,20 +23,37 @@ pub struct Endpoint {
     pub userinfo: str
     /// The name the server's certificate has to carry, where that isn't `host`.
     pub tls_name: Option<str> = .None
+    /// For a WebSocket, its path with the query. It can hold a secret: don't log it.
+    pub web: Option<str> = .None
 }
 
 /// Parses `scheme://[userinfo@]host[:port]`, or a bare `host[:port]`, which means the plain scheme.
+///
+/// Where the protocol runs over WebSockets, also `ws://host[:port][/path][?query]` and `wss://`.
 pub fn Endpoint.parse(url: str, scheme: Scheme) -> Endpoint fails { ConnError } {
     let full: str = if url.contains("://") { url.clone() } else { "${scheme.plain}://$url" }
     let u = std.url.parse(full) catch { std.Malformed { .. } => fail bad_url(url) }
-    let tls = if u.scheme == scheme.tls { true } else if u.scheme == scheme.plain { false } else { fail bad_url(url) }
+    let web = scheme.web && (u.scheme == "ws" || u.scheme == "wss")
+    let tls = if web { u.scheme == "wss" } else if u.scheme == scheme.tls { true } else if u.scheme == scheme.plain { false } else { fail bad_url(url) }
     let host = bare_host(u.host)
     if host.is_empty() { fail bad_url(url) }
+    let usual = if web { if tls { WSS } else { WS } } else if tls { scheme.tls_port ?? scheme.port } else { scheme.port }
     let port = match u.port {
         .Some(p) => Port.check(p) ?? { fail bad_url(url) },
-        .None => if tls { scheme.tls_port ?? scheme.port } else { scheme.port },
+        .None => usual,
     }
-    Endpoint { host, port, tls, userinfo: u.userinfo.clone() }
+    let path: Option<str> = if web { .Some(web_path(u.path, u.query) ?? { fail bad_url(url) }) } else { .None }
+    Endpoint { host, port, tls, userinfo: u.userinfo.clone(), web: path }
+}
+
+const WS: Port = 80
+const WSS: Port = 443
+
+/// `.None` for what can't go into the first line of a request.
+priv fn web_path(path: str, query: Option<str>) -> Option<str> {
+    let whole: str = if path.is_empty() { "/" } else { path.clone() }
+    if query is .Some(q) { whole.push("?$q") }
+    if whole.starts_with("/") && is_visible(whole) { .Some(whole) } else { .None }
 }
 
 /// The name to check the server's certificate against.
@@ -47,8 +66,9 @@ pub fn Endpoint.text(e: Endpoint) -> str {
     if e.host.contains(":") { "[${e.host}]:${e.port.to_u64()}" } else { "${e.host}:${e.port.to_u64()}" }
 }
 
-/// Reports the URL without its userinfo: errors end up in logs.
-priv fn bad_url(url: str) -> ConnError {
+/// Reports the URL without its userinfo and query: errors end up in logs.
+priv fn bad_url(full: str) -> ConnError {
+    let url = full.split("?")[0]
     let from = url.find("@") catch { std.NotFound { .. } => return ConnError.BadUrl { url: url.clone() } }
     ConnError.BadUrl { url: "***${url[from..]}" }
 }

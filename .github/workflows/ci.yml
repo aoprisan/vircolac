@@ -46,6 +46,9 @@ jobs:
           blood run vircolac.examples.kv_selfcheck.main -- nats://127.0.0.1:4222
           blood run vircolac.examples.object_selfcheck.main -- nats://127.0.0.1:4222
           blood run vircolac.examples.service_selfcheck.main -- nats://127.0.0.1:4222
+          "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -js -sd "$RUNNER_TEMP/web" -a 127.0.0.1 -p 4225 -c examples/nats-web/web.conf &
+          sleep 2
+          for check in selfcheck jetstream_selfcheck object_selfcheck; do blood run "vircolac.examples.$check.main" -- ws://127.0.0.1:8080; done
           "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -a 127.0.0.1 -p 4223 -c examples/nats-login/jwt.conf &
           "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -a 127.0.0.1 -p 4224 -c examples/nats-login/nkey.conf &
           sleep 2
