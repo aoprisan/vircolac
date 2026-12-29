@@ -1,0 +1,291 @@
+/// Services: endpoints that answer requests, and that other NATS clients and tools can find and
+/// watch at work.
+namespace vircolac.nats
+
+/// A running service. Tasks can share it. Give it back with `Client.end_service`.
+///
+/// ```
+/// let math = client.add_service(vircolac.nats.ServiceConfig { name: "math", version: "1.0.0" })?
+/// defer client.end_service(move math)
+/// let double = math.endpoint(client, vircolac.nats.EndpointConfig { name: "double", subject: "math.double" })?
+/// defer client.end_endpoint(math, move double)
+/// scope {
+///     let desk = fork { math.run(client) }
+///     defer std.tasks.Task.cancel(move desk)
+///     while double.next() is .Some(r) { math.respond(client, r, twice(r.message.payload))? }
+/// }
+/// ```
+pub struct Service {
+    priv id: ServiceId
+    priv description: str
+    priv share: Share
+    /// Questions about the service itself.
+    priv desk: std.sync.Channel<Message>
+    priv desk_sids: Vec<Sid>
+    priv state: std.sync.Mutex<ServiceState>
+}
+
+priv struct ServiceState {
+    started: u64
+    endpoints: Vec<EndpointState>
+    stopped: bool
+}
+
+priv struct EndpointState {
+    sid: Sid
+    metadata: Headers
+    stats: EndpointStats
+    data: std.json.Value
+}
+
+/// Requests for one endpoint. Several tasks can read it, and then work side by side.
+pub struct Endpoint { priv sub: Subscription }
+
+pub struct ServiceRequest {
+    pub message: Message
+    priv sid: Sid
+    priv since: u64
+}
+
+const VERBS: [str; 3] = ["PING", "INFO", "STATS"]
+
+/// Starts a service. It has no endpoints yet, and `run` has to run for others to find it.
+pub fn Client.add_service(c: Client, config: ServiceConfig) -> Service needs { std.sys.Clock } fails { Error } {
+    check_service(config)?
+    let n = c.subs.with { mut r =>
+        r.last += 1
+        r.last
+    }
+    let id = "${c.mark}$n"
+    let desk: std.sync.Channel<Message> = std.sync.Channel.new(1_024)
+    let sids: Vec<Sid> = []
+    for verb in VERBS {
+        for rest in ["", ".${config.name}", ".${config.name}.$id"] {
+            // These subjects can't be invalid: the name was checked.
+            if (try subscribe_to(c, "$$SRV.$verb$rest", .None, desk)) is .Ok(sid) { sids.push(sid) }
+        }
+    }
+    Service {
+        id: ServiceId { name: config.name.clone(), id, version: config.version.clone(), metadata: config.metadata.clone() }
+        description: config.description.clone()
+        share: config.share.clone()
+        desk
+        desk_sids: sids
+        state: std.sync.Mutex.new(ServiceState { started: now_wall(), endpoints: [], stopped: false })
+    }
+}
+
+priv fn now_wall() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() }
+
+/// Starts an endpoint. This works at any time, also while the service runs. Give it back with
+/// `Client.end_endpoint`.
+pub fn Service.endpoint(s: Service, c: Client, config: EndpointConfig) -> Endpoint fails { Error } {
+    check_bucket(config.name)?
+    let subject = if config.subject.is_empty() { config.name } else { config.subject }
+    let queue = queue_of(s.share, config.share)
+    let sub = c.subscribe(subject, SubscribeOptions { queue: queue.clone(), capacity: config.capacity })?
+    let stats = EndpointStats { name: config.name.clone(), subject: subject.clone(), queue: queue ?? "", requests: 0, errors: 0, last_error: "", time: 0 }
+    let late = s.state.with { mut x =>
+        if !x.stopped { x.endpoints.push(EndpointState { sid: sub.sid, metadata: config.metadata.clone(), stats, data: .Null }) }
+        x.stopped
+    }
+    // `next` answers `.None` at once.
+    if late { let _ = c.subs.with { mut r => drop_slot(mut r, sub.sid) } }
+    Endpoint { sub }
+}
+
+/// Ends an endpoint. Requests it hasn't read yet are dropped, so call `Service.stop` first.
+pub fn Client.end_endpoint(c: Client, s: Service, move e: Endpoint) {
+    let Endpoint { sub } = move e
+    let sid = sub.sid
+    s.state.with { mut x => x.endpoints.retain({ y => y.sid != sid }) }
+    c.unsubscribe(move sub)
+}
+
+/// Ends a service. Whoever asks for it now gets no answer.
+pub fn Client.end_service(c: Client, move s: Service) {
+    let Service { desk, desk_sids, state, id: _, description: _, share: _ } = move s
+    let lines = std.bytes.Bytes.new()
+    c.subs.with { mut r =>
+        for sid in desk_sids { if drop_slot(mut r, sid) { write_unsubscribe(mut lines, sid, .None) } }
+    }
+    if lines.len() > 0 { send_control(c, lines) }
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move desk)
+}
+
+/// Tells others about the service when they ask, until it stops. Fork this once.
+pub fn Service.run(s: Service, c: Client) {
+    while (try s.desk.recv()) is .Ok(m) {
+        let parts = m.subject.split(".")
+        let answer = match if parts.len() > 1 { parts[1].clone() } else { "" } {
+            "PING" => write_service_ping(s.id),
+            "INFO" => write_service_info(s.info()),
+            _ => s.write_stats(),
+        }
+        if (try c.respond(m, std.bytes.of_str(answer))) is .Err(.TooLarge { .. }) && m.reply is .Some(to) {
+            c.publish_with(to, b"", PublishOptions { headers: error_headers(500, "the answer is too large") }) ?? ()
+        }
+    }
+}
+
+/// Stops the service without losing a request that the server already sent: `Endpoint.next` still
+/// brings what has arrived, then `.None`. Call `Client.flush` after the last answer.
+///
+/// If it fails, the service has stopped all the same, but requests may be missing.
+pub fn Service.stop(s: Service, c: Client, limit: std.time.Duration) fails { Error } {
+    let sids = s.desk_sids.clone()
+    s.state.with { mut x =>
+        x.stopped = true
+        for e in x.endpoints { sids.push(e.sid) }
+    }
+    drain_some(c, sids, limit)?
+}
+
+/// Unlike the numbers in `stats`, this doesn't change while it runs.
+pub fn Service.id(s: Service) -> ServiceId { s.id.clone() }
+
+pub fn Service.info(s: Service) -> ServiceInfo {
+    let endpoints: Vec<EndpointInfo> = s.state.with { mut x =>
+        let all: Vec<EndpointInfo> = []
+        for e in x.endpoints { all.push(EndpointInfo { name: e.stats.name.clone(), subject: e.stats.subject.clone(), queue: e.stats.queue.clone(), metadata: e.metadata.clone() }) }
+        all
+    }
+    ServiceInfo { service: s.id.clone(), description: s.description.clone(), endpoints }
+}
+
+pub fn Service.stats(s: Service) -> ServiceStats {
+    let (started, endpoints): (u64, Vec<EndpointStats>) = s.state.with { mut x =>
+        let all: Vec<EndpointStats> = []
+        for e in x.endpoints { all.push(e.stats.clone()) }
+        (x.started, all)
+    }
+    ServiceStats { service: s.id.clone(), started, endpoints }
+}
+
+fn Service.write_stats(s: Service) -> str {
+    let data: Vec<std.json.Value> = s.state.with { mut x =>
+        let all: Vec<std.json.Value> = []
+        for e in x.endpoints { all.push(e.data.clone()) }
+        all
+    }
+    write_service_stats(s.stats(), data)
+}
+
+/// Sets all numbers back to zero.
+pub fn Service.reset(s: Service) needs { std.sys.Clock } {
+    let now = now_wall()
+    s.state.with { mut x =>
+        x.started = now
+        for e in mut x.endpoints {
+            e.stats.requests = 0
+            e.stats.errors = 0
+            e.stats.last_error = ""
+            e.stats.time = 0
+        }
+    }
+}
+
+/// Adds something of your own to the statistics of an endpoint, in place of what was there.
+pub fn Service.report(s: Service, e: Endpoint, data: std.json.Value) {
+    s.count(e.sub.sid) { mut x => x.data = data.clone() }
+}
+
+fn Service.count(s: Service, sid: Sid, f: (mut EndpointState) -> () from { f }) {
+    s.state.with { mut x => for e in mut x.endpoints { if e.sid == sid { f(mut e) } } }
+}
+
+/// The next request, waiting for one. `.None` once the service or the client has stopped, or when
+/// the calling task is cancelled.
+pub fn Endpoint.next(e: Endpoint) -> Option<ServiceRequest> needs { std.sys.Clock } {
+    let .Some(message) = e.sub.next() else { return .None }
+    .Some(ServiceRequest { message, sid: e.sub.sid, since: std.sys.Clock.now() })
+}
+
+/// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
+pub fn Endpoint.next_within(e: Endpoint, limit: std.time.Duration) -> Option<ServiceRequest> needs { std.sys.Clock } fails { Error } {
+    let .Some(message) = e.sub.next_within(limit)? else { return .None }
+    .Some(ServiceRequest { message, sid: e.sub.sid, since: std.sys.Clock.now() })
+}
+
+/// Answers a request and counts it. To send several answers, use `Client.publish_with` for all but
+/// the last.
+///
+/// Fails without counting it if nothing could be sent, for example because the answer is too large:
+/// then `refuse` it.
+pub fn Service.respond(s: Service, c: Client, r: ServiceRequest, payload: [u8]) needs { std.sys.Clock } fails { Error } {
+    s.respond_with(c, r, payload, Headers.new())?
+}
+
+pub fn Service.respond_with(s: Service, c: Client, r: ServiceRequest, payload: [u8], headers: Headers) needs { std.sys.Clock } fails { Error } {
+    let .Some(to) = r.message.reply else { fail .Invalid(.Reply) }
+    c.publish_with(to, payload, PublishOptions { headers: headers.clone() })?
+    s.finish(r)
+}
+
+/// Answers a request with an error, and counts it as one. The other side sees it with
+/// `Message.service_error`.
+pub fn Service.refuse(s: Service, c: Client, r: ServiceRequest, code: u64, text: str) needs { std.sys.Clock } fails { Error } {
+    s.finish(r)
+    s.count(r.sid) { mut x =>
+        x.stats.errors += 1
+        x.stats.last_error = "$code:$text"
+    }
+    let .Some(to) = r.message.reply else { return }
+    c.publish_with(to, b"", PublishOptions { headers: error_headers(code, text) })?
+}
+
+/// Counts a request that needs no answer.
+pub fn Service.finish(s: Service, r: ServiceRequest) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    s.count(r.sid) { mut x =>
+        x.stats.requests += 1
+        x.stats.time += if now > r.since { now - r.since } else { 0 }
+    }
+}
+
+// Looking for services.
+
+/// Asks which services there are, and collects the answers for as long as `wait` says: nobody knows
+/// how many will come. `name` asks only for services of that name, and `""` for all.
+pub fn Client.services(c: Client, name: str, wait: std.time.Duration) -> Vec<ServiceInfo> needs { std.sys.Clock } fails { Error } {
+    let all: Vec<ServiceInfo> = []
+    for m in survey(c, "INFO", name, wait)? { if (try read_service_info(m.payload)) is .Ok(i) { all.push(i.clone()) } }
+    all
+}
+
+/// The same for what they have done so far.
+pub fn Client.service_stats(c: Client, name: str, wait: std.time.Duration) -> Vec<ServiceStats> needs { std.sys.Clock } fails { Error } {
+    let all: Vec<ServiceStats> = []
+    for m in survey(c, "STATS", name, wait)? { if (try read_service_stats(m.payload)) is .Ok(i) { all.push(i.clone()) } }
+    all
+}
+
+priv fn survey(c: Client, verb: str, name: str, wait: std.time.Duration) -> Vec<Message> needs { std.sys.Clock } fails { Error } {
+    if !name.is_empty() { check_bucket(name)? }
+    let n = c.subs.with { mut r =>
+        r.last += 1
+        r.last
+    }
+    // Below the inbox, but not where the answers to requests arrive.
+    let to = "${c.inbox}.all.$n"
+    let sub = c.subscribe(to, SubscribeOptions {})?
+    defer c.unsubscribe(move sub)
+    c.publish_with(if name.is_empty() { "$$SRV.$verb" } else { "$$SRV.$verb.$name" }, b"", PublishOptions { reply: .Some(to) })?
+    let all: Vec<Message> = []
+    let end = std.sys.Clock.now() + std.num.max(wait.ns, 0).to_u64()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { return all }
+        match (try sub.next_within(std.time.Duration { ns: (end - now).to_i64() })) {
+            .Ok(.Some(m)) => {
+                // Nobody is there.
+                if m.status == .Some(503) && m.payload.is_empty() { return all }
+                all.push(m.clone())
+            }
+            .Ok(.None) => fail c.stopped() ?? .Conn(.Cancelled),
+            .Err(.Conn(.Timeout)) => return all,
+            .Err(e) => fail e.clone(),
+        }
+    }
+}

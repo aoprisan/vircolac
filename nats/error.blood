@@ -22,6 +22,8 @@ pub enum Invalid {
     Name
     /// A key or a credentials file that can't be read.
     Credentials
+    /// The version of a service isn't a semantic one.
+    Version
 }
 
 /// Everything a client call can fail with.

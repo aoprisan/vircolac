@@ -1,0 +1,135 @@
+/// Manual: service_selfcheck [URL]. Runs two instances of a service and uses them. Plain NATS is
+/// enough. With a second argument it only serves, for that many seconds.
+namespace vircolac.examples.service_selfcheck
+
+const NAME: str = "vircolac_check"
+const SOON: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+
+/// Answers with the sum of two numbers.
+priv fn add(c: vircolac.nats.Client, s: vircolac.nats.Service, e: vircolac.nats.Endpoint) needs { std.sys.Clock } {
+    while e.next() is .Some(r) {
+        let sum: u64 = 0
+        let good = true
+        for part in std.text.from_utf8_lossy(r.message.payload).split(" ") {
+            let n: Option<u64> = try std.num.parse_u64(part)
+            if n is .Some(x) && x < 1_000_000_000 { sum += x } else { good = false }
+        }
+        if good { s.respond(c, r, std.bytes.of_str("$sum")) ?? () } else { s.refuse(c, r, 400, "two numbers, please") ?? () }
+    }
+}
+
+/// One instance with two endpoints, and two tasks for the first. It works until `over` is closed.
+priv fn serve(c: vircolac.nats.Client, over: std.sync.Channel<()>, ready: std.sync.Channel<()>) needs { std.tasks.Tasks, std.sys.Clock } fails { vircolac.nats.Error } {
+    let metadata = vircolac.nats.Headers.new()
+    metadata.add("from", "vircolac")
+    let s = c.add_service(vircolac.nats.ServiceConfig { name: NAME, version: "1.2.3", description: "Adds numbers", metadata })?
+    defer c.end_service(move s)
+    let sums = s.endpoint(c, vircolac.nats.EndpointConfig { name: "add", subject: "vircolac_check.add" })?
+    defer c.end_endpoint(s, move sums)
+    let all = s.endpoint(c, vircolac.nats.EndpointConfig { name: "each", subject: "vircolac_check.each", share: .Everyone })?
+    defer c.end_endpoint(s, move all)
+    c.flush(SOON)?
+    scope {
+        let desk = fork { s.run(c) }
+        let one = fork { add(c, s, sums) }
+        let two = fork { add(c, s, sums) }
+        let each = fork { add(c, s, all) }
+        let _ = ready.try_send(())
+        over.recv() ?? ()
+        let stopped = try s.stop(c, SOON)
+        let _ = std.tasks.Task.join(move one)
+        let _ = std.tasks.Task.join(move two)
+        let _ = std.tasks.Task.join(move each)
+        let _ = std.tasks.Task.join(move desk)
+        c.flush(SOON)?
+        if stopped is .Err(e) { fail e.clone() }
+    }
+}
+
+priv fn use(c: vircolac.nats.Client) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    for i in 0u64..1_000 {
+        let m = c.request("vircolac_check.add", std.bytes.of_str("$i 5"), SOON)?
+        assert std.text.from_utf8_lossy(m.payload) == "${i + 5}"
+    }
+    let bad = c.request("vircolac_check.add", b"one two", SOON)?
+    assert bad.service_error() == .Some(vircolac.nats.ServiceError { code: 400, text: "two numbers, please" })
+    std.sys.Stdio.eprintln("requests: ok")
+
+    let wait = std.time.millis(300)
+    let found = c.services(NAME, wait)?
+    assert found.len() == 2 && found[0].service.id != found[1].service.id
+    assert found[0].endpoints.len() == 2 && found[0].endpoints[1].queue.is_empty() && found[0].service.version == "1.2.3"
+    assert c.services("vircolac_other", wait)?.is_empty()
+    let _ = c.request("vircolac_check.each", b"1 1", SOON)?
+    let requests: u64 = 0
+    let errors: u64 = 0
+    for s in c.service_stats(NAME, wait)? {
+        assert s.endpoints[0].requests > 100 && s.endpoints[1].requests == 1
+        requests += s.endpoints[0].requests
+        errors += s.endpoints[0].errors
+    }
+    assert requests == 1_001 && errors == 1
+    std.sys.Stdio.eprintln("finding services, sharing work and statistics: ok")
+}
+
+/// Sends requests all at once while one instance stops, and counts the answers.
+priv fn many(c: vircolac.nats.Client, over: std.sync.Channel<()>) needs { std.sys.Stdio } fails { vircolac.nats.Error } {
+    let answers = c.subscribe("vircolac_check.answers", vircolac.nats.SubscribeOptions {})?
+    defer c.unsubscribe(move answers)
+    for i in 0u64..5_000 {
+        if i == 2_500 { over.close() }
+        c.publish_with("vircolac_check.add", b"1 1", vircolac.nats.PublishOptions { reply: .Some("vircolac_check.answers") })?
+    }
+    for i in 0u64..5_000 { if (try answers.next_within(SOON)) is .Err(_) { std.sys.Stdio.eprintln("only $i of 5000 answers"); assert false } }
+    std.sys.Stdio.eprintln("stopping under load loses nothing: ok")
+}
+
+priv fn run(url: str, seconds: u64) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let a = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac service_selfcheck" })?
+    defer vircolac.nats.Client.release(move a)
+    let b = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac service_selfcheck" })?
+    defer vircolac.nats.Client.release(move b)
+    let ready: std.sync.Channel<()> = std.sync.Channel.new(2)
+    defer std.sync.Channel.release(move ready)
+    let first: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move first)
+    let second: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move second)
+    scope {
+        let io_a = fork { a.run() }
+        defer a.close(move io_a)
+        let io_b = fork { b.run() }
+        defer b.close(move io_b)
+        let one = fork { serve(a, first, ready)? }
+        let two = fork { serve(b, second, ready)? }
+        ready.recv() ?? ()
+        ready.recv() ?? ()
+        let used = try {
+            if seconds > 0 { std.tasks.sleep(std.time.seconds(seconds.to_i64())) ?? () } else {
+                use(b)?
+                many(b, first)?
+            }
+        }
+        first.close()
+        second.close()
+        let done_one = std.tasks.Task.join(move one)
+        let done_two = std.tasks.Task.join(move two)
+        if used is .Err(e) { fail e.clone() }
+        assert done_one is .Ok(_) && done_two is .Ok(_)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        try {
+            run(if args.is_empty() { "nats://127.0.0.1:4222" } else { args[0].clone() }, if args.len() > 1 { (try std.num.parse_u64(args[1])).ok() ?? 1 } else { 0 })?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("service_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

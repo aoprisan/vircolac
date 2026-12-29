@@ -42,6 +42,10 @@ jetstream-selfcheck *args:
 kv-selfcheck *args:
     blood run vircolac.examples.kv_selfcheck.main -- {{args}}
 
+# Plain NATS is enough
+service-selfcheck *args:
+    blood run vircolac.examples.service_selfcheck.main -- {{args}}
+
 # Needs `nats-server -js`
 object-selfcheck *args:
     blood run vircolac.examples.object_selfcheck.main -- {{args}}

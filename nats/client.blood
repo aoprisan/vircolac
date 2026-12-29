@@ -272,27 +272,38 @@ pub fn Client.publish_with(c: Client, subject: str, payload: [u8], options: Publ
 
 /// Starts receiving messages that match `filter`.
 pub fn Client.subscribe(c: Client, filter: str, options: SubscribeOptions) -> Subscription fails { Error } {
+    let inbox: std.sync.Channel<Message> = std.sync.Channel.new(std.num.max(options.capacity, 1))
+    match (try subscribe_to(c, filter, options.queue, inbox)) {
+        .Ok(sid) => Subscription { sid, inbox },
+        .Err(e) => {
+            std.sync.Channel.release(move inbox)
+            fail e.clone()
+        }
+    }
+}
+
+/// Several subscriptions can share an inbox. It closes when the last of them ends.
+priv fn subscribe_to(c: Client, filter: str, queue: Option<str>, inbox: std.sync.Channel<Message>) -> Sid fails { Error } {
     let line = std.bytes.Bytes.new()
     let number = c.subs.with { mut r =>
         r.last += 1
         r.last
     }
     let sid = Sid(number)
-    write_subscribe(mut line, filter, options.queue, sid) catch { e => fail .Invalid(e) }
-    let inbox: std.sync.Channel<Message> = std.sync.Channel.new(std.num.max(options.capacity, 1))
+    write_subscribe(mut line, filter, queue, sid) catch { e => fail .Invalid(e) }
     c.subs.with { mut r =>
         // After a stop nobody would close the sink, and `next` would wait for ever.
         if r.stopped {
             inbox.close()
         } else {
-            let slot = Slot { filter: filter.clone(), queue: options.queue.clone(), ending: false, sink: inbox.sink(), delivered: 0, dropped: 0, after: .None }
+            let slot = Slot { filter: filter.clone(), queue: queue.clone(), ending: false, sink: inbox.sink(), delivered: 0, dropped: 0, after: .None }
             r.keys.insert(number, r.slots.insert(move slot))
         }
     }
     // If the client has stopped, `next` answers `.None` at once and `stopped` says why.
     // While moving, the next connection subscribes: this server must send nothing new.
     c.out.with { mut o => if o.link.stopped is .None && o.link.leaving is .None { push(c, mut o, line) } }
-    Subscription { sid, inbox }
+    sid
 }
 
 /// Ends a subscription. Messages it hasn't read yet are dropped.
@@ -351,13 +362,20 @@ priv fn await_flush(c: Client, done: std.sync.Channel<()>, limit: std.time.Durat
 /// For an orderly end: `drain`, wait for the tasks that read, `flush`, then `close`.
 /// If it fails, the subscriptions have ended all the same, but messages may be missing.
 pub fn Client.drain(c: Client, limit: std.time.Duration) fails { Error } {
+    let all: Vec<Sid> = c.subs.with { mut r =>
+        let sids: Vec<Sid> = []
+        for number in r.keys.keys() { sids.push(Sid.check(number) ?? { continue }) }
+        sids
+    }
+    drain_some(c, all, limit)?
+}
+
+priv fn drain_some(c: Client, sids: Vec<Sid>, limit: std.time.Duration) fails { Error } {
     let done: std.sync.Channel<()> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move done)
-    let ending = c.subs.with { mut r =>
+    c.subs.with { mut r =>
         let lines = std.bytes.Bytes.new()
-        let sids = r.keys.keys()
-        for number in sids {
-            let sid = Sid.check(number) ?? { continue }
+        for sid in sids {
             let _ = change_slot(mut r, sid) { mut slot => slot.ending = true }
             write_unsubscribe(mut lines, sid, .None)
         }
@@ -366,16 +384,10 @@ pub fn Client.drain(c: Client, limit: std.time.Duration) fails { Error } {
             if o.link.stopped is .None { push(c, mut o, lines) }
             ask_flush(c, mut o, done)
         }
-        sids
     }
     // The answer comes after the last message, on the same connection.
     let flushed = try await_flush(c, done, limit)
-    c.subs.with { mut r =>
-        for number in ending {
-            let sid = Sid.check(number) ?? { continue }
-            let _ = drop_slot(mut r, sid)
-        }
-    }
+    c.subs.with { mut r => for sid in sids { let _ = drop_slot(mut r, sid) } }
     if flushed is .Err(e) { fail e.clone() }
 }
 
@@ -478,7 +490,7 @@ priv fn came_up(c: Client, info: Info) {
 priv fn subscribe_again(mut lines: std.bytes.Bytes, sid: Sid, slot: Slot) {
     if slot.ending { return }
     // It was valid the first time.
-    write_subscribe(mut lines, slot.filter, slot.queue, sid) catch { Invalid.Subject | Invalid.Queue | Invalid.Reply | Invalid.Header | Invalid.Name | Invalid.Credentials => return }
+    write_subscribe(mut lines, slot.filter, slot.queue, sid) catch { Invalid.Subject | Invalid.Queue | Invalid.Reply | Invalid.Header | Invalid.Name | Invalid.Credentials | Invalid.Version => return }
     if slot.after is .Some(n) && n > slot.delivered {
         if MaxMessages.check(n - slot.delivered) is .Some(left) { write_unsubscribe(mut lines, sid, .Some(left)) }
     }

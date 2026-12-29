@@ -33,6 +33,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 18. **Object store.** In `nats/`: `object_codec.blood` (pure) says how a store looks as a stream, after ADR-20 of `nats-io/nats-architecture-and-design`; `object.blood` stores, reads and watches. `feed.blood`, the reading part of watches, now carries downloads too. Checked by hand against nats-server 2.10.22 and 2.15.4: the Go client reads our objects and we read its, two writers and two readers through repeated `kill -9` of the server, and a cluster of 2.15.4 with three copies whose leaders were killed. No object ever came back wrong, but a killed server can leave pieces behind that belong to nothing. The cluster showed two more faults, fixed for everything in JetStream: questions to the server are now repeated within `JetStream.limit`, and a watch whose consumer died with its server makes one with a new name.
 
+19. **Services.** In `nats/`: `service_codec.blood` (pure) says what services tell about themselves, after ADR-32 of `nats-io/nats-architecture-and-design`; `service.blood` runs and finds them. Endpoints are loops like subscriptions, so there are no groups: a group is only the beginning of a subject. Checked by hand against nats-server 2.10.22 and 2.15.4, with the Go client on either side.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

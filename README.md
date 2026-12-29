@@ -5,7 +5,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | Package | What it is | State |
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, object store, logins with a key |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, object store, services, logins with a key |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
@@ -65,6 +65,31 @@ pub fn main() -> u8 {
 - `client.request(subject, payload, limit)` waits for one reply. It fails with `.NoResponders` at once when nobody is listening, and with `.Conn(.Timeout)` after `limit`. `client.respond(request, payload)` answers one.
 - To read a subscription in another task, subscribe first and `fork` in a `scope` inside, so that the subscription outlives the task.
 - Credentials go in the URL (`nats://user:password@host`, `nats://token@host`) or in `Options.auth`.
+
+### Services
+
+A service answers requests, and tools such as `nats micro` can find it and see how it is doing:
+
+```blood
+let math = client.add_service(vircolac.nats.ServiceConfig { name: "math", version: "1.0.0" })?
+defer client.end_service(move math)
+let double = math.endpoint(client, vircolac.nats.EndpointConfig { name: "double", subject: "math.double" })?
+defer client.end_endpoint(math, move double)
+scope {
+    let desk = fork { math.run(client) }
+    defer std.tasks.Task.cancel(move desk)
+    while double.next() is .Some(r) {
+        if r.message.payload.is_empty() { math.refuse(client, r, 400, "nothing to double")? } else { math.respond(client, r, twice(r.message.payload))? }
+    }
+}
+```
+
+- `run` answers those who look for the service. Fork it once.
+- Start as many instances as you like: each request goes to one of them. `Share.Everyone` sends it to all.
+- Several tasks can read one endpoint and work side by side. Give each endpoint a task of its own.
+- `respond`, `refuse` or `finish` ends a request and counts it. `stats` has the numbers.
+- To stop, call `math.stop(client, limit)` from another task: `next` still brings what has arrived, then `.None`.
+- On the other side, `m.service_error()` tells whether an answer is an error, and `client.services("", wait)` finds what is running.
 
 ### Logging in with a key
 

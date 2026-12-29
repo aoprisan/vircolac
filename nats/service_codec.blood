@@ -1,0 +1,281 @@
+/// What services say about themselves, in the format of the other NATS clients (ADR-32), so that
+/// tools such as `nats micro` find them. Pure: no I/O.
+namespace vircolac.nats
+
+/// Who shares the requests.
+@derive(Eq, Show)
+pub enum Share {
+    /// For an endpoint, as the service says. For a service, the group `q`.
+    Default
+    /// Each request goes to one member of this queue group.
+    Group(str)
+    /// Every instance gets every request.
+    Everyone
+}
+
+@derive(Eq, Show)
+pub struct ServiceConfig {
+    /// The kind of service, the same for all its instances. Letters, digits, `-` and `_`.
+    pub name: str
+    /// A semantic version, such as `1.0.0`.
+    pub version: str
+    pub description: str = ""
+    /// Each name can only be there once.
+    pub metadata: Headers = Headers { pairs: [] }
+    pub share: Share = .Default
+}
+
+@derive(Eq, Show)
+pub struct EndpointConfig {
+    /// Letters, digits, `-` and `_`.
+    pub name: str
+    /// What it listens on, wildcards allowed. The same as `name` if empty.
+    pub subject: str = ""
+    pub metadata: Headers = Headers { pairs: [] }
+    pub share: Share = .Default
+    /// Requests held for slow readers. The newest are dropped once it is full.
+    pub capacity: u64 = 8_192
+}
+
+/// One running instance of a service.
+@derive(Eq, Show)
+pub struct ServiceId {
+    pub name: str
+    pub id: str
+    pub version: str
+    pub metadata: Headers
+}
+
+@derive(Eq, Show)
+pub struct ServiceInfo {
+    pub service: ServiceId
+    pub description: str
+    pub endpoints: Vec<EndpointInfo>
+}
+
+@derive(Eq, Show)
+pub struct EndpointInfo {
+    pub name: str
+    pub subject: str
+    /// Empty if every instance gets every request.
+    pub queue: str
+    pub metadata: Headers
+}
+
+@derive(Eq, Show)
+pub struct ServiceStats {
+    pub service: ServiceId
+    /// When it started or was last reset, in nanoseconds since 1970.
+    pub started: u64
+    pub endpoints: Vec<EndpointStats>
+}
+
+@derive(Eq, Show)
+pub struct EndpointStats {
+    pub name: str
+    pub subject: str
+    pub queue: str
+    pub requests: u64
+    pub errors: u64
+    /// Empty if there was none.
+    pub last_error: str
+    /// Time from receiving requests to answering them, in nanoseconds, all added up.
+    pub time: u64
+}
+
+/// An error that a service answered with.
+@derive(Eq, Show)
+pub struct ServiceError {
+    pub code: u64
+    pub text: str
+}
+
+const INFO_TYPE: str = "io.nats.micro.v1.info_response"
+const PING_TYPE: str = "io.nats.micro.v1.ping_response"
+const STATS_TYPE: str = "io.nats.micro.v1.stats_response"
+
+const ERROR_TEXT: str = "Nats-Service-Error"
+const ERROR_CODE: str = "Nats-Service-Error-Code"
+
+/// The error in a service's answer, or `.None` if it is a normal one.
+pub fn Message.service_error(m: Message) -> Option<ServiceError> {
+    let text = m.headers.first(ERROR_TEXT)
+    let code = m.headers.first(ERROR_CODE)
+    if text is .None && code is .None { return .None }
+    .Some(ServiceError { code: (try std.num.parse_u64(code ?? "")).ok() ?? 500, text: text ?? "" })
+}
+
+priv fn error_headers(code: u64, text: str) -> Headers {
+    // Error texts often come from elsewhere. A line break would make the answer impossible.
+    let line = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { line.push_byte(if b < ' ' || b == 127 { ' ' } else { b }) }
+    let h = Headers.new()
+    h.add(ERROR_TEXT, std.text.trim(std.text.from_utf8_lossy(line)))
+    h.add(ERROR_CODE, "$code")
+    h
+}
+
+/// Like `check_bucket`: letters, digits, `-` and `_`.
+priv fn check_service(s: ServiceConfig) fails { Error } {
+    check_bucket(s.name)?
+    if !is_version(s.version) { fail .Invalid(.Version) }
+    if s.share is .Group(g) && !is_queue(g) { fail .Invalid(.Queue) }
+}
+
+/// The queue group to use, or `.None` for no group.
+priv fn queue_of(service: Share, endpoint: Share) -> Option<str> {
+    match endpoint {
+        .Group(g) => .Some(g.clone()),
+        .Everyone => .None,
+        .Default => match service {
+            .Group(g) => .Some(g.clone()),
+            .Everyone => .None,
+            .Default => .Some("q"),
+        },
+    }
+}
+
+/// Whether this is a semantic version, by the rules of semver.org.
+priv fn is_version(s: str) -> bool {
+    let (rest, build) = halves(s, '+')
+    if build is .Some(b) && !are_marks(b, false) { return false }
+    let (core, pre) = halves(rest, '-')
+    if pre is .Some(p) && !are_marks(p, true) { return false }
+    let parts = core.split(".")
+    if parts.len() != 3 { return false }
+    for p in parts { if !is_digits(p) || p.len() > 1 && p.byte(0) == '0' { return false } }
+    true
+}
+
+/// What stands before and after the first `mark`.
+priv fn halves(s: str, mark: u8) -> (str, Option<str>) {
+    for i in 0..s.len() { if s.byte(i) == mark { return (s[..i].clone(), .Some(s[i + 1..].clone())) } }
+    (s.clone(), .None)
+}
+
+priv fn is_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+/// Words with dots between them. In `strict` ones a number can't begin with a zero.
+priv fn are_marks(s: str, strict: bool) -> bool {
+    for p in s.split(".") {
+        if p.is_empty() { return false }
+        for i in 0..p.len() { if !is_word(p.byte(i)) || p.byte(i) == '_' { return false } }
+        if strict && p.len() > 1 && p.byte(0) == '0' && is_digits(p) { return false }
+    }
+    true
+}
+
+priv fn begin(what: str, s: ServiceId) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("type", .Str(what.clone()))
+    o.push("name", .Str(s.name.clone()))
+    o.push("id", .Str(s.id.clone()))
+    o.push("version", .Str(s.version.clone()))
+    o.push("metadata", write_pairs(s.metadata))
+    o
+}
+
+/// The first one counts if a name is there twice.
+priv fn write_pairs(h: Headers) -> std.json.Value {
+    let o = std.json.object()
+    let done: Vec<str> = []
+    for p in h.pairs {
+        if done.contains(p.name) { continue }
+        done.push(p.name.clone())
+        o.push(p.name, .Str(p.value.clone()))
+    }
+    std.json.ObjectBuilder.finish(move o)
+}
+
+priv fn read_pairs(v: std.json.Value, name: str) -> Headers {
+    let h = Headers.new()
+    if v.get_view(name) is .Some(m) && m.is_object() {
+        for s in others(m, []) { if s.value.as_str() is .Some(x) { h.add(s.name, x) } }
+    }
+    h
+}
+
+priv fn write_service_ping(s: ServiceId) -> str { std.json.ObjectBuilder.finish(begin(PING_TYPE, s)).encode() }
+
+priv fn write_service_info(i: ServiceInfo) -> str {
+    let o = begin(INFO_TYPE, i.service)
+    o.push("description", .Str(i.description.clone()))
+    let items: buf<std.json.Value> = std.buf.new()
+    for e in i.endpoints {
+        let x = std.json.object()
+        x.push("name", .Str(e.name.clone()))
+        x.push("subject", .Str(e.subject.clone()))
+        x.push("queue_group", .Str(e.queue.clone()))
+        x.push("metadata", write_pairs(e.metadata))
+        items.push(std.json.ObjectBuilder.finish(move x))
+    }
+    o.push("endpoints", .List { items })
+    std.json.ObjectBuilder.finish(move o).encode()
+}
+
+/// `data` has what the program itself wants to tell about each endpoint.
+priv fn write_service_stats(s: ServiceStats, data: Vec<std.json.Value>) -> str {
+    let o = begin(STATS_TYPE, s.service)
+    o.push("started", .Str(std.time.format_rfc3339(std.time.Timestamp { ns: std.num.min(s.started, 9_000_000_000_000_000_000).to_i64() })))
+    let items: buf<std.json.Value> = std.buf.new()
+    for i in 0..s.endpoints.len() {
+        let e = s.endpoints[i]
+        let x = std.json.object()
+        x.push("name", .Str(e.name.clone()))
+        x.push("subject", .Str(e.subject.clone()))
+        x.push("queue_group", .Str(e.queue.clone()))
+        x.push("num_requests", std.json.Value.from_u64(e.requests))
+        x.push("num_errors", std.json.Value.from_u64(e.errors))
+        x.push("last_error", .Str(e.last_error.clone()))
+        x.push("processing_time", std.json.Value.from_u64(e.time))
+        x.push("average_processing_time", std.json.Value.from_u64(if e.requests == 0 { 0 } else { e.time / e.requests }))
+        if i < data.len() && !data[i].is_null() { x.push("data", data[i].clone()) }
+        items.push(std.json.ObjectBuilder.finish(move x))
+    }
+    o.push("endpoints", .List { items })
+    std.json.ObjectBuilder.finish(move o).encode()
+}
+
+/// Anyone may answer such a question, so nothing here can be relied on to make sense.
+priv fn read_service(v: std.json.Value, what: str) -> ServiceId fails { Error } {
+    let s = ServiceId { name: text(v, "name"), id: text(v, "id"), version: text(v, "version"), metadata: read_pairs(v, "metadata") }
+    if text(v, "type") != what || s.name.is_empty() || s.id.is_empty() { fail .BadReply }
+    s
+}
+
+priv fn read_service_info(raw: [u8]) -> ServiceInfo fails { Error } {
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .BadReply }
+    let endpoints: Vec<EndpointInfo> = []
+    if v.get_view("endpoints") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(e) && e.is_object() {
+                endpoints.push(EndpointInfo { name: text(e, "name"), subject: text(e, "subject"), queue: text(e, "queue_group"), metadata: read_pairs(e, "metadata") })
+            }
+        }
+    }
+    ServiceInfo { service: read_service(v, INFO_TYPE)?, description: text(v, "description"), endpoints }
+}
+
+priv fn read_service_stats(raw: [u8]) -> ServiceStats fails { Error } {
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .BadReply }
+    let endpoints: Vec<EndpointStats> = []
+    if v.get_view("endpoints") is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(e) && e.is_object() {
+                endpoints.push(EndpointStats {
+                    name: text(e, "name")
+                    subject: text(e, "subject")
+                    queue: text(e, "queue_group")
+                    requests: num(e, "num_requests")
+                    errors: num(e, "num_errors")
+                    last_error: text(e, "last_error")
+                    time: num(e, "processing_time")
+                })
+            }
+        }
+    }
+    ServiceStats { service: read_service(v, STATS_TYPE)?, started: read_time(text(v, "started"))?, endpoints }
+}

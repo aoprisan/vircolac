@@ -44,6 +44,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - During an election `STREAM.MSG.GET` isn't answered for about 6 seconds, while `DIRECT.GET` is, but perhaps with old data. Ask again at a steady pace: pauses that double fall into the next election.
 - A purge in the middle of a download shows only with the next heartbeat.
 - In a cluster check, wait after each kill until all copies have caught up (`healthz` and some seconds), or the stream has no quorum and nobody could answer.
+- A block passed to an `@inline` function can't contain another such block. Put the inner one in a function.
 - `dbg` prints nothing in a built program.
 - `std.test.assert_eq_str` takes a label first, then the two texts.
 - A filter with wildcards must not go into the subject of `CONSUMER.CREATE`; the body is enough.

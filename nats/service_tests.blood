@@ -1,0 +1,195 @@
+namespace vircolac.nats
+
+test "knows a semantic version" {
+    for s in ["0.0.4", "1.2.3", "10.20.30", "1.1.2-prerelease+meta", "1.0.0-alpha.1", "1.0.0-0A.is.legal", "1.0.0--", "2.0.0+build.01", "1.0.0-x-y-z.--"] { assert is_version(s) }
+    for s in ["", "1", "1.2", "1.2.3.4", "01.1.1", "1.1.1-01", "1.1.1-", "1.1.1+", "1.1.1-a..b", "v1.2.3", "1.2.3 ", "1.2.3+a+b", "1.2.3-a_b", "-1.0.0"] { assert !is_version(s) }
+}
+
+test "a queue group is handed down" {
+    assert queue_of(.Default, .Default) == .Some("q")
+    assert queue_of(.Group("a"), .Default) == .Some("a") && queue_of(.Group("a"), .Group("b")) == .Some("b")
+    assert queue_of(.Everyone, .Default) is .None && queue_of(.Everyone, .Group("b")) == .Some("b") && queue_of(.Group("a"), .Everyone) is .None
+}
+
+test "error texts can't break out of their header" {
+    let h = error_headers(404, "no such\r\nthing\r\n")
+    let m = Message { subject: "a", reply: .None, headers: h, status: .None, payload: [] }
+    assert m.service_error() == .Some(ServiceError { code: 404, text: "no such  thing" })
+    m.headers = Headers.new()
+    assert m.service_error() is .None
+    m.headers.add(ERROR_CODE, "strange")
+    assert m.service_error() == .Some(ServiceError { code: 500, text: "" })
+}
+
+priv fn some_id() -> ServiceId {
+    let metadata = Headers.new()
+    metadata.add("zone", "a \"b\"")
+    ServiceId { name: "math", id: "X1", version: "1.0.0", metadata }
+}
+
+test "what services say survives the way there and back" {
+    let i = ServiceInfo { service: some_id(), description: "d", endpoints: [EndpointInfo { name: "add", subject: "math.add.*", queue: "q", metadata: Headers.new() }] }
+    assert read_service_info(std.bytes.of_str(write_service_info(i)))? == i
+    let s = ServiceStats { service: some_id(), started: 1_700_000_000_123_456_789, endpoints: [EndpointStats { name: "add", subject: "a", queue: "", requests: 3, errors: 1, last_error: "400:bad", time: 10 }] }
+    let text = write_service_stats(s, [std.json.Value.from_u64(7)])
+    assert read_service_stats(std.bytes.of_str(text))? == s
+    assert text.contains("\"average_processing_time\":3") && text.contains("\"data\":7")
+    s.endpoints[0].requests = 0
+    assert write_service_stats(s, []).contains("\"average_processing_time\":0")
+    // One kind of answer isn't taken for another.
+    assert (try read_service_info(std.bytes.of_str(text))) is .Err(.BadReply)
+    assert (try read_service_stats(std.bytes.of_str(write_service_ping(some_id())))) is .Err(.BadReply)
+}
+
+test "reads what services of the Go client say" {
+    let i = read_service_info(b"{\"name\":\"math\",\"id\":\"kWqXrRVU1YDRLxqVTKXu8t\",\"version\":\"1.0.0\",\"metadata\":{},\"type\":\"io.nats.micro.v1.info_response\",\"description\":\"\",\"endpoints\":[{\"name\":\"default\",\"subject\":\"math\",\"queue_group\":\"q\",\"metadata\":null}]}")?
+    assert i.service.id == "kWqXrRVU1YDRLxqVTKXu8t" && i.endpoints.len() == 1 && i.endpoints[0].queue == "q"
+}
+
+test "nothing from outside makes the reader of service answers trap" {
+    let i = ServiceStats { service: some_id(), started: 1, endpoints: [EndpointStats { name: "a", subject: "a", queue: "", requests: 1, errors: 0, last_error: "", time: 1 }] }
+    let text = write_service_stats(i, [])
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let raw: Vec<u8> = []
+        for b in std.bytes.of_str(text) { raw.push(b) }
+        for _i in 0u64..3 { raw[t.uint_span(0, raw.len() - 1)] = t.draw<u8>() }
+        let _ = try read_service_stats(raw)
+        let _ = try read_service_info(raw)
+        true
+    }
+}
+
+/// Doubles a text, and doesn't like `bad`.
+priv fn double(c: Client, s: Service, e: Endpoint) needs { std.sys.Clock } {
+    while e.next() is .Some(r) {
+        let text = std.text.from_utf8_lossy(r.message.payload)
+        if text == "bad" { s.refuse(c, r, 400, "I don't like\nthis") ?? () } else { s.respond(c, r, std.bytes.of_str("$text$text")) ?? () }
+    }
+}
+
+const SOON: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+/// Runs a service with one endpoint while `body` runs.
+@inline
+priv fn with_service<E>(c: Client, name: str, share: Share, body: (Service, Endpoint) -> () from { body } fails E) needs { std.tasks.Tasks, std.sys.Clock } fails { Error, E } {
+    let s = c.add_service(ServiceConfig { name: name.clone(), version: "1.0.0", description: "test", share: share.clone() })?
+    defer c.end_service(move s)
+    let e = s.endpoint(c, EndpointConfig { name: "double", subject: "$name.double" })?
+    defer c.end_endpoint(s, move e)
+    scope {
+        let desk = fork { s.run(c) }
+        defer std.tasks.Task.cancel(move desk)
+        let work = fork { double(c, s, e) }
+        defer std.tasks.Task.cancel(move work)
+        body(s, e)?
+        s.stop(c, SOON)?
+    }
+}
+
+priv fn at_work(c: Client) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    with_service<Error>(c, "math", .Default) { s, e =>
+        let a = c.request("math.double", b"ab", SOON)?
+        assert std.text.from_utf8_lossy(a.payload) == "abab" && a.service_error() is .None
+        let b = c.request("math.double", b"bad", SOON)?
+        assert b.service_error() == .Some(ServiceError { code: 400, text: "I don't like this" })
+        s.report(e, .Str("mine"))
+
+        assert c.services("other", SOON)?.is_empty()
+        for name in ["", "math"] {
+            let found = c.services(name, SOON)?
+            assert found.len() == 1 && found[0] == s.info()
+        }
+        let stats = c.service_stats("math", SOON)?
+        assert stats.len() == 1 && stats[0].endpoints[0].requests == 2 && stats[0].endpoints[0].errors == 1
+        assert stats[0].endpoints[0].last_error == "400:I don't like\nthis" && stats[0].endpoints[0].queue == "q"
+        let raw = c.request("$$SRV.STATS.math.${s.id().id}", b"", SOON)?
+        assert std.text.from_utf8_lossy(raw.payload).contains("\"data\":\"mine\"")
+        let ping = c.request("$$SRV.PING.math.${s.id().id}", b"", SOON)?
+        assert std.text.from_utf8_lossy(ping.payload) == write_service_ping(s.id())
+        s.reset()
+        assert s.stats().endpoints[0].requests == 0 && s.stats().endpoints[0].last_error.is_empty()
+    }?
+    // It is gone.
+    assert c.services("", SOON)?.is_empty() && (try c.request("math.double", b"x", SOON)) is .Err(.NoResponders)
+}
+
+test "sim: a service answers, counts and can be found" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f => at_work(c)? }?
+    }
+}
+
+priv fn second(c: Client) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    with_service<Error>(c, "two", .Everyone) { s, _e =>
+        assert c.services("", SOON)?.len() == 2 && s.info().endpoints[0].queue.is_empty()
+    }?
+}
+
+priv fn side_by_side(c: Client) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    with_service<Error>(c, "one", .Default) { _s, _e =>
+        second(c)?
+        assert c.services("", SOON)?.len() == 1
+        assert std.text.from_utf8_lossy(c.request("one.double", b"x", SOON)?.payload) == "xx"
+    }?
+}
+
+test "sim: several services share a connection, and one can stop alone" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f => side_by_side(c)? }?
+    }
+}
+
+test "sim: stopping loses no request that has arrived" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f =>
+            let s = c.add_service(ServiceConfig { name: "slow", version: "1.0.0" })?
+            defer c.end_service(move s)
+            let e = s.endpoint(c, EndpointConfig { name: "work" })?
+            defer c.end_endpoint(s, move e)
+            for _i in 0u64..5 { c.publish("work", b"x")? }
+            s.stop(c, SOON)?
+            let n: u64 = 0
+            while e.next() is .Some(r) {
+                n += 1
+                s.finish(r)
+            }
+            assert n == 5 && s.stats().endpoints[0].requests == 5
+            // Nothing starts any more.
+            let late = s.endpoint(c, EndpointConfig { name: "late" })?
+            defer c.end_endpoint(s, move late)
+            assert late.next() is .None && s.info().endpoints.len() == 1
+        }?
+    }
+}
+
+priv fn through_a_break(c: Client) needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    with_service<Error>(c, "math", .Default) { _s, _e =>
+        c.publish(QUIT, b"")?
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+        assert std.text.from_utf8_lossy(c.request("math.double", b"x", SOON)?.payload) == "xx"
+        assert c.reconnects() == 1 && c.services("math", SOON)?.len() == 1
+    }?
+}
+
+test "sim: a service goes on after a break" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, _f => through_a_break(c)? }?
+    }
+}
+
+test "sim: refuses names and versions that others couldn't use" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f =>
+            let bad: Vec<(str, str)> = [("a.b", "1.0.0"), ("", "1.0.0"), ("*", "1.0.0"), ("a", "1")]
+            for (name, version) in bad {
+                match move (try c.add_service(ServiceConfig { name: name.clone(), version: version.clone() })) {
+                    .Ok(s) => {
+                        c.end_service(move s)
+                        assert false
+                    }
+                    .Err(e) => { assert e is .Invalid(_) }
+                }
+            }
+        }?
+    }
+}
