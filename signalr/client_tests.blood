@@ -1,0 +1,353 @@
+/// The running client against the fake hub.
+namespace vircolac.signalr
+
+const HALF: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+/// Comes back at once, so that tests don't use up their memory with waiting.
+const SOON: vircolac.Reconnect = vircolac.Reconnect { first: std.time.Duration { ns: 1_000_000 }, most: std.time.Duration { ns: 5_000_000 }, attempts: 5 }
+
+/// Runs a client against a fresh hub and returns what the hub has seen.
+@inline
+priv fn with_client<E>(w: World, options: Options, body: Client -> () from { body } fails E) -> World needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error, std.sys.IoError, E } {
+    let h = hub_open(w)?
+    defer hub_close(move h)
+    scope {
+        let server = fork { serve(h.listener, h.world) }
+        defer std.tasks.Task.cancel(move server)
+        let c = Client.open(URL, options)?
+        defer Client.release(move c)
+        scope {
+            let io = fork { c.run() }
+            defer c.close(move io)
+            body(c)?
+        }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    let seen = h.world.with { mut w => w.clone() }
+    assert seen.faults.is_empty()
+    seen
+}
+
+/// Tries to connect to a hub that won't have it.
+priv fn refusal(w: World, options: Options) -> (Option<Error>, World) needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { std.sys.IoError } {
+    let h = hub_open(w)?
+    defer hub_close(move h)
+    let why: Option<Error> = scope {
+        let server = fork { serve(h.listener, h.world) }
+        defer std.tasks.Task.cancel(move server)
+        match move (try Client.open(URL, options)) {
+            .Ok(c) => {
+                Client.release(move c)
+                .None
+            }
+            .Err(e) => .Some(e),
+        }
+    }
+    (why, h.world.with { mut w => w.clone() })
+}
+
+priv fn num(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn echo(c: Client, n: u64) -> bool { (try c.invoke("Echo", [num(n)], HALF)) == .Ok(num(n)) }
+
+/// How many calls of a method the hub got.
+priv fn calls(w: World, name: str) -> u64 {
+    let n: u64 = 0
+    for m in w.messages { if m is .Call { target, .. } && target == name { n += 1 } }
+    n
+}
+
+priv fn cancels(w: World) -> u64 {
+    let n: u64 = 0
+    for m in w.messages { if m is .Cancel { .. } { n += 1 } }
+    n
+}
+
+test "sim: connects, calls and leaves properly" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options {}) { c =>
+            assert c.connection_id() == "id0" && c.status() is .Connected
+            assert echo(c, 1) && echo(c, 2)
+            assert (try c.invoke("Fail", [], HALF)) == .Err(.Failed { reason: "on purpose" })
+            c.send("Note", [num(5), .Str("a")])?
+            assert (try c.send("", [])) == .Err(.Invalid(.Target))
+            // This is still queued when the client closes.
+            c.send("Last", [])?
+        }?
+        assert w.requests == ["POST /hub/negotiate?negotiateVersion=1 HTTP/1.1", "GET /hub?id=to%2Fken HTTP/1.1"]
+        assert w.goodbye && calls(w, "Note") == 1 && calls(w, "Last") == 1
+        assert w.messages[w.messages.len() - 1] == .Close { reason: "", again: false }
+    }
+}
+
+test "sim: bytes may come one at a time" {
+    provide { Sim } {
+        let _ = with_client<Error>(World { drip: true }, Options {}) { c => assert echo(c, 7) }?
+    }
+}
+
+test "sim: says why it can't connect" {
+    provide { Sim } {
+        assert refusal(World { token: "x" }, Options { token: .Some("y") })?.0 == .Some(.Refused { status: 401 })
+        assert refusal(World { status: "404" }, Options { skip_negotiation: true })?.0 == .Some(.Refused { status: 404 })
+        assert refusal(World { negotiation: "{\"error\":\"full\"}" }, Options {})?.0 == .Some(.Rejected { reason: "full" })
+        assert refusal(World { handshake: "{\"error\":\"no json\"}" }, Options {})?.0 == .Some(.Rejected { reason: "no json" })
+        assert refusal(World { negotiation: "nonsense" }, Options {})?.0 == .Some(.Protocol(.Negotiation))
+        assert refusal(World { torn: true }, Options {})?.0 == .Some(.Conn(.Closed))
+        assert refusal(World { mute: true }, Options { connect_timeout: std.time.millis(50) })?.0 == .Some(.Conn(.Timeout))
+        assert refusal(World { token: "x" }, Options { token: .Some("a\r\nb") })?.0 == .Some(.Invalid(.Token))
+        assert refusal(World {}, Options { headers: [Header { name: "Host", value: "x" }] })?.0 == .Some(.Invalid(.Header))
+    }
+}
+
+test "sim: goes where it is sent, and shows the token only to those it is for" {
+    provide { Sim } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        // The same server under another name counts as another one.
+        let (why, w) = refusal(World { token: "mine", negotiation: "{\"url\":\"http://localhost/other\"}" }, Options { token: .Some("mine") })?
+        assert why == .Some(.Refused { status: 401 })
+        assert w.requests == ["POST /hub/negotiate?negotiateVersion=1 HTTP/1.1 mine", "POST /other/negotiate?negotiateVersion=1 HTTP/1.1"]
+        let (near, v) = refusal(World { token: "mine", negotiation: "{\"url\":\"http://127.0.0.1/other?a=b\"}" }, Options { token: .Some("mine") })?
+        assert near is .None && v.requests[2] == "GET /other?a=b&id=to%2Fken HTTP/1.1 mine"
+        let me = [Header { name: "X-Who", value: "me" }]
+        let (_, x) = refusal(World { negotiation: "{\"url\":\"http://localhost/other\"}" }, Options { headers: me.to_vec() })?
+        assert x.requests[0].ends_with(" me") && x.requests[1].ends_with("HTTP/1.1") && x.requests[2].ends_with("HTTP/1.1")
+        let (round, v2) = refusal(World { stubborn: true, negotiation: "{\"url\":\"http://127.0.0.1/hub\"}" }, Options {})?
+        assert round == .Some(.Rejected { reason: "sent on too often" }) && v2.requests.len() == 6
+        let (_, u) = refusal(World { negotiation: "{\"url\":\"http://localhost/other\",\"accessToken\":\"theirs\"}" }, Options {})?
+        assert u.requests[1] == "POST /other/negotiate?negotiateVersion=1 HTTP/1.1 theirs"
+        assert refusal(World { negotiation: "{\"url\":\"ftp://x\"}" }, Options {})?.0 is .Some(.Conn(.BadUrl { .. }))
+        assert refusal(World { negotiation: "{\"url\":\"http://localhost/\",\"accessToken\":\"a b\"}" }, Options {})?.0 == .Some(.Protocol(.Negotiation))
+    }
+}
+
+test "a redirect never leads away from TLS" {
+    let at = read_address("https://h/a")?
+    assert (try next_stop(at, .None, "http://h/a", .Some("t"))) is .Err(.Rejected { .. })
+    let (next, pass) = next_stop(at, .Some("mine"), "https://h:443/b", .None)?
+    assert next.path == "/b" && pass == .Some("mine")
+    // The same machine, but another server.
+    assert next_stop(at, .Some("mine"), "https://h:444/b", .None)?.1 is .None
+}
+
+test "sim: comes back after a break, and forgets what the server forgot" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options { reconnect: SOON }) { c =>
+            let open = c.stream("Endless", [num(1)], 5)?
+            defer c.end(move open)
+            assert open.next()? == .Some(num(0))
+            // The hub is gone before it answers.
+            assert (try c.invoke(QUIT, [], HALF)) is .Err(.Conn(.Closed))
+            assert (try open.next()) is .Err(.Conn(.Closed)) && (try open.next()) is .Err(.Conn(.Closed))
+            assert c.next_within(HALF)? == .Some(.Back { id: "id1" })
+            assert c.reconnects() == 1 && c.connection_id() == "id1" && echo(c, 3)
+        }?
+        assert calls(w, QUIT) == 1 && cancels(w) == 0
+    }
+}
+
+test "sim: the server decides whether we come back" {
+    provide { Sim } {
+        let _ = with_client<Error>(World {}, Options { reconnect: SOON }) { c =>
+            assert (try c.invoke(RESTART, [], HALF)) == .Err(.Ended { reason: "restarting" })
+            assert c.next_within(HALF)? is .Some(.Back { .. }) && echo(c, 1)
+            assert (try c.invoke(EXPEL, [], HALF)) == .Err(.Ended { reason: "out" })
+            assert c.next() is .None && c.stopped() == .Some(.Ended { reason: "out" })
+            assert (try c.send("Note", [])) == .Err(.Ended { reason: "out" }) && c.reconnects() == 1
+        }?
+    }
+}
+
+test "sim: nothing waits for the next connection" {
+    provide { Sim } {
+        let slow = vircolac.Reconnect { first: std.time.millis(200), most: std.time.millis(200), attempts: 5 }
+        let w = with_client<Error>(World {}, Options { reconnect: slow }) { c =>
+            c.send(QUIT, [])?
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+            assert c.status() is .Reconnecting { .. }
+            assert (try c.send("Late", [])) is .Err(.Conn(.Closed)) && (try c.invoke("Late", [], HALF)) is .Err(.Conn(.Closed))
+            assert c.next_within(HALF)? is .Some(.Back { .. })
+        }?
+        assert calls(w, "Late") == 0
+    }
+}
+
+test "sim: nonsense and silence end a connection" {
+    provide { Sim } {
+        let pulse = vircolac.KeepAlive { every: std.time.millis(20) }
+        let _ = with_client<Error>(World {}, Options { reconnect: SOON, keep_alive: pulse }) { c =>
+            assert (try c.invoke(JUNK, [], HALF)) == .Err(.Protocol(.Message))
+            assert c.next_within(HALF)? is .Some(.Back { .. })
+            assert (try c.invoke(HUSH, [], HALF)) == .Err(.Conn(.Timeout))
+            assert c.next_within(HALF)? is .Some(.Back { .. })
+            // A quiet server that answers pings is fine.
+            std.tasks.sleep(std.time.millis(150)) ?? ()
+            assert c.reconnects() == 2
+        }?
+    }
+}
+
+test "sim: answers calls, and only on the connection they came from" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options { reconnect: SOON }) { c =>
+            c.send(CALL, [])?
+            let got: Vec<Call> = []
+            for i in 0u64..3 {
+                let e = c.next_within(HALF)?
+                if e is .Some(.Call(call)) {
+                    assert call.target == "Hear" && call.arguments == [num(i)] && call.wants_answer() == (i == 1)
+                    got.push(call.clone())
+                }
+            }
+            assert (try c.answer(got[0], .Null)) == .Err(.Invalid(.Unasked)) && (try c.refuse(got[2], "")) == .Err(.Invalid(.Unasked))
+            c.answer(got[1], num(9))?
+            c.refuse(got[1], "no")?
+            c.send(PING, [])?
+            assert echo(c, 1)
+            c.send(QUIT, [])?
+            assert c.next_within(HALF)? is .Some(.Back { .. })
+            assert (try c.answer(got[1], num(10))) == .Err(.Conn(.Closed))
+        }?
+        assert w.pongs == 1
+        let answers: Vec<HubMessage> = []
+        for m in w.messages { if m is .Completion { .. } { answers.push(m.clone()) } }
+        assert answers == [.Completion { id: "srv", result: num(9), error: .None }, .Completion { id: "srv", result: .Null, error: .Some("no") }]
+    }
+}
+
+test "sim: calls beyond the inbox are dropped, but not left without an answer" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options { inbox: 1 }) { c =>
+            c.send(CALL, [])?
+            c.send("BadAsk", [])?
+            assert echo(c, 1) && c.dropped() == 3
+            assert c.next_within(HALF)? is .Some(.Call(call)) && call.arguments == [num(0)]
+            assert (try c.next_within(std.time.millis(10))) == .Err(.Conn(.Timeout))
+        }?
+        let answers: Vec<HubMessage> = []
+        for m in w.messages { if m is .Completion { .. } { answers.push(m.clone()) } }
+        assert answers == [.Completion { id: "srv", result: .Null, error: .Some("the client is busy") }, .Completion { id: "st", result: .Null, error: .Some("clients can't stream") }]
+    }
+}
+
+priv fn read_streams(c: Client) fails { Error } {
+    let whole = c.stream("Count", [num(3)], 10)?
+    defer c.end(move whole)
+    let broken = c.stream("Broken", [num(1)], 10)?
+    defer c.end(move broken)
+    let slow = c.stream("Endless", [num(5)], 2)?
+    defer c.end(move slow)
+    let early = c.stream("Endless", [num(1)], 2)?
+    defer c.end(move early)
+    for i in 0u64..3 { assert whole.next()? == .Some(num(i)) }
+    assert whole.next()? is .None && whole.next_within(HALF)? is .None
+    assert broken.next()? == .Some(num(0)) && (try broken.next()) == .Err(.Failed { reason: "broken" })
+    assert early.next()? == .Some(num(0)) && (try early.next_within(std.time.millis(20))) == .Err(.Conn(.Timeout))
+    assert slow.next()? == .Some(num(0)) && slow.next()? == .Some(num(1)) && (try slow.next()) == .Err(.Slow)
+}
+
+test "sim: streams end, break, fall behind and are given up" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options {}) { c =>
+            read_streams(c)?
+            assert (try c.invoke("Nothing", [], std.time.millis(10))) == .Err(.Conn(.Timeout))
+            assert echo(c, 1)
+        }?
+        // The slow one, the one that ended early, and the call without an answer. Not those that were over.
+        assert cancels(w) == 3
+    }
+}
+
+test "sim: a new token is used from the next connection on" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options { reconnect: SOON }) { c =>
+            c.login(.Some("fresh"))?
+            assert (try c.login(.Some("a b"))) == .Err(.Invalid(.Token))
+            c.send(QUIT, [])?
+            // This hub wants no token, so it doesn't let the client in again.
+            assert c.next() is .None && c.stopped() == .Some(.Refused { status: 401 })
+        }?
+        assert w.requests.len() == 7 && w.requests[2] == "POST /hub/negotiate?negotiateVersion=1 HTTP/1.1 fresh"
+    }
+}
+
+priv fn one(c: Client) -> bool { (try c.next_within(HALF)) is .Ok(.Some(.Call(_))) }
+
+test "sim: several tasks can read, and each gets a call" {
+    provide { Sim } {
+        let _ = with_client<Error>(World {}, Options {}) { c => assert three_readers(c) }?
+    }
+}
+
+priv fn three_readers(c: Client) -> bool needs { std.tasks.Tasks } {
+    scope {
+        let a = fork { one(c) }
+        let b = fork { one(c) }
+        let d = fork { one(c) }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+        let _ = try c.send(CALL, [])
+        let x = std.tasks.Task.join(move a)
+        let y = std.tasks.Task.join(move b)
+        let z = std.tasks.Task.join(move d)
+        x is .Ok(true) && y is .Ok(true) && z is .Ok(true)
+    }
+}
+
+priv fn late(c: Client) -> Option<Error> { (try c.send("Late", [])).err() }
+
+test "sim: a break empties the queue and wakes everyone who waits for room" {
+    provide { Sim } {
+        let h = hub_open(World {})?
+        defer hub_close(move h)
+        scope {
+            let server = fork { serve(h.listener, h.world) }
+            defer std.tasks.Task.cancel(move server)
+            // Nobody runs this client, so that its queue stays as it is.
+            let c = Client.open(URL, Options { max_pending: 1 })?
+            defer Client.release(move c)
+            c.send("First", [])?
+            scope {
+                let a = fork { late(c) }
+                let b = fork { late(c) }
+                let d = fork { late(c) }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+                let _ = went_down(c, .Conn(.Timeout))
+                let x = std.tasks.Task.join(move a)
+                let y = std.tasks.Task.join(move b)
+                let z = std.tasks.Task.join(move d)
+                assert x == .Ok(.Some(.Conn(.Timeout))) && y == x && z == x
+            }
+            assert next_batch(c, false).is_empty()
+        }
+    }
+}
+
+/// Sends more than fits, so that it has to wait.
+priv fn flood(c: Client) -> u64 {
+    let n: u64 = 0
+    for _i in 0u64..40 { if (try c.send("Note", [.Str("some text to fill the queue")])) is .Ok(_) { n += 1 } }
+    n
+}
+
+test "sim: senders wait for room" {
+    provide { Sim } {
+        let h = hub_open(World {})?
+        defer hub_close(move h)
+        scope {
+            let server = fork { serve(h.listener, h.world) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { max_pending: 200 })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let a = fork { flood(c) }
+                let b = fork { flood(c) }
+                let one = std.tasks.Task.join(move a)
+                let two = std.tasks.Task.join(move b)
+                assert one is .Ok(40) && two is .Ok(40)
+                assert echo(c, 1)
+            }
+        }
+        assert calls(h.world.with { mut w => w.clone() }, "Note") == 80
+    }
+}

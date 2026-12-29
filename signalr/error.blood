@@ -1,0 +1,51 @@
+namespace vircolac.signalr
+
+/// Something that can't be sent. Nothing was.
+@derive(Copy, Eq, Hash, Show)
+pub enum Invalid {
+    /// The name of a method is empty.
+    Target
+    /// A header with characters that don't belong there, or one that the client sets itself.
+    Header
+    /// A token with characters that don't belong there.
+    Token
+    /// The server doesn't wait for an answer to this call.
+    Unasked
+}
+
+/// The server sent something that makes no sense. The client drops the connection then.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProtocolError {
+    Http
+    /// The answer to the negotiation.
+    Negotiation
+    /// A broken frame, or an upgrade that isn't one to WebSocket.
+    WebSocket
+    /// Not a message of the hub protocol.
+    Message
+    /// More than `Options.max_message`.
+    TooLarge
+}
+
+/// Everything a call can fail with.
+@derive(Eq, Hash, Show)
+pub enum Error {
+    /// Also when the connection broke before the answer came: nobody knows then whether the
+    /// server ran the method.
+    Conn(vircolac.ConnError)
+    Invalid(Invalid)
+    Protocol(ProtocolError)
+    /// The server answered with this HTTP status: 401 for a missing or bad token, 404 for a wrong path.
+    Refused { status: u16 }
+    /// The server declined the connection and said why.
+    Rejected { reason: str }
+    /// The server doesn't offer WebSockets with text, the only transport this client has.
+    NoWebSockets
+    /// The method failed. The reason is what the server cares to tell.
+    Failed { reason: str }
+    /// The server ended the connection. The reason can be empty. It does that, for example, with
+    /// messages that are too large for it.
+    Ended { reason: str }
+    /// A stream was ended because its reader was too slow.
+    Slow
+}

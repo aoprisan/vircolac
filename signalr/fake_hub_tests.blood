@@ -1,0 +1,260 @@
+/// A hub on the simulated network. It is as strict as the specification, and misbehaves on cue.
+namespace vircolac.signalr
+
+/// Virtual time on the VM. `std.sim.NetEnv` isn't used: its clock doesn't follow `with_timeout`.
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Dns.Memory,
+    std.sys.Random.Fixed,
+    std.tasks.Tasks.Deterministic,
+    std.tasks.SimClock,
+    vircolac.Transport.Tcp,
+}
+
+const URL: str = "http://127.0.0.1/hub"
+
+// Methods that make the hub misbehave.
+
+/// It drops the connection without a word.
+const QUIT: str = "Quit"
+/// It says goodbye, and that we should come back.
+const RESTART: str = "Restart"
+/// It says goodbye for good.
+const EXPEL: str = "Expel"
+/// From here on it reads, but never says a word.
+const HUSH: str = "Hush"
+/// It sends something that makes no sense.
+const JUNK: str = "Junk"
+/// It calls the client three times, twice without waiting for an answer.
+const CALL: str = "Call"
+/// It pings over the WebSocket.
+const PING: str = "Ping"
+
+/// How the hub behaves. The defaults are a healthy one.
+priv struct World {
+    /// What the token has to be, if anything.
+    token: str = ""
+    /// Answers negotiations with this instead.
+    negotiation: str = ""
+    /// And keeps doing so, instead of only once.
+    stubborn: bool = false
+    /// Answers the handshake with this.
+    handshake: str = "{}"
+    /// Answers upgrades with this status.
+    status: str = "101"
+    /// Sends half of the answer to the first negotiation, then hangs up.
+    torn: bool = false
+    /// Writes one byte at a time.
+    drip: bool = false
+    /// Accepts connections, then never says a word.
+    mute: bool = false
+
+    /// The first line of every request, its token and its header `X-Who`.
+    requests: Vec<str> = []
+    /// What arrived over WebSockets, handshakes excluded.
+    messages: Vec<HubMessage> = []
+    pongs: u64 = 0
+    connections: u64 = 0
+    /// How the client closed the last connection.
+    goodbye: bool = false
+    /// What the client did that it must not do.
+    faults: Vec<str> = []
+}
+
+priv struct Hub {
+    listener: std.os.Fd
+    world: std.sync.Mutex<World>
+}
+
+priv fn hub_open(w: World) -> Hub needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(80), std.sys.ListenOptions {})?
+    Hub { listener, world: std.sync.Mutex.new(w.clone()) }
+}
+
+priv fn hub_close(move h: Hub) needs { std.sys.Net } {
+    let Hub { listener, world } = move h
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move world)
+}
+
+/// Serves one connection after the other.
+priv fn serve(listener: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let fd = loop {
+            match move (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(found) => break found,
+                .Err(_) => {}
+            }
+            if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+        }
+        let _done: Option<()> = try serve_one(fd, world)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn serve_one(fd: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
+    let raw = std.bytes.Bytes.new()
+    while std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") == raw.len() { if !hear(fd, mut raw)? { return } }
+    let w = world.with { mut w => w.clone() }
+    let lines = std.text.from_utf8_lossy(raw).trim().split("\r\n")
+    let token = ""
+    let key = ""
+    let who = ""
+    for l in lines {
+        if l.starts_with("Authorization: Bearer ") { token = l[22..].clone() }
+        if l.starts_with("X-Who: ") { who = l[6..].clone() }
+        if l.starts_with("Sec-WebSocket-Key: ") { key = l[19..].clone() }
+    }
+    world.with { mut w => w.requests.push("${lines[0]} $token$who".trim().clone()) }
+    if w.mute {
+        std.tasks.sleep(std.time.seconds(5))?
+        return
+    }
+    if token != w.token {
+        say(fd, w, std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"))?
+        return
+    }
+    if lines[0].starts_with("POST ") {
+        let number = world.with { mut w => w.connections }
+        let body: str = if w.negotiation.is_empty() {
+            "{\"negotiateVersion\":1,\"connectionId\":\"id$number\",\"connectionToken\":\"to/ken\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
+        } else {
+            w.negotiation.clone()
+        }
+        if w.torn {
+            world.with { mut w => w.torn = false }
+            say(fd, w, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n${body[..body.len() / 2]}"))?
+            return
+        }
+        // Only once, so that being sent on ends somewhere.
+        world.with { mut w => if !w.stubborn { w.negotiation = "" } }
+        say(fd, w, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+        return
+    }
+    if w.status != "101" {
+        say(fd, w, std.bytes.of_str("HTTP/1.1 ${w.status} No\r\nContent-Length: 0\r\n\r\n"))?
+        return
+    }
+    world.with { mut w => w.connections += 1 }
+    say(fd, w, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n\r\n"))?
+    talk(fd, world, w)?
+}
+
+priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
+    let frames = vircolac.FrameBuffer.new()
+    let records = vircolac.FrameBuffer.new()
+    let greeted = false
+    let hushed = false
+    loop {
+        let raw = std.bytes.Bytes.new()
+        if !hear(fd, mut raw)? { return }
+        frames.push(raw)
+        while frames.next<Frame, ProtocolError>({ b => decode_frame(b, 100_000, true)? })? is .Some(f) {
+            match f.kind {
+                .Text => records.push(f.payload),
+                .Pong => world.with { mut w => if f.payload == b"are you there" { w.pongs += 1 } },
+                .Ping => {
+                    let back = std.bytes.Bytes.new()
+                    write_frame(mut back, .Pong, f.payload, [])
+                    if !hushed { say(fd, w, back)? }
+                }
+                .Close => {
+                    world.with { mut w => w.goodbye = f.payload == [0x03, 0xE8] }
+                    let back = std.bytes.Bytes.new()
+                    write_frame(mut back, .Close, f.payload, [])
+                    say(fd, w, back)?
+                    return
+                }
+                _ => fault(world, "frame"),
+            }
+            while records.next<Vec<u8>, ProtocolError>({ b => decode_record(b, 32_768)? })? is .Some(record) {
+                let out = std.bytes.Bytes.new()
+                if !greeted {
+                    if std.text.from_utf8_lossy(record) != "{\"protocol\":\"json\",\"version\":1}" { fault(world, "handshake") }
+                    greeted = true
+                    out.push_str(w.handshake)
+                    out.push_byte(END)
+                    speak(fd, w, out)?
+                    if w.handshake != "{}" { return }
+                    continue
+                }
+                let m = read_message(record)?
+                world.with { mut w => w.messages.push(m.clone()) }
+                if hushed { continue }
+                if m is .Call { id, target, arguments, stream } {
+                    if target == QUIT { return }
+                    if target == HUSH { hushed = true }
+                    if target == PING {
+                        let ping = std.bytes.Bytes.new()
+                        write_frame(mut ping, .Ping, b"are you there", [])
+                        say(fd, w, ping)?
+                    }
+                    respond(mut out, id, target, arguments, stream)
+                }
+                speak(fd, w, out)?
+            }
+        }
+    }
+}
+
+priv fn respond(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: Vec<std.json.Value>, stream: bool) {
+    if target == RESTART { out.push_str("{\"type\":7,\"error\":\"restarting\",\"allowReconnect\":true}\u{1E}") }
+    if target == EXPEL { out.push_str("{\"type\":7,\"error\":\"out\"}\u{1E}") }
+    if target == JUNK { out.push_str("{\"type\":3}\u{1E}") }
+    if target == CALL {
+        for i in 0u64..3 { write_call(mut out, if i == 1 { .Some("srv") } else { .None }, "Hear", "[$i]", false) }
+    }
+    if target == "BadAsk" { write_call(mut out, .Some("st"), "Flow", "[]", true) }
+    let .Some(i) = id else { return }
+    if stream {
+        // As many items as asked for.
+        let count = arguments[0].as_u64() ?? 0
+        for n in 0..count { out.push_str("{\"type\":2,\"invocationId\":\"$i\",\"item\":$n}\u{1E}") }
+        if target == "Broken" { write_failure(mut out, i, "broken") } else if target != "Endless" { write_result(mut out, i, .Null) }
+    } else if target == "Echo" {
+        write_result(mut out, i, arguments[0])
+    } else if target == "Fail" {
+        write_failure(mut out, i, "on purpose")
+    }
+}
+
+priv fn fault(world: std.sync.Mutex<World>, what: str) { world.with { mut w => w.faults.push(what.clone()) } }
+
+/// Hub messages, in two frames if that is possible.
+priv fn speak(fd: std.os.Fd, w: World, records: std.bytes.Bytes) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    if records.is_empty() { return }
+    let half = records.len() / 2
+    let out = std.bytes.Bytes.new()
+    write_frame(mut out, .Text, records.view_range(0, half), [])
+    out.set(0, 0x01)
+    write_frame(mut out, .More, records.view_range(half, records.len()), [])
+    say(fd, w, out)?
+}
+
+/// `false` once the client has hung up.
+priv fn hear(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut into, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.tasks.sleep(std.time.millis(1))?
+                continue
+            }
+            e => fail e
+        }
+        return n > 0
+    }
+}
+
+priv fn say(fd: std.os.Fd, w: World, bytes: [u8]) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    if !w.drip {
+        if bytes.len() > 0 { std.sys.Net.send(fd, bytes)? }
+        return
+    }
+    for i in 0..bytes.len() {
+        std.sys.Net.send(fd, bytes[i..i + 1])?
+        if i % 16 == 0 { std.tasks.sleep(std.time.millis(1))? }
+    }
+}

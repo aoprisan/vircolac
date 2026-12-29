@@ -1,0 +1,152 @@
+/// Manual: signalr_selfcheck [URL [CA.pem]]. Checks the client against examples/signalr-server.
+namespace vircolac.examples.signalr_selfcheck
+
+const COUNT: u64 = 20_000
+
+priv fn limit() -> std.time.Duration { std.time.seconds(20) }
+
+priv fn n(x: u64) -> std.json.Value { std.json.Value.from_u64(x) }
+
+priv fn s(text: str) -> std.json.Value { .Str(text.clone()) }
+
+/// Gives a connected client to `use`, and closes it.
+@inline
+priv fn with_client<E>(url: str, options: vircolac.signalr.Options, use: vircolac.signalr.Client -> () from { use } fails E) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { vircolac.signalr.Error, E } {
+    let c = vircolac.signalr.Client.open(url, options)?
+    defer vircolac.signalr.Client.release(move c)
+    scope {
+        let io = fork { c.run() }
+        defer c.close(move io)
+        use(c)?
+    }
+}
+
+/// Why the server doesn't let us in.
+priv fn why_not(url: str) -> Option<vircolac.signalr.Error> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    match move (try vircolac.signalr.Client.open(url, vircolac.signalr.Options {})) {
+        .Ok(c) => {
+            vircolac.signalr.Client.release(move c)
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Answers the calls of the server until the client stops.
+priv fn answer(c: vircolac.signalr.Client) {
+    while c.next() is .Some(event) {
+        if event is .Call(call) && call.wants_answer() {
+            let done = if call.arguments[0] == s("no") { try c.refuse(call, "don't want to") } else { try c.answer(call, call.arguments[0]) }
+            if done is .Err(_) { return }
+        }
+    }
+}
+
+priv fn streams(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { vircolac.signalr.Error } {
+    let all = c.stream("Count", [n(5000), n(0)], 10_000)?
+    defer c.end(move all)
+    for i in 0u64..5000 { assert all.next()? == .Some(n(i)) }
+    assert all.next()? is .None && all.next()? is .None
+    let broken = c.stream("Break", [n(3)], 10)?
+    defer c.end(move broken)
+    for i in 0u64..3 { assert broken.next()? == .Some(n(i)) }
+    assert (try broken.next()) is .Err(.Failed { reason }) && reason.contains("out of data")
+    let endless = c.stream("Count", [n(1_000_000), n(1)], 10_000)?
+    defer c.end(move endless)
+    assert endless.next()? == .Some(n(0))
+    let slow = c.stream("Count", [n(1000), n(0)], 10)?
+    defer c.end(move slow)
+    std.tasks.sleep(std.time.millis(300)) ?? ()
+    for i in 0u64..10 { assert slow.next()? == .Some(n(i)) }
+    assert (try slow.next()) == .Err(.Slow)
+}
+
+priv fn asked(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { vircolac.signalr.Error } {
+    scope {
+        let answering = fork { answer(c) }
+        defer std.tasks.Task.cancel(move answering)
+        assert c.invoke("Ask", [s("why?")], limit())? == s("why?")
+        assert (try c.invoke("Ask", [s("no")], limit())) is .Err(.Failed { .. })
+    }
+}
+
+priv fn run(base: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.signalr.Error } {
+    let hub = "$base/check"
+    with_client<vircolac.signalr.Error>(hub, vircolac.signalr.Options {}) { c =>
+        assert !c.connection_id().is_empty() && c.invoke("Id", [], limit())? == s(c.connection_id())
+        assert c.invoke("Add", [n(40), n(2)], limit())? == n(42)
+        assert c.invoke("Nothing", [], limit())? == .Null
+        let odd = "jö \u{1E} \"\\ \n \u{1F980}"
+        assert c.invoke("Echo", [s(odd)], limit())? == s(odd)
+        for size in [90u64, 125, 126, 127, 30_000] {
+            let long = "x".repeat(size)
+            assert c.invoke("Echo", [s(long)], limit())? == s(long)
+        }
+        assert (try c.invoke("Fail", [], limit())) is .Err(.Failed { reason }) && reason.contains("on purpose")
+        assert (try c.invoke("Nothing", [n(1)], limit())) is .Err(.Failed { .. })
+        assert (try c.invoke("NoSuchThing", [], limit())) is .Err(.Failed { .. })
+        assert (try c.invoke("Slow", [], std.time.millis(50))) == .Err(.Conn(.Timeout))
+        std.sys.Stdio.eprintln("calls, results and failures: ok")
+
+        streams(c)?
+        std.sys.Stdio.eprintln("streams, whole, broken, ended early and too slow: ok")
+
+        c.invoke("Join", [s("us")], limit())?
+        c.send("Say", [s("us"), s("hello")])?
+        let heard = c.next_within(limit())?
+        assert heard is .Some(.Call(call)) && call.target == "Said" && call.arguments == [s("hello")] && !call.wants_answer()
+        asked(c)?
+        std.sys.Stdio.eprintln("being called, and answering: ok")
+
+        let before = c.invoke("Noted", [], limit())?.as_u64() ?? 0
+        let from = std.sys.Clock.now()
+        for _i in 0..COUNT { c.send("Note", [])? }
+        // Calls can overtake each other on the server.
+        while (c.invoke("Noted", [], limit())?.as_u64() ?? 0) < before + COUNT { std.tasks.sleep(std.time.millis(5)) ?? () }
+        std.sys.Stdio.eprintln("$COUNT calls without an answer in ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+        assert c.reconnects() == 0 && c.stopped() is .None && c.dropped() == 0
+
+        // The server hangs up without asking us to come back.
+        assert (try c.invoke("HangUp", [], limit())) is .Err(.Ended { .. })
+        assert c.next_within(limit())? is .None && c.stopped() is .Some(.Ended { .. })
+    }?
+
+    let secret = "$base/secret"
+    assert why_not(secret) == .Some(.Refused { status: 401 })
+    assert why_not("$base/nowhere") == .Some(.Refused { status: 404 })
+    let extra: Vec<vircolac.signalr.Header> = [vircolac.signalr.Header { name: "X-Who", value: "me" }]
+    with_client<vircolac.signalr.Error>("$secret?room=a%20b", vircolac.signalr.Options { token: .Some("let-me-in"), headers: extra }) { c =>
+        assert c.invoke("Query", [s("room")], limit())? == s("a b")
+        assert c.invoke("Header", [s("X-Who")], limit())? == s("me")
+    }?
+    with_client<vircolac.signalr.Error>(secret, vircolac.signalr.Options { token: .Some("let-me-in"), skip_negotiation: true }) { c =>
+        assert c.invoke("Add", [n(1), n(2)], limit())? == n(3)
+    }?
+    with_client<vircolac.signalr.Error>("$base/away", vircolac.signalr.Options {}) { c =>
+        assert c.invoke("Query", [s("from")], limit())? == s("away")
+    }?
+    std.sys.Stdio.eprintln("tokens, headers and being sent on: ok")
+}
+
+priv fn trust(args: Vec<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { vircolac.ConnError } {
+    if args.len() < 2 { return vircolac.tls.system_roots()? }
+    let pem = std.sys.Fs.read(args[1]) catch { e => fail vircolac.ConnError.from_io(e, "read ${args[1]}") }
+    vircolac.tls.roots_from_pem(pem)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let base: str = if args.is_empty() { "http://localhost:5000" } else { args[0].clone() }
+        try {
+            let roots = trust(args) catch { e => fail vircolac.signalr.Error.Conn(e) }
+            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots) } { run(base)? }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("signalr_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

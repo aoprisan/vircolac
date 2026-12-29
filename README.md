@@ -1,6 +1,6 @@
 # vircolac
 
-Message-broker clients for the [Blood](https://blood-lang.org) language: one repository, one package per protocol.
+Message-broker clients for the [Blood](https://blood-lang.org) language, and one for ASP.NET Core SignalR: one repository, one package per protocol.
 
 | Package | What it is | State |
 |---|---|---|
@@ -10,6 +10,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
 | `vircolac.iothub` (`iothub/`) | Device client for Azure IoT Hub, on top of `vircolac.mqtt` | Messages both ways, direct methods, device twin, reconnect. **Never tried on a real hub** |
+| `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams of results, tokens, redirects, reconnect. **Not in v0.3.0 yet** |
 | `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
@@ -263,6 +264,42 @@ This always runs over TLS, so `main` needs the TLS layer: `examples/iothub_devic
 
 Not supported: certificates as a login, provisioning (DPS), uploading files, MQTT over WebSocket, inputs and outputs of IoT Edge modules, and the back end's side.
 
+## SignalR quick start
+
+SignalR isn't a message broker: a client calls methods of a hub on a .NET server, and the server calls methods of the client.
+
+```blood
+priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { vircolac.signalr.Error } {
+    let client = vircolac.signalr.Client.open("http://localhost:5000/chat", vircolac.signalr.Options {})?
+    defer vircolac.signalr.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+
+        let sum = client.invoke("Add", [std.json.Value.from_u64(40), std.json.Value.from_u64(2)], std.time.seconds(10))?
+        std.sys.Stdio.eprintln("the server says $sum")
+        while client.next() is .Some(event) {
+            match event {
+                .Call(call) => std.sys.Stdio.eprintln("${call.target}: ${call.arguments}"),
+                .Back { .. } => std.sys.Stdio.eprintln("connected again"),
+            }
+        }
+    }
+}
+```
+
+`main` looks as in the quick start for NATS. Over `https://` it needs the TLS layer too.
+
+- `invoke` waits for the result of a method. `send` doesn't, and never says if the method failed or doesn't exist.
+- `stream` calls a method that has a stream of results: read them with `next`, then give it back with `client.end`. The server can't be slowed down, so a stream whose reader falls behind by more than `capacity` results ends with `.Slow`.
+- `client.next()` brings what the server calls. If `call.wants_answer()`, the server waits for `client.answer` or `client.refuse`. Beyond `Options.inbox` unread calls, new ones are dropped, counted in `client.dropped()`, and refused if the server waits.
+- **Nothing is repeated or kept when a connection breaks.** What waits fails with `.Conn`, and the method may have run or not. Until the client is back, `send` and `invoke` fail at once. `Event.Back` says that it is: the server sees a new client with a new `connection_id()`, so join groups again and fetch what may have been missed.
+- When the server ends the connection for good, the client stops with `.Ended`. ASP.NET Core also does that when a hub calls `Context.Abort()`.
+- **Servers accept messages of up to 32 KiB** unless `MaximumReceiveMessageSize` is set, and hang up on larger ones. The reason they give is the same for every mistake.
+- `Options.token` is sent as `Authorization: Bearer`. `client.login` sets another one for the next connection. If the server sends the client on to another, as Azure SignalR Service does, that one gets neither your token nor your headers, only the token that came with the redirect. That service itself was never tried.
+
+Not supported: MessagePack, streams from the client to the server, resuming a connection (`UseStatefulReconnect`), server-sent events and long polling, and HTTP redirects (status 3xx).
+
 ## Adding it to a project
 
 Core uses Blood's own `schedule` package, which needs the clock. Allow that in your `package.blood`:
@@ -299,7 +336,7 @@ blood pkg add github:aoprisan/vircolac@v0.3.0 --path tls --name vircolac.tls --c
 
 ## Working on it
 
-CI runs this on every push, the self-checks included, against a real NATS server, Mosquitto, RabbitMQ and Kafka.
+CI runs this on every push, the self-checks included, against a real NATS server, Mosquitto, RabbitMQ, Kafka and a .NET server.
 
 ```sh
 just          # check, test, lint; needs no server. The first run takes about two minutes
@@ -308,12 +345,14 @@ just selfcheck  # needs nats-server on localhost:4222
 just mqtt-selfcheck  # needs an MQTT broker on localhost:1883
 just amqp-selfcheck  # needs RabbitMQ on localhost:5672
 just kafka-selfcheck  # needs Kafka 4.0 or later on localhost:9092
+just signalr-server  # needs .NET 10. Leave it running for the next one
+just signalr-selfcheck  # needs signalr-server on localhost:5000
 just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STRING. Not part of CI
 ```
 
 ## Roadmap
 
-Nothing is decided. Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
+Nothing is decided. Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
 
 ## Licence
 

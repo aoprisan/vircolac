@@ -70,6 +70,16 @@ example-kafka-consume topic group:
 kafka-selfcheck *args:
     blood run vircolac.examples.kafka_selfcheck.main -- {{args}}
 
+# The rest needs the .NET 10 SDK
+
+# A SignalR server on localhost:5000, for the self-check
+signalr-server:
+    dotnet run --project examples/signalr-server -c Release --urls http://localhost:5000
+
+# Over TLS: `just signalr-selfcheck https://HOST ca.pem`
+signalr-selfcheck *args:
+    blood run vircolac.examples.signalr_selfcheck.main -- {{args}}
+
 # The rest needs an Azure IoT Hub. The device's connection string comes from the variable
 # IOTHUB_DEVICE_CONNECTION_STRING, and has to be the one of the device endpoint
 

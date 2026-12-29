@@ -1,6 +1,6 @@
 # vircolac
 
-Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `amqp` the AMQP 0-9-1 client, `kafka` the Kafka client, `iothub` a device client for Azure IoT Hub on top of `mqtt`, `tls` a TLS layer for any transport.
+Message-broker clients for the Blood language, and a SignalR client: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `amqp` the AMQP 0-9-1 client, `kafka` the Kafka client, `iothub` a device client for Azure IoT Hub on top of `mqtt`, `signalr` a client for ASP.NET Core SignalR, `tls` a TLS layer for any transport.
 
 ## Ground rules for Blood
 
@@ -8,7 +8,7 @@ Message-broker clients for the Blood language: one repository, one package per p
 - Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
 - After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
 - Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).
-- CI (`.github/workflows/ci.yml`) does the same on every push, and runs the self-checks against a real NATS server, Mosquitto, RabbitMQ and Kafka. It pins Blood by version and checksum: change both together with `workspace.blood`.
+- CI (`.github/workflows/ci.yml`) does the same on every push, and runs the self-checks against a real NATS server, Mosquitto, RabbitMQ, Kafka and the .NET server in `examples/signalr-server`. It pins Blood by version and checksum: change both together with `workspace.blood`.
 
 ## Design rules
 
@@ -54,6 +54,9 @@ Message-broker clients for the Blood language: one repository, one package per p
 - IoT Hub's classic address only speaks TLS 1.2 and Blood only 1.3, so devices need `HUB.device.azure-devices.net`. Blood's handshake doesn't negotiate P-384 either.
 - IoT Hub hangs up on what it doesn't like, and the MQTT client would send that again for ever. Refuse it before sending.
 - Microsoft's documentation is in the public repository `MicrosoftDocs/azure-docs`, under `articles/iot-hub`, when learn.microsoft.com is out of reach.
+- `Transport.read` can come back with nothing. That isn't a sign of life from the other side.
+- ASP.NET Core gives "Connection closed with an error." for every mistake of a client. To see what it does, send raw messages with Node's `WebSocket`.
+- .NET 10 refuses a `CancellationToken` in hub methods that don't stream: the call just fails.
 - In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 

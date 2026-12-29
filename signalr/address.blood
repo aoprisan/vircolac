@@ -1,0 +1,70 @@
+/// Where a hub is, from its URL.
+namespace vircolac.signalr
+
+const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "http", tls: "https", port: 80, tls_port: vircolac.Port.check(443) }
+
+/// Internal, though not `priv`: its methods are called from other files.
+@derive(Eq)
+struct Address {
+    to: vircolac.Endpoint
+    /// Starts with `/`. Still percent-encoded, like `query`.
+    path: str
+    /// Without the `?`. It can hold a token: don't log it.
+    query: str
+}
+
+/// Reads `http://host[:port]/path[?query]`, or the same with `https`.
+priv fn read_address(url: str) -> Address fails { vircolac.ConnError } {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => fail bad_url(url) }
+    // A password belongs in a header, and would be dropped without a word here.
+    if !u.userinfo.is_empty() || u.host.is_empty() { fail bad_url(url) }
+    let port = if u.port is .Some(p) { ":${p.to_u64()}" } else { "" }
+    let to = vircolac.Endpoint.parse("${u.scheme}://${u.host}$port", SCHEME) catch { _ => fail bad_url(url) }
+    let path: str = if u.path.is_empty() { "/" } else { u.path.clone() }
+    let query: str = u.query ?? ""
+    // These end up in the first line of a request.
+    if !path.starts_with("/") || !is_visible(path) || !is_visible(query) || !is_visible(u.host) { fail bad_url(url) }
+    Address { to, path, query }
+}
+
+/// Reports the URL without what could be secret: errors end up in logs.
+priv fn bad_url(url: str) -> vircolac.ConnError {
+    let shown: str = url.split("?")[0].clone()
+    .BadUrl { url: if shown.contains("@") { "***" } else { shown } }
+}
+
+/// ASCII without blanks or control characters.
+priv fn is_visible(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 0x21 || b > 0x7E { return false } }
+    true
+}
+
+/// What goes into the header `Host`.
+fn Address.host(a: Address) -> str {
+    let usual: u64 = if a.to.tls { 443 } else { 80 }
+    let host: str = if a.to.host.contains(":") { "[${a.to.host}]" } else { a.to.host.clone() }
+    if a.to.port.to_u64() == usual { host } else { "$host:${a.to.port.to_u64()}" }
+}
+
+/// The path and query of the negotiation.
+fn Address.negotiation(a: Address) -> str {
+    let slash = if a.path.ends_with("/") { "" } else { "/" }
+    let more = if a.query.is_empty() { "" } else { "${a.query}&" }
+    "${a.path}${slash}negotiate?${more}negotiateVersion=1"
+}
+
+/// The path and query of the WebSocket. `token` is empty if there was no negotiation.
+fn Address.socket(a: Address, token: str) -> str {
+    let query: str = a.query.clone()
+    if !token.is_empty() {
+        if !query.is_empty() { query.push("&") }
+        query.push("id=")
+        std.url.encode_component(mut query, token)
+    }
+    if query.is_empty() { a.path.clone() } else { "${a.path}?$query" }
+}
+
+/// Whether both are the same server, so that one may see what is meant for the other.
+fn Address.same_server(a: Address, b: Address) -> bool {
+    a.to.host == b.to.host && a.to.port == b.to.port && a.to.tls == b.to.tls
+}

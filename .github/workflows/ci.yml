@@ -85,3 +85,10 @@ jobs:
           for _ in $(seq 60); do bin/kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1 && break; sleep 1; done
           cd "$GITHUB_WORKSPACE"
           blood run vircolac.examples.kafka_selfcheck.main -- kafka://127.0.0.1
+      - name: Against SignalR
+        run: |
+          # The runner's own .NET will do.
+          dotnet build -c Release -o "$RUNNER_TEMP/signalr" examples/signalr-server
+          (cd "$RUNNER_TEMP/signalr" && ASPNETCORE_URLS=http://127.0.0.1:5000 exec dotnet signalr-server.dll > server.log 2>&1) &
+          for _ in $(seq 60); do (exec 3<>/dev/tcp/127.0.0.1/5000) 2> /dev/null && break; sleep 0.5; done
+          blood run vircolac.examples.signalr_selfcheck.main -- http://127.0.0.1:5000

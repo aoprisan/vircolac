@@ -1,0 +1,158 @@
+/// The hub protocol in JSON: https://github.com/dotnet/aspnetcore/blob/main/src/SignalR/docs/specs/HubProtocol.md
+namespace vircolac.signalr
+
+/// Ends every message.
+const END: u8 = 0x1E
+const HANDSHAKE: str = "{\"protocol\":\"json\",\"version\":1}\u{1E}"
+
+@derive(Eq, Show)
+priv enum HubMessage {
+    /// With an `id`, whoever sent it waits for a `Completion`.
+    Call { id: Option<str>, target: str, arguments: Vec<std.json.Value>, stream: bool }
+    Item { id: str, item: std.json.Value }
+    Completion { id: str, result: std.json.Value, error: Option<str> }
+    Cancel { id: str }
+    Ping
+    Close { reason: str, again: bool }
+    /// Of a kind that a later version may bring.
+    Unknown
+}
+
+/// One message without its end mark.
+priv fn decode_record(raw: [u8], max: u64) -> vircolac.Step<Vec<u8>> fails { ProtocolError } {
+    let end = std.bytes.find_byte(raw, 0, raw.len(), END)
+    if end > max { fail .TooLarge }
+    if end == raw.len() { return .More }
+    .Frame { value: raw[..end].to_vec(), used: end + 1 }
+}
+
+priv fn read_message(raw: [u8]) -> HubMessage fails { ProtocolError } {
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .Message }
+    let .Some(kind) = member(v, "type") else { fail .Message }
+    match kind.as_u64() ?? { fail .Message } {
+        1 => read_call(v, false)?,
+        2 => .Item { id: read_id(v)?, item: member(v, "item") ?? { fail .Message } },
+        3 => {
+            let error = read_text(v, "error")?
+            let result = member(v, "result")
+            if !(error is .None) && !(result is .None) { fail .Message }
+            .Completion { id: read_id(v)?, result: result ?? .Null, error }
+        }
+        4 => read_call(v, true)?,
+        5 => .Cancel { id: read_id(v)? },
+        6 => .Ping,
+        7 => {
+            let again = if member(v, "allowReconnect") is .Some(a) { a.as_bool() ?? { fail .Message } } else { false }
+            .Close { reason: read_text(v, "error")? ?? "", again }
+        }
+        _ => .Unknown,
+    }
+}
+
+priv fn read_call(v: std.json.Value, stream: bool) -> HubMessage fails { ProtocolError } {
+    let .Some(list) = member(v, "arguments") else { fail .Message }
+    if !list.is_array() { fail .Message }
+    let arguments: Vec<std.json.Value> = []
+    for i in 0..list.len() { if (try list.at(i)) is .Ok(a) { arguments.push(a.clone()) } }
+    let id = read_text(v, "invocationId")?
+    if stream && id is .None { fail .Message }
+    .Call { id, target: read_text(v, "target")? ?? { fail .Message }, arguments, stream }
+}
+
+priv fn read_id(v: std.json.Value) -> str fails { ProtocolError } { read_text(v, "invocationId")? ?? { fail .Message } }
+
+/// A text that may be missing or `null`, but nothing else.
+priv fn read_text(v: std.json.Value, name: str) -> Option<str> fails { ProtocolError } {
+    let .Some(found) = member(v, name) else { return .None }
+    if found.is_null() { return .None }
+    .Some(found.as_str() ?? { fail .Message })
+}
+
+priv fn member(v: std.json.Value, name: str) -> Option<std.json.Value> { (try v.get(name)).ok() }
+
+/// What went wrong with the handshake, if anything.
+priv fn read_handshake(raw: [u8]) -> Option<str> fails { ProtocolError } {
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .Message }
+    // A server that doesn't answer at all, but starts talking.
+    if !v.is_object() || !(member(v, "type") is .None) { fail .Message }
+    read_text(v, "error")?
+}
+
+/// Encoded ahead, so that it needn't be done while others wait.
+priv fn write_arguments(arguments: Vec<std.json.Value>) -> str {
+    let out = "["
+    let first = true
+    for a in arguments {
+        if !first { out.push(",") }
+        first = false
+        out.push(a.encode())
+    }
+    out.push("]")
+    out
+}
+
+/// Calls a method. `arguments` comes from `write_arguments`.
+priv fn write_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: str, stream: bool) {
+    out.push_str(if stream { "{\"type\":4" } else { "{\"type\":1" })
+    if id is .Some(i) { out.push_str(",\"invocationId\":${std.json.encode(i)}") }
+    out.push_str(",\"target\":${std.json.encode(target)},\"arguments\":$arguments}")
+    out.push_byte(END)
+}
+
+priv fn write_result(mut out: std.bytes.Bytes, id: str, result: std.json.Value) {
+    out.push_str("{\"type\":3,\"invocationId\":${std.json.encode(id)},\"result\":${result.encode()}}")
+    out.push_byte(END)
+}
+
+priv fn write_failure(mut out: std.bytes.Bytes, id: str, reason: str) {
+    out.push_str("{\"type\":3,\"invocationId\":${std.json.encode(id)},\"error\":${std.json.encode(reason)}}")
+    out.push_byte(END)
+}
+
+priv fn write_cancel(mut out: std.bytes.Bytes, id: str) {
+    out.push_str("{\"type\":5,\"invocationId\":${std.json.encode(id)}}")
+    out.push_byte(END)
+}
+
+priv fn write_hub_ping(mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":6}")
+    out.push_byte(END)
+}
+
+priv fn write_hub_close(mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":7}")
+    out.push_byte(END)
+}
+
+/// What the server makes of the wish to connect.
+@derive(Eq, Show)
+priv enum Negotiated {
+    /// `token` goes into the URL of the WebSocket. `id` is how others know this connection.
+    Here { id: str, token: str }
+    /// Ask over there, with this token if there is one.
+    Elsewhere { url: str, token: Option<str> }
+}
+
+priv fn read_negotiation(raw: [u8]) -> Negotiated fails { Error } {
+    let v = std.json.Value.parse_bytes(raw) catch { _ => fail .Protocol(.Negotiation) }
+    if named(v, "error")? is .Some(reason) { fail .Rejected { reason: reason.clone() } }
+    if named(v, "url")? is .Some(url) { return .Elsewhere { url: url.clone(), token: named(v, "accessToken")? } }
+    let .Some(id) = named(v, "connectionId")? else { fail .Protocol(.Negotiation) }
+    let .Some(all) = member(v, "availableTransports") else { fail .Protocol(.Negotiation) }
+    if !offers_text(all) { fail .NoWebSockets }
+    // Servers before version 1 have only the one name.
+    .Here { id: id.clone(), token: named(v, "connectionToken")? ?? id }
+}
+
+priv fn named(v: std.json.Value, name: str) -> Option<str> fails { Error } { read_text(v, name) catch { _ => fail .Protocol(.Negotiation) } }
+
+priv fn offers_text(transports: std.json.Value) -> bool {
+    for i in 0..transports.len() {
+        let .Ok(t) = try transports.at(i) else { continue }
+        let .Some(name) = member(t, "transport") else { continue }
+        let .Some(formats) = member(t, "transferFormats") else { continue }
+        if name.as_str() != .Some("WebSockets") { continue }
+        for j in 0..formats.len() { if (try formats.at(j)) is .Ok(f) && f.as_str() == .Some("Text") { return true } }
+    }
+    false
+}

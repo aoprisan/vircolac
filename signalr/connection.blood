@@ -1,0 +1,251 @@
+/// Opens a connection: negotiation, upgrade to WebSocket, and the handshake of the hub protocol.
+namespace vircolac.signalr
+
+pub struct Options {
+    /// Sent as `Authorization: Bearer`. `Client.login` changes it for later connections.
+    pub token: Option<str> = .None
+    /// Sent along with every request to the server of the URL, but not to one it sends us on to.
+    pub headers: Vec<Header> = []
+    /// Open the WebSocket right away. It saves a round trip, but servers that send clients on to
+    /// another, such as Azure SignalR, need the negotiation, and so does `Client.connection_id`.
+    pub skip_negotiation: bool = false
+    /// For each connection it takes and, again, for each step on it.
+    pub connect_timeout: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+    /// How long closing waits for what is queued to go out, and for the server to say goodbye.
+    pub close_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// How often to ping, and after how many silent spells in a row the connection counts as lost.
+    /// The server hangs up if it hears nothing for 30 seconds, unless it is set up differently.
+    pub keep_alive: vircolac.KeepAlive = vircolac.KeepAlive { every: std.time.Duration { ns: 15_000_000_000 } }
+    /// Sending waits once this many bytes are queued.
+    pub max_pending: u64 = 8_388_608
+    /// Unread calls held for `next`. Those beyond it are dropped and counted.
+    pub inbox: u64 = 8_192
+    /// The largest message to accept, in bytes. Servers accept only 32 KiB unless they are told otherwise.
+    pub max_message: u64 = 16_777_216
+    /// How to come back after losing the server. Set `attempts: 0` to stop instead.
+    pub reconnect: vircolac.Reconnect = vircolac.Reconnect {}
+}
+
+/// Enough for a server that sends clients to a service which sends them to a region.
+const MOST_REDIRECTS: u64 = 5
+
+/// An open connection that the hub has accepted.
+priv linear struct Connection {
+    fd: std.os.Fd
+    feed: Feed
+    id: str
+}
+
+/// Takes bytes in and gives hub messages out.
+struct Feed {
+    priv frames: vircolac.FrameBuffer
+    priv records: vircolac.FrameBuffer
+    /// A message of the WebSocket is still going on.
+    priv open: bool
+}
+
+/// What one frame brought, apart from hub messages.
+priv enum Turn {
+    Data
+    Ping(Vec<u8>)
+    Pong
+    Closed
+}
+
+fn Feed.new() -> Feed { Feed { frames: vircolac.FrameBuffer.new(), records: vircolac.FrameBuffer.new(), open: false } }
+
+/// The next hub message that has arrived whole.
+///
+/// This doesn't care how messages are spread over frames: only the end marks count.
+fn Feed.record(mut f: Feed, max: u64) -> Option<Vec<u8>> fails { ProtocolError } {
+    f.records.next<Vec<u8>, ProtocolError>({ raw => decode_record(raw, max)? })?
+}
+
+/// Handles the next whole frame. `.None` means that more bytes are needed.
+fn Feed.turn(mut f: Feed, max: u64) -> Option<Turn> fails { ProtocolError } {
+    // A frame can hold several messages, so its own limit is only there to save memory.
+    let got = f.frames.next<Frame, ProtocolError>({ raw => decode_frame(raw, max + 1_048_576, false)? })?
+    let .Some(frame) = got else { return .None }
+    f.open = follows(f.open, frame)?
+    match frame.kind {
+        .Ping => .Some(.Ping(frame.payload.clone())),
+        .Pong => .Some(.Pong),
+        .Close => .Some(.Closed),
+        _ => {
+            f.records.push(frame.payload)
+            .Some(.Data)
+        }
+    }
+}
+
+/// Finds out where to connect, connects there and shakes hands.
+priv fn connect(home: Address, token: Option<str>, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let at = home.clone()
+    let pass = token.clone()
+    let id = ""
+    let ticket = ""
+    if !options.skip_negotiation {
+        let hops: u64 = 0
+        loop {
+            match negotiate(at, pass, headers_for(home, at, options), options)? {
+                .Here { id: mine, token: found } => {
+                    id = mine.clone()
+                    ticket = found.clone()
+                    break
+                }
+                .Elsewhere { url, token: given } => {
+                    hops += 1
+                    if hops > MOST_REDIRECTS { fail .Rejected { reason: "sent on too often" } }
+                    let (next, ours) = next_stop(at, pass, url, given)?
+                    at = next
+                    pass = ours
+                }
+            }
+        }
+    }
+    let fd = dial(at, options)?
+    let shaken: Result<Feed, Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(shake_hands(fd, at, ticket, pass, headers_for(home, at, options), options)?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    match move shaken {
+        .Ok(feed) => Connection { fd, feed, id },
+        .Err(e) => {
+            vircolac.Transport.close(move fd)
+            fail e
+        }
+    }
+}
+
+/// Where a redirect leads, and the token to show there.
+priv fn next_stop(at: Address, pass: Option<str>, url: str, given: Option<str>) -> (Address, Option<str>) fails { Error } {
+    let next = read_address(url) catch { e => fail .Conn(e) }
+    if at.to.tls && !next.to.tls { fail .Rejected { reason: "sent on to a server without TLS" } }
+    if given is .Some(g) {
+        check_token(g) catch { _ => fail .Protocol(.Negotiation) }
+        return (next, given.clone())
+    }
+    // Our token is none of another server's business.
+    let ours: Option<str> = if next.same_server(at) { pass.clone() } else { .None }
+    (next, ours)
+}
+
+priv fn disconnect(move c: Connection) needs { vircolac.Transport } {
+    let Connection { fd, .. } = move c
+    vircolac.Transport.close(move fd)
+}
+
+/// They can hold secrets, such as cookies.
+priv fn headers_for(home: Address, at: Address, options: Options) -> Vec<Header> {
+    if at.same_server(home) { options.headers.clone() } else { [] }
+}
+
+priv fn dial(at: Address, options: Options) -> std.os.Fd needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let fd = vircolac.Transport.connect(at.to, options.connect_timeout) catch { e => fail .Conn(e) }
+    if !at.to.tls { return fd }
+    let secured: Result<(), Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(vircolac.Transport.upgrade_tls(fd, at.to.certificate_name())?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(.Conn(e))
+    }
+    if secured is .Err(e) {
+        vircolac.Transport.close(move fd)
+        fail e.clone()
+    }
+    fd
+}
+
+priv fn negotiate(at: Address, token: Option<str>, headers: Vec<Header>, options: Options) -> Negotiated needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let fd = dial(at, options)?
+    let body: Result<Vec<u8>, Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(post(fd, at, token, headers)?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    vircolac.Transport.close(move fd)
+    match body {
+        .Ok(raw) => read_negotiation(raw)?,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Asks for a connection and returns the body of the answer.
+priv fn post(fd: std.os.Fd, at: Address, token: Option<str>, headers: Vec<Header>) -> Vec<u8> needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let request = std.bytes.Bytes.new()
+    write_request(mut request, "POST", at.negotiation(), at.host(), token, headers, "Content-Length: 0\r\nConnection: close\r\n")
+    vircolac.write_all(fd, request) catch { e => fail .Conn(e) }
+    let frames = vircolac.FrameBuffer.new()
+    let head = read_head(fd, mut frames)?
+    if head.status != 200 { fail .Refused { status: head.status } }
+    let ended = false
+    loop {
+        let body = frames.next<Vec<u8>, ProtocolError>({ raw =>
+            match whole_body(head, raw, ended)? {
+                .Some(b) => vircolac.Step.Frame { value: b.clone(), used: raw.len() },
+                .None => vircolac.Step.More,
+            }
+        }) catch { e => fail .Protocol(e) }
+        if body is .Some(b) { return b.clone() }
+        // Cut off, like any other break.
+        if ended { fail .Conn(.Closed) }
+        frames.read_more(fd) catch {
+            vircolac.ConnError.Closed => { ended = true }
+            e => fail .Conn(e)
+        }
+    }
+}
+
+priv fn read_head(fd: std.os.Fd, mut frames: vircolac.FrameBuffer) -> Head needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    loop {
+        let found = frames.next<Head, ProtocolError>({ raw => decode_head(raw)? }) catch { e => fail .Protocol(e) }
+        if found is .Some(h) { return h.clone() }
+        frames.read_more(fd) catch { e => fail .Conn(e) }
+    }
+}
+
+/// Upgrades to WebSocket, then agrees on the hub protocol.
+priv fn shake_hands(
+    fd: std.os.Fd,
+    at: Address,
+    ticket: str,
+    token: Option<str>,
+    headers: Vec<Header>,
+    options: Options,
+) -> Feed needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let key = std.enc.base64_str(random(16)?, .Standard)
+    let request = std.bytes.Bytes.new()
+    write_request(mut request, "GET", at.socket(ticket), at.host(), token, headers, "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n")
+    vircolac.write_all(fd, request) catch { e => fail .Conn(e) }
+    let feed = Feed.new()
+    let head = read_head(fd, mut feed.frames)?
+    if head.status != 101 { fail .Refused { status: head.status } }
+    let agreed = head.lists("connection", "upgrade") && head.lists("upgrade", "websocket")
+        && head.get("sec-websocket-accept") == .Some(accept_key(key)) && head.get("sec-websocket-extensions") is .None
+    if !agreed { fail .Protocol(.WebSocket) }
+    let hello = std.bytes.Bytes.new()
+    write_frame(mut hello, .Text, std.bytes.of_str(HANDSHAKE), random(4)?)
+    vircolac.write_all(fd, hello) catch { e => fail .Conn(e) }
+    loop {
+        let first = feed.record(options.max_message) catch { e => fail .Protocol(e) }
+        if first is .Some(raw) {
+            let refused = read_handshake(raw) catch { e => fail .Protocol(e) }
+            if refused is .Some(reason) { fail .Rejected { reason: reason.clone() } }
+            return feed
+        }
+        let turn = feed.turn(options.max_message) catch { e => fail .Protocol(e) }
+        match turn {
+            .Some(.Closed) => fail .Conn(.Closed),
+            // A ping this early gets its answer with the next one.
+            .Some(_) => {}
+            .None => feed.frames.read_more(fd) catch { e => fail .Conn(e) },
+        }
+    }
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    std.sys.Random.bytes(n) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
+}
