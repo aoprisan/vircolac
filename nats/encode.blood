@@ -22,7 +22,7 @@ pub struct Hello {
 
 pub fn write_connect(mut out: std.bytes.Bytes, hello: Hello) {
     out.push_str("CONNECT {\"verbose\":false,\"pedantic\":false,\"tls_required\":${hello.tls}")
-    out.push_str(",\"lang\":\"blood\",\"version\":\"0.2.1\",\"protocol\":1,\"echo\":${hello.echo}")
+    out.push_str(",\"lang\":\"blood\",\"version\":\"0.3.0\",\"protocol\":1,\"echo\":${hello.echo}")
     out.push_str(",\"headers\":true,\"no_responders\":true")
     if !hello.name.is_empty() { push_member(mut out, "name", hello.name) }
     match hello.auth {

@@ -2,7 +2,7 @@
 /// refused once this package is fetched.
 Package {
     name: "vircolac.iothub"
-    version: "0.2.1"
+    version: "0.3.0"
     caps: [.Clock, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "vircolac", caps: [.Clock, .Net, .Random, .Scheduler] }
