@@ -4,7 +4,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 
 ## Ground rules for Blood
 
-- Blood is pre-alpha and changes every release. Don't write it from memory. The pin is in `workspace.blood`; the docs that match it are in `~/.blood/toolchains/v0.0.25/share/skill/` (`SKILL.md`, `references/`).
+- Blood is pre-alpha and changes every release. Don't write it from memory. The pin is in `workspace.blood`; the docs that match it are in `~/.blood/toolchains/v0.0.26/share/skill/` (`SKILL.md`, `references/`).
 - Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
 - After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
 - Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).

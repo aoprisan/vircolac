@@ -16,7 +16,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 
 The packages share plumbing, not an interface: each client keeps its protocol's own API.
 
-Blood is pre-alpha and so is this. It is pinned to Blood 0.0.25.
+Blood is pre-alpha and so is this. It is pinned to Blood 0.0.26.
 
 > **Not for production.** TLS here is Blood's own TLS and cryptography, which are unaudited.
 
