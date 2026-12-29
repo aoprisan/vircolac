@@ -231,13 +231,14 @@ grants: [Grant { via: ["vircolac", "schedule"], caps: [.Clock] }]
 Then add core first and the protocol after it. In the other order Blood asks for more grants:
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.1.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.1.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.1.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.1.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.2.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.2.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.2.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.2.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.2.0 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
 ```
 
-Take only the protocols you need. Kafka isn't in v0.1.0 yet.
+Take only the protocols you need.
 
 For TLS, add a second grant, because Blood's `tls` package needs file access, and then the package:
 
@@ -249,7 +250,7 @@ grants: [
 ```
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.2.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
 ```
 
 ## Working on it
