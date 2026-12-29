@@ -189,9 +189,9 @@ pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sy
         let keeper = fork { keep_cluster(c) }
         let group = fork { keep_group(c) }
         staff(c, [])
-        std.tasks.Task.cancel(move keeper)
-        // It still has to commit and to leave.
+        // It still has to commit and to leave. Only then cancel, because that ends every task of the scope.
         let _ = std.tasks.Task.join(move group)
+        std.tasks.Task.cancel(move keeper)
     }
     // If the caller cancelled us, nobody has been told yet.
     stop(c, .Conn(.Cancelled))
