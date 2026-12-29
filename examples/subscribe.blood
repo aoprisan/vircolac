@@ -1,7 +1,7 @@
 /// Manual: subscribe FILTER [URL]. Prints messages until the connection ends or you press Ctrl-C.
 namespace vircolac.examples.subscribe
 
-priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Stdio } fails { vircolac.nats.Error, std.sys.IoError } {
+priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { vircolac.nats.Error, std.sys.IoError } {
     let url = if args.len() > 1 { args[1].clone() } else { "nats://127.0.0.1:4222" }
     let client = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac subscribe" })?
     defer vircolac.nats.Client.release(move client)

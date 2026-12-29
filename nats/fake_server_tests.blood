@@ -8,6 +8,7 @@ priv bundle Sim = {
     std.sim.SimNetStore,
     std.sim.SimNet,
     std.sys.Dns.Memory,
+    std.sys.Random.Fixed,
     std.tasks.Tasks.Deterministic,
     std.tasks.SimClock,
     vircolac.Transport.Tcp,
@@ -106,6 +107,12 @@ priv fn serve_one(
                         if s.left == .Some(0) || !filter_matches(s.filter, m.subject) { continue }
                         if s.left is .Some(k) { s.left = .Some(k - 1) }
                         server_write_message(mut out, s.sid, m)
+                    }
+                    if reply is .Some(back) && out.is_empty() {
+                        let notice = Message { subject: back.clone(), reply: .None, headers: Headers.new(), status: .Some(503), payload: [] }
+                        for s in subs {
+                            if filter_matches(s.filter, back) { server_write_message(mut out, s.sid, notice) }
+                        }
                     }
                     if script.cut && !out.is_empty() {
                         say(fd, script, out.view_range(0, out.len() - 4))?

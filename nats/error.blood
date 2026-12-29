@@ -30,6 +30,8 @@ pub enum Error {
     Rejected(str)
     /// Headers and payload together are over the limit the server announced. Nothing was sent.
     TooLarge { size: u64, max: u64 }
+    /// Nobody is subscribed to the subject of the request.
+    NoResponders
     /// This server doesn't support headers. Nothing was sent.
     NoHeaders
 }

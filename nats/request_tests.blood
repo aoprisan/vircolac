@@ -1,0 +1,226 @@
+/// Requests against the fake server. The one client is both sides.
+namespace vircolac.nats
+
+/// Answers every request with its own payload.
+priv fn echo(c: Client, requests: Subscription) {
+    while requests.next() is .Some(m) { c.respond(m, m.payload) ?? () }
+}
+
+/// Answers `count` requests, but only once all have arrived, and last come first served.
+priv fn echo_backwards(c: Client, requests: Subscription, count: u64) {
+    let held: Vec<Message> = []
+    while held.len() < count && requests.next() is .Some(m) { held.push(m.clone()) }
+    for i in 0..held.len() {
+        let m = held[held.len() - 1 - i]
+        c.respond(m, m.payload) ?? ()
+    }
+}
+
+priv fn asks(c: Client, text: str) -> bool needs { std.tasks.Tasks } {
+    match (try c.request("svc", std.bytes.of_str(text), std.time.millis(500))) {
+        .Ok(m) => m.payload == std.bytes.of_str(text),
+        .Err(_) => false,
+    }
+}
+
+test "sim: requests get their replies over one inbox" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let service = c.subscribe("svc", SubscribeOptions {})?
+                defer c.unsubscribe(move service)
+                scope {
+                    let answering = fork { echo(c, service) }
+                    defer std.tasks.Task.cancel(move answering)
+                    for i in 0u64..5 { assert asks(c, "$i") }
+                }
+            }
+            settle()
+        }
+        let inboxes: u64 = 0
+        for op in heard(f) {
+            if op is .Subscribe { filter, .. } && filter.starts_with("_INBOX.") { inboxes += 1 }
+        }
+        assert inboxes == 1
+    }
+}
+
+test "sim: replies reach the request they answer, whatever their order" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let service = c.subscribe("svc", SubscribeOptions {})?
+                defer c.unsubscribe(move service)
+                scope {
+                    let answering = fork { echo_backwards(c, service, 3) }
+                    defer std.tasks.Task.cancel(move answering)
+                    scope {
+                        let one = fork { asks(c, "one") }
+                        let two = fork { asks(c, "two") }
+                        let three = fork { asks(c, "three") }
+                        let a = std.tasks.Task.join_ok(move one)
+                        let b = std.tasks.Task.join_ok(move two)
+                        let d = std.tasks.Task.join_ok(move three)
+                        assert a && b && d
+                    }
+                }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a request nobody listens to fails at once" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let from = std.sys.Clock.now()
+                assert (try c.request("svc", b"", std.time.millis(500))) is .Err(.NoResponders)
+                assert std.sys.Clock.now() - from < 100_000_000
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a request times out, and its late reply disturbs nobody" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let service = c.subscribe("svc", SubscribeOptions {})?
+                defer c.unsubscribe(move service)
+                assert (try c.request("svc", b"old", std.time.millis(50))) is .Err(.Conn(.Timeout))
+                let late = service.next()
+                scope {
+                    let answering = fork { echo(c, service) }
+                    defer std.tasks.Task.cancel(move answering)
+                    if late is .Some(m) { c.respond(m, b"late")? }
+                    assert late is .Some(_)
+                    assert asks(c, "new")
+                    assert c.stopped() == .None
+                }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a request carries headers" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let service = c.subscribe("svc", SubscribeOptions {})?
+                defer c.unsubscribe(move service)
+                let headers = Headers.new()
+                headers.add("A", "1")
+                assert (try c.request_with("svc", b"", headers, std.time.millis(50))) is .Err(.Conn(.Timeout))
+                let m = service.next()
+                assert m is .Some(_)
+                if m is .Some(got) { assert got.headers.first("A") == .Some("1") }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a request ends when the connection does" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { cut: true }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let service = c.subscribe("svc", SubscribeOptions {})?
+                defer c.unsubscribe(move service)
+                assert (try c.request("svc", b"", std.time.millis(500))) is .Err(.Conn(.Closed))
+                assert (try c.request("svc", b"", std.time.millis(500))) is .Err(.Conn(.Closed))
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a request that cannot be sent leaves nothing waiting" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                assert (try c.request("a b", b"", std.time.millis(50))) is .Err(.Invalid(.Subject))
+                let waiting = c.subs.with { mut r => r.requests.len() }
+                assert waiting == 0
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: only a request can be answered" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                assert (try c.respond(plain("a", .None, ""), b"")) is .Err(.Invalid(.Reply))
+            }
+            settle()
+        }
+    }
+}

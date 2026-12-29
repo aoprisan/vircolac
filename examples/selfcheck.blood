@@ -2,13 +2,14 @@
 namespace vircolac.examples.selfcheck
 
 const COUNT: u64 = 100_000
+const REQUESTS: u64 = 2_000
 
 priv fn fill(client: vircolac.nats.Client) fails { vircolac.nats.Error } {
     let payload: Vec<u8> = Vec.filled(128, 'x')
     for _i in 0..COUNT { client.publish("check.load.one", payload)? }
 }
 
-priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
     let client = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac selfcheck" })?
     defer vircolac.nats.Client.release(move client)
     scope {
@@ -61,6 +62,23 @@ priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Clock
         assert shared == 100
         std.sys.Stdio.eprintln("queue group shares its messages: ok")
 
+        let quiet = try client.request("check.nobody", b"", limit)
+        assert quiet is .Err(.NoResponders)
+        let service = client.subscribe("check.service", vircolac.nats.SubscribeOptions {})?
+        defer client.unsubscribe(move service)
+        let asked = std.sys.Clock.now()
+        scope {
+            let server = fork { serve(client, service) }
+            defer std.tasks.Task.cancel(move server)
+            for i in 0..REQUESTS {
+                let text = "$i"
+                let reply = client.request("check.service", std.bytes.of_str(text), limit)?
+                assert reply.payload == std.bytes.of_str(text)
+            }
+        }
+        let each = (std.sys.Clock.now() - asked) / REQUESTS / 1000
+        std.sys.Stdio.eprintln("$REQUESTS requests answered, $each us each, and nobody listening is noticed: ok")
+
         let load = client.subscribe("check.load.>", vircolac.nats.SubscribeOptions { capacity: COUNT })?
         defer client.unsubscribe(move load)
         let from = std.sys.Clock.now()
@@ -72,6 +90,11 @@ priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Clock
         assert n == COUNT && client.dropped(load) == 0
         std.sys.Stdio.eprintln("$n messages out and back in $ms ms, none lost: ok")
     }
+}
+
+/// Echoes every request.
+priv fn serve(client: vircolac.nats.Client, requests: vircolac.nats.Subscription) {
+    while requests.next() is .Some(m) { client.respond(m, m.payload) ?? () }
 }
 
 /// Counts messages until none has come for a moment.

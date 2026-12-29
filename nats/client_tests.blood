@@ -456,7 +456,7 @@ test "sim: a cancelled publisher stops waiting for room" {
                 false
             } catch {
                 std.tasks.Timeout { .. } => true
-                Error.Conn(_) | Error.Protocol(_) | Error.Invalid(_) | Error.Rejected(_) | Error.TooLarge { .. } | Error.NoHeaders => false
+                Error.Conn(_) | Error.Protocol(_) | Error.Invalid(_) | Error.Rejected(_) | Error.TooLarge { .. } | Error.NoResponders | Error.NoHeaders => false
             }
             assert timed_out
         }

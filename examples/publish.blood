@@ -1,7 +1,7 @@
 /// Manual: publish SUBJECT TEXT [URL]
 namespace vircolac.examples.publish
 
-priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.nats.Error } {
+priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { vircolac.nats.Error } {
     let url = if args.len() > 2 { args[2].clone() } else { "nats://127.0.0.1:4222" }
     let client = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac publish" })?
     defer vircolac.nats.Client.release(move client)

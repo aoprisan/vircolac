@@ -5,7 +5,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 | Package | What it is | State |
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing | In use by `vircolac.nats` |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
 The packages share plumbing, not an interface: each client keeps its protocol's own API.
@@ -19,7 +19,7 @@ Blood is pre-alpha and so is this. It is pinned to Blood 0.0.25.
 ```blood
 namespace app
 
-priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Stdio } fails { vircolac.nats.Error } {
+priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { vircolac.nats.Error } {
     let client = vircolac.nats.Client.open("nats://localhost:4222", vircolac.nats.Options {})?
     defer vircolac.nats.Client.release(move client)
     scope {
@@ -55,6 +55,8 @@ pub fn main() -> u8 {
 - `publish` queues a message and waits only when `Options.max_pending` bytes are queued already. Success means it was queued, not that the server has it.
 - `next` answers `.None` when the subscription or the connection has ended; `client.stopped()` says why.
 - A subscription holds `SubscribeOptions.capacity` messages. If its reader falls further behind, new ones are dropped and counted in `client.dropped(sub)`.
+- `client.request(subject, payload, limit)` waits for one reply. It fails with `.NoResponders` at once when nobody is listening, and with `.Conn(.Timeout)` after `limit`. `client.respond(request, payload)` answers one.
+- To read a subscription in another task, subscribe first and `fork` in a `scope` inside, so that the subscription outlives the task.
 - Credentials go in the URL (`nats://user:password@host`, `nats://token@host`) or in `Options.auth`.
 
 ## Adding it to a project
@@ -78,7 +80,7 @@ just selfcheck  # needs nats-server on localhost:4222
 
 ## Roadmap
 
-1. NATS: request/reply, reconnecting, `flush` and `drain`, a checked model of the connection states
+1. NATS: reconnecting, `flush` and `drain`, a checked model of the connection states
 2. A TLS transport in a package of its own
 3. MQTT 3.1.1 and 5
 4. AMQP 0-9-1

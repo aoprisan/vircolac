@@ -1,0 +1,91 @@
+/// Request/reply: a request is a publish whose reply subject only the requester listens on.
+namespace vircolac.nats
+
+/// Sends a request and waits for the first reply.
+///
+/// Fails with `.NoResponders` at once when nobody is subscribed to `subject`, and with
+/// `.Conn(.Timeout)` when no reply comes within `limit`. A reply after that is ignored.
+pub fn Client.request(
+    c: Client,
+    subject: str,
+    payload: [u8],
+    limit: std.time.Duration,
+) -> Message needs { std.tasks.Tasks } fails { Error } {
+    c.request_with(subject, payload, Headers.new(), limit)?
+}
+
+pub fn Client.request_with(
+    c: Client,
+    subject: str,
+    payload: [u8],
+    headers: Headers,
+    limit: std.time.Duration,
+) -> Message needs { std.tasks.Tasks } fails { Error } {
+    let inbox: std.sync.Channel<Message> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move inbox)
+    let .Some(token) = open_request(c, inbox) else { fail c.stopped() ?? .Conn(.Closed) }
+    defer close_request(c, token)
+    let options = PublishOptions { reply: .Some("${c.inbox}.$token"), headers: headers.clone() }
+    let reply = try {
+        // The limit covers publishing too, which waits when the outbox is full.
+        with_timeout(limit) {
+            c.publish_with(subject, payload, options)?
+            (try inbox.recv()).ok()
+        }
+    } catch {
+        std.tasks.Timeout { .. } => fail .Conn(.Timeout)
+        e => fail e
+    }
+    // The channel ends without a reply when the client stops or this task is cancelled.
+    let .Some(m) = reply else { fail c.stopped() ?? .Conn(.Cancelled) }
+    if m.status == .Some(503) && m.payload.is_empty() { fail .NoResponders }
+    m
+}
+
+/// Answers a request. Fails with `.Invalid(.Reply)` if the message didn't ask for an answer.
+pub fn Client.respond(c: Client, request: Message, payload: [u8]) fails { Error } {
+    let .Some(to) = request.reply else { fail .Invalid(.Reply) }
+    c.publish(to, payload)?
+}
+
+/// A reply subject prefix that other clients can't guess, so they can't forge replies.
+priv fn new_inbox() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(16) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
+    "_INBOX.${std.enc.hex_str(raw)}"
+}
+
+/// Registers a waiting request and returns its token, or `.None` once the client has stopped.
+///
+/// The first request also subscribes to the inbox, under the lock, so that no other request can
+/// be published before the subscription is.
+priv fn open_request(c: Client, inbox: std.sync.Channel<Message>) -> Option<u64> {
+    c.subs.with { mut r =>
+        if r.stopped { return .None }
+        if r.inbox_sid == 0 {
+            r.last += 1
+            r.inbox_sid = r.last
+            send_control(c, std.bytes.of_str("SUB ${c.inbox}.* ${r.last}\r\n"))
+        }
+        .Some(r.requests.insert(inbox.sink()).raw())
+    }
+}
+
+priv fn close_request(c: Client, token: u64) {
+    c.subs.with { mut r => if take_request(mut r, token) is .Some(sink) { std.sync.Sink.release(move sink) } }
+}
+
+/// Tokens carry the slot's generation, so a late reply never reaches a newer request.
+priv fn take_request(mut r: Registry, token: u64) -> Option<std.sync.Sink<Message>> {
+    let .Some(key) = std.SlotMap.Key.from_raw<std.sync.Sink<Message>>(token) else { return .None }
+    r.requests.remove(key)
+}
+
+/// Hands a message from the inbox to the request it answers, if that is still waiting.
+priv fn settle_request(c: Client, mut r: Registry, move m: Message) {
+    if m.subject.len() <= c.inbox.len() + 1 { return }
+    let .Some(token) = (try std.num.parse_u64(m.subject[c.inbox.len() + 1..])).ok() else { return }
+    if take_request(mut r, token) is .Some(sink) {
+        let _ = sink.try_send(m)
+        std.sync.Sink.release(move sink)
+    }
+}

@@ -6,6 +6,8 @@ namespace vircolac.nats
 pub struct Client {
     priv fd: std.os.Fd
     priv options: Options
+    /// Replies to this client's requests arrive under this subject.
+    priv inbox: str
     /// Holds what the handshake read ahead, until the reader takes it.
     priv frames: std.sync.Mutex<vircolac.FrameBuffer>
     priv info: std.sync.Mutex<Info>
@@ -38,11 +40,15 @@ priv linear struct Registry {
     slots: std.SlotMap<Slot>
     keys: Map<u64, std.SlotMap.Key<Slot>>
     last: u64
+    /// Waiting requests. The key of each is the last token of its reply subject.
+    requests: std.SlotMap<std.sync.Sink<Message>>
+    /// `0` until the first request subscribes to the inbox.
+    inbox_sid: u64
     stopped: bool
 }
 
 /// Messages for one subscription. Give it back with `Client.unsubscribe`.
-pub linear struct Subscription {
+pub struct Subscription {
     pub sid: Sid
     priv inbox: std.sync.Channel<Message>
 }
@@ -70,15 +76,17 @@ pub struct PublishOptions {
 ///     client.publish("greet", b"hello")?
 /// }
 /// ```
-pub fn Client.open(url: str, options: Options) -> Client needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+pub fn Client.open(url: str, options: Options) -> Client needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let inbox = new_inbox()?
     let Connection { fd, frames, info } = Connection.open(url, options)?
     Client {
         fd
         options: options.clone()
+        inbox
         frames: std.sync.Mutex.new(frames)
         info: std.sync.Mutex.new(info)
         out: std.sync.Mutex.new(Outbox { bytes: std.bytes.Bytes.new(), waiting: 0, stopped: .None, last_error: .None })
-        subs: std.sync.Mutex.new(Registry { slots: std.SlotMap.new(), keys: Map.new(), last: 0, stopped: false })
+        subs: std.sync.Mutex.new(Registry { slots: std.SlotMap.new(), keys: Map.new(), last: 0, requests: std.SlotMap.new(), inbox_sid: 0, stopped: false })
         work: std.sync.Channel.new(1)
         room: std.sync.Channel.new(1)
         written: std.sync.WaitFlag.new()
@@ -106,12 +114,13 @@ pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) n
 
 /// Closes the socket and frees everything. Call it after `close`.
 pub fn Client.release(move c: Client) needs { vircolac.Transport } {
-    let Client { fd, options: _, frames, info, out, subs, work, room, written } = move c
+    let Client { fd, options: _, inbox: _, frames, info, out, subs, work, room, written } = move c
     vircolac.Transport.close(move fd)
     let _ = std.sync.Mutex.into_inner(move frames)
     let _ = std.sync.Mutex.into_inner(move info)
     let _ = std.sync.Mutex.into_inner(move out)
-    let Registry { slots, .. } = std.sync.Mutex.into_inner(move subs)
+    let Registry { slots, requests, .. } = std.sync.Mutex.into_inner(move subs)
+    std.Vec.drain_with(std.SlotMap.into_values(move requests)) { move sink => std.sync.Sink.release(move sink) }
     std.Vec.drain_with(std.SlotMap.into_values(move slots)) { move slot => end_slot(move slot) }
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move room)
@@ -272,6 +281,10 @@ priv fn deliver_to(c: Client, sid: Sid, move message: Message) {
     // A closure can't move a capture, but it can take from an `Option`.
     let parcel: Option<Message> = .Some(message)
     c.subs.with { mut r =>
+        if sid == r.inbox_sid {
+            if std.mem.replace(mut parcel, .None) is .Some(m) { settle_request(c, mut r, m) }
+            return
+        }
         let done = false
         let _ = change_slot(mut r, sid) { mut slot =>
             slot.delivered += 1
@@ -312,6 +325,9 @@ priv fn stop(c: Client, why: Error) {
     c.subs.with { mut r =>
         r.stopped = true
         r.keys = Map.new()
+        // The last sink to go closes its channel, which wakes the request.
+        let requests = std.mem.replace(mut r.requests, std.SlotMap.new())
+        std.Vec.drain_with(std.SlotMap.into_values(move requests)) { move sink => std.sync.Sink.release(move sink) }
         let slots = std.mem.replace(mut r.slots, std.SlotMap.new())
         std.Vec.drain_with(std.SlotMap.into_values(move slots)) { move slot => end_slot(move slot) }
     }

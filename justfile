@@ -23,6 +23,9 @@ example-publish subject text:
 example-subscribe filter:
     blood run vircolac.examples.subscribe.main -- '{{filter}}'
 
+example-request subject text:
+    blood run vircolac.examples.request.main -- {{subject}} {{text}}
+
 # Check the client against the real server
 selfcheck:
     blood run vircolac.examples.selfcheck.main
