@@ -210,7 +210,7 @@ blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --c
 
 ## Working on it
 
-CI runs all of this on every push, both self-checks included, against a real NATS server and Mosquitto.
+CI runs all of this on every push, the self-checks included, against a real NATS server, Mosquitto and RabbitMQ.
 
 ```sh
 just          # check, test, lint; needs no server. The first run takes about two minutes

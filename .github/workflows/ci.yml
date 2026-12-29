@@ -48,3 +48,9 @@ jobs:
           mosquitto -c "$RUNNER_TEMP/mosquitto.conf" &
           sleep 2
           blood run vircolac.examples.mqtt_selfcheck.main -- mqtt://127.0.0.1:18883
+      - name: Against RabbitMQ
+        run: |
+          # The package starts the server, with the user guest for connections from this machine.
+          sudo apt-get install -y rabbitmq-server
+          sudo rabbitmqctl await_startup --timeout 60
+          blood run vircolac.examples.amqp_selfcheck.main -- amqp://127.0.0.1
