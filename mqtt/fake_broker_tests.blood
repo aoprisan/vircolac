@@ -1,0 +1,154 @@
+/// A small MQTT 5 broker on the simulated network, for one client at a time.
+namespace vircolac.mqtt
+
+/// Virtual time on the VM. `std.sim.NetEnv` isn't used: its clock doesn't follow `with_timeout`.
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Dns.Memory,
+    std.sys.Random.Fixed,
+    std.tasks.Tasks.Deterministic,
+    std.tasks.SimClock,
+    vircolac.Transport.Tcp,
+}
+
+const URL: str = "mqtt://127.0.0.1"
+const HALF: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+/// Publishing to one of these makes the fake broker misbehave on cue.
+const QUIT: str = "test/quit"
+/// From here on it reads, but never says a word.
+const HUSH: str = "test/hush"
+/// Refused, with "full" as the reason.
+const FULL: str = "test/full"
+/// Another client takes over the id.
+const OUST: str = "test/oust"
+/// The broker sends this for each PUBACK it gets.
+const ACKED: str = "test/acked"
+
+/// How it behaves on one connection. The defaults are a healthy broker that knows nobody.
+priv struct Script {
+    code: u8 = 0
+    present: bool = false
+    /// The properties of its CONNACK.
+    block: Vec<u8> = []
+    /// Sent instead of a CONNACK.
+    babble: Vec<u8> = []
+    mute: bool = false
+    /// Sent right after the CONNACK.
+    greeting: Vec<u8> = []
+    /// The code it answers subscriptions with, or `.None` for what was asked.
+    grant: Option<u8> = .None
+}
+
+/// A listener on the default port, and what its client sent.
+priv struct Fake {
+    listener: std.os.Fd
+    log: std.sync.Mutex<Vec<ClientPacket>>
+}
+
+priv fn fake_open() -> Fake needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(1883), std.sys.ListenOptions {})?
+    Fake { listener, log: std.sync.Mutex.new([]) }
+}
+
+priv fn fake_close(move f: Fake) needs { std.sys.Net } {
+    let Fake { listener, log } = move f
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move log)
+}
+
+priv fn heard(f: Fake) -> Vec<ClientPacket> { f.log.with { mut l => l.clone() } }
+
+/// Serves one connection after the other, each by its own script.
+priv fn serve(f: Fake, scripts: Vec<Script>) needs { std.sys.Net, std.tasks.Tasks } {
+    for script in scripts {
+        let fd = loop {
+            match move (try std.sys.Net.accept_nonblocking(f.listener)) {
+                .Ok(found) => break found,
+                .Err(_) => {}
+            }
+            if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+        }
+        let _done: Option<()> = try serve_one(fd, script, f.log)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn serve_one(
+    fd: std.os.Fd,
+    script: Script,
+    log: std.sync.Mutex<Vec<ClientPacket>>,
+) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
+    let frames = vircolac.FrameBuffer.new()
+    let filters: Vec<str> = []
+    let hushed = script.mute
+    loop {
+        let raw = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.tasks.sleep(std.time.millis(1))?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { return }
+        frames.push(raw)
+        while frames.next<ClientPacket, ProtocolError>({ b => broker_decode(b, .V5)? })? is .Some(p) {
+            log.with { mut l => l.push(p.clone()) }
+            let out = std.bytes.Bytes.new()
+            let bye = false
+            match p {
+                .Connect { .. } => {
+                    if script.babble.is_empty() { broker_connack(mut out, script.code, script.present, script.block, .V5) } else { out.push_bytes(script.babble) }
+                    out.push_bytes(script.greeting)
+                    bye = script.code != 0
+                }
+                .Publish { id, message } => {
+                    let code: u8 = if message.topic == FULL { 0x97 } else { 0 }
+                    if message.topic == QUIT { return }
+                    if message.topic == HUSH { hushed = true }
+                    if message.topic == OUST {
+                        out.push_bytes(b"\xE0\x01\x8E")
+                        bye = true
+                    }
+                    if PacketId.check(id) is .Some(real) {
+                        write_ack(mut out, if message.qos == .ExactlyOnce { .Pubrec } else { .Puback }, real, code, .V5)
+                    }
+                    let echo = Message { topic: message.topic.clone(), payload: message.payload.clone() }
+                    for x in filters { if matches(x, message.topic) { broker_publish(mut out, echo, 0, .V5) } }
+                }
+                .Ack { kind: .Pubrel, id, .. } => write_ack(mut out, .Pubcomp, id, 0, .V5),
+                // Lets a test see that it got here.
+                .Ack { kind: .Puback, .. } => broker_publish(mut out, Message { topic: ACKED, payload: [] }, 0, .V5),
+                .Ack { .. } => {}
+                .Subscribe { id, filters: more, bits } => {
+                    filters.append_cloned(more)
+                    broker_suback(mut out, 0x90, id, [script.grant ?? bits[0] & 3], .V5)
+                }
+                .Unsubscribe { id, filters: less } => {
+                    filters.retain({ x => x != less[0] })
+                    broker_suback(mut out, 0xB0, id, [0], .V5)
+                }
+                .Pingreq => out.push_bytes(b"\xD0\x00"),
+                .Disconnect { .. } => return,
+            }
+            if !hushed && !out.is_empty() { std.sys.Net.send(fd, out)? }
+            if bye { return }
+        }
+    }
+}
+
+/// Lets what was sent arrive.
+priv fn settle_down() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(5)) ?? () }
+
+/// Waits until the client has come back `n` times, for at most about half a second.
+priv fn returned(c: Client, n: u64) -> bool needs { std.tasks.Tasks } {
+    for _i in 0u64..100 {
+        if c.reconnects() >= n { return true }
+        if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { return false }
+    }
+    false
+}

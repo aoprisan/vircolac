@@ -40,3 +40,11 @@ jobs:
           "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -a 127.0.0.1 &
           sleep 2
           blood run vircolac.examples.selfcheck.main -- nats://127.0.0.1:4222
+      - name: Against Mosquitto
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mosquitto
+          printf 'listener 18883 127.0.0.1\nallow_anonymous true\n' > "$RUNNER_TEMP/mosquitto.conf"
+          mosquitto -c "$RUNNER_TEMP/mosquitto.conf" &
+          sleep 2
+          blood run vircolac.examples.mqtt_selfcheck.main -- mqtt://127.0.0.1:18883

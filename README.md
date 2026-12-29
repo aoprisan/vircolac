@@ -4,9 +4,10 @@ Message-broker clients for the [Blood](https://blood-lang.org) language: one rep
 
 | Package | What it is | State |
 |---|---|---|
-| `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by `vircolac.nats` |
+| `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by both clients |
 | `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect |
-| `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by `vircolac.nats` |
+| `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
+| `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by both |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
 The packages share plumbing, not an interface: each client keeps its protocol's own API.
@@ -83,9 +84,49 @@ provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots) } { .. }
 `examples/secure.blood` is a whole program. For servers with a private certificate authority, use `vircolac.tls.roots_from_pem(pem)`.
 
 - **Use `tls://` URLs.** Then the client never sends anything unencrypted, credentials included. With `nats://` it uses TLS only if the server's first, unencrypted message asks for it, and somebody on the way can change that message.
+- For MQTT that is `mqtts://`, and there `mqtt://` never uses TLS.
 - The certificate has to come from a trusted authority and carry the host name of the URL. There is no way to skip that. Servers the cluster announces by address have to carry the name of the server that announced them.
-- Without the layer, `tls://` URLs and servers that require TLS are refused, never downgraded.
+- Without the layer, `tls://` and `mqtts://` URLs and servers that require TLS are refused, never downgraded.
 - TLS 1.3 only. Not supported: client certificates, and servers set to `handshake_first`.
+
+## MQTT quick start
+
+```blood
+priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Stdio } fails { vircolac.mqtt.Error } {
+    let client = vircolac.mqtt.Client.open("mqtt://localhost", vircolac.mqtt.Options {})?
+    defer vircolac.mqtt.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+
+        let limit = std.time.seconds(5)
+        let _ = client.subscribe("home/+/temperature", vircolac.mqtt.SubscribeOptions { qos: .AtLeastOnce }, limit)?
+        let reading = vircolac.mqtt.Message { topic: "home/attic/temperature", payload: b"21.5", qos: .AtLeastOnce }
+        client.send_confirmed(reading, limit)?
+        if client.next() is .Some(m) {
+            std.sys.Stdio.eprintln("${m.topic}: ${std.text.from_utf8_lossy(m.payload)}")
+        }
+    }
+}
+```
+
+`main` is the same as for NATS. The client speaks MQTT 5; for an older broker set `Options.version` to `.V311`.
+
+- **All messages come out of one stream**, `client.next()`, whatever subscription they belong to. `vircolac.mqtt.matches(filter, topic)` tells them apart.
+- Taking a message from `next` acknowledges it. If your program dies while it handles one, that message is gone.
+- `publish` and `send` queue a message, and wait only when `Options.max_pending` bytes are queued or unacknowledged. `send_confirmed` waits until the broker has the message; `flush` does that for all of them at once. Neither can tell what became of messages of `AtMostOnce`.
+- `close` doesn't wait for acknowledgements: `flush` first if they matter.
+- A slow reader loses messages of `AtMostOnce` beyond `Options.inbox`, counted in `client.dropped()`. The broker holds the others back, and may drop them when its own queue is full.
+- MQTT 3.1.1 has no way to refuse a message. A broker that doesn't want one drops it, and the client can't tell.
+- Set `client_id` and `resume: true` to pick up where the last run of the program left off, messages that came meanwhile included. Messages the program itself hadn't got rid of are not kept.
+
+When the broker goes away, the client connects again as described for NATS. Then:
+
+- Messages of `AtLeastOnce` and `ExactlyOnce` without an answer are sent again. Those of `AtMostOnce` on their way are lost.
+- **`ExactlyOnce` needs a broker that keeps the session.** If it comes back without, a message may arrive twice. The client prefers that to losing it.
+- If another client connects with the same id, this one stops instead of pushing back.
+
+Not supported: topic aliases, subscription identifiers, enhanced authentication, WebSocket.
 
 ## Adding it to a project
 
@@ -100,7 +141,10 @@ Then add core first and the protocol after it. In the other order Blood asks for
 ```sh
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.1.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
 ```
+
+Take only the protocols you need.
 
 For TLS, add a second grant, because Blood's `tls` package needs file access, and then the package:
 
@@ -119,19 +163,19 @@ blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --c
 
 ## Working on it
 
-CI runs all of this on every push, `selfcheck` against a real NATS server included.
+CI runs all of this on every push, both self-checks included, against a real NATS server and Mosquitto.
 
 ```sh
 just          # check, test, lint; needs no server. The first run takes about two minutes
 just sim      # only the tests in virtual time
 just selfcheck  # needs nats-server on localhost:4222
+just mqtt-selfcheck  # needs an MQTT broker on localhost:1883
 ```
 
 ## Roadmap
 
-1. MQTT 3.1.1 and 5. Until then there is [skeyti](https://github.com/aoprisan/skeyti), a client of its own for both
-2. AMQP 0-9-1
-3. Kafka
+1. AMQP 0-9-1
+2. Kafka
 
 Not planned for now: JetStream, key-value and object stores, NKEY and JWT logins, WebSocket, leaf nodes.
 

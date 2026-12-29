@@ -1,10 +1,11 @@
-/// Programs to run by hand against a real server. CI runs only `selfcheck`.
+/// Programs to run by hand against a real server. CI runs the two self-checks.
 Package {
     name: "vircolac.examples"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "vircolac", caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "vircolac.nats", caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "vircolac.mqtt", caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "vircolac.tls", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
     ]
 }

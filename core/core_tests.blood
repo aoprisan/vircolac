@@ -12,6 +12,13 @@ test "parses endpoints" {
     assert v6.text() == "[::1]:4223"
 }
 
+test "a TLS scheme can have a port of its own" {
+    let s = Scheme { plain: "mqtt", tls: "mqtts", port: 1883, tls_port: .Some(8883) }
+    assert Endpoint.parse("mqtts://h", s)?.port == 8883
+    assert Endpoint.parse("mqtts://h:1", s)?.port == 1
+    assert Endpoint.parse("h", s)?.port == 1883
+}
+
 test "refuses bad endpoints without leaking the password" {
     let s = test_scheme()
     for bad in ["http://h", "nats://", "nats://h:0", "nats://h:99999", ""] {

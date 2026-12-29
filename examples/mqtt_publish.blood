@@ -1,0 +1,33 @@
+/// Manual: mqtt_publish TOPIC TEXT [URL]. Returns once the broker has the message.
+namespace vircolac.examples.mqtt_publish
+
+priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { vircolac.mqtt.Error } {
+    let url = if args.len() > 2 { args[2].clone() } else { "mqtt://127.0.0.1" }
+    let client = vircolac.mqtt.Client.open(url, vircolac.mqtt.Options {})?
+    defer vircolac.mqtt.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        let message = vircolac.mqtt.Message { topic: args[0].clone(), payload: std.bytes.of_str(args[1]), qos: .AtLeastOnce }
+        client.send_confirmed(message, std.time.seconds(5))?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: mqtt_publish TOPIC TEXT [URL]")
+            return 2
+        }
+        try {
+            run(args)?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("mqtt_publish: $e")
+                1
+            }
+        }
+    }
+}

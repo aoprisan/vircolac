@@ -1,0 +1,227 @@
+/// The broker's half of the wire protocol. Pure functions: untrusted bytes fail, they never trap.
+namespace vircolac.mqtt
+
+/// Decodes the first packet in `raw`, or answers `.More` when it isn't all there yet.
+pub fn decode(raw: [u8], version: Version, max_packet: u64) -> vircolac.Step<ServerPacket> fails { ProtocolError } {
+    if raw.is_empty() { return .More }
+    let kind = raw[0] >> 4
+    let flags = raw[0] & 15
+    // Before waiting for the rest, which something that isn't a broker may never send.
+    if kind != 3 && flags != (if kind == 6 { 2u8 } else { 0u8 }) { fail .BadPacket }
+    let .Some((from, end)) = frame(raw, max_packet)? else { return .More }
+    let r = std.bytes.Reader.new(raw[from..end])
+    let value: ServerPacket = match kind {
+        2 => connack(mut r, version)?,
+        3 => publish(mut r, flags, version)?,
+        4 => ack(mut r, .Puback, version)?,
+        5 => ack(mut r, .Pubrec, version)?,
+        6 => ack(mut r, .Pubrel, version)?,
+        7 => ack(mut r, .Pubcomp, version)?,
+        9 => {
+            let id = packet_id(mut r)?
+            let detail = if version == .V5 { properties(mut r, DETAIL)?.detail } else { "" }
+            .Suback { id, codes: rest(mut r), detail }
+        }
+        11 => {
+            let id = packet_id(mut r)?
+            let detail = if version == .V5 { properties(mut r, DETAIL)?.detail } else { "" }
+            .Unsuback { id, codes: rest(mut r), detail }
+        }
+        13 => .Pingresp,
+        14 => {
+            if version != .V5 { fail .BadPacket }
+            let (code, detail) = reason(mut r, DISCONNECT)?
+            .Disconnect(Refusal { code, detail })
+        }
+        // AUTH too: we never start that exchange.
+        _ => fail .BadPacket,
+    }
+    if r.remaining() > 0 { fail .BadLength }
+    .Frame { value, used: end }
+}
+
+/// Where the first packet's body starts and ends, or `.None` until it is all there.
+priv fn frame(raw: [u8], max_packet: u64) -> Option<(u64, u64)> fails { ProtocolError } {
+    let size: u64 = 0
+    for i in 1u64..5 {
+        if i >= raw.len() { return .None }
+        size += (raw[i] & 127).to_u64() << ((i - 1) * 7)
+        if raw[i] < 128 {
+            let end = i + 1 + size
+            if end > max_packet { fail .TooLarge }
+            if raw.len() < end { return .None }
+            return .Some((i + 1, end))
+        }
+    }
+    fail .BadLength
+}
+
+priv fn connack(mut r: std.bytes.Reader, version: Version) -> ServerPacket fails { ProtocolError } {
+    let flags = r.u8() ?? { fail .BadLength }
+    let code = r.u8() ?? { fail .BadLength }
+    if flags > 1 { fail .BadPacket }
+    let resumed = flags == 1
+    if version == .V311 {
+        let refusal: Option<Refusal> = match code {
+            0 => .None,
+            1 => .Some(Refusal { code: 0x84 }),
+            2 => .Some(Refusal { code: 0x85 }),
+            3 => .Some(Refusal { code: 0x88 }),
+            4 => .Some(Refusal { code: 0x86 }),
+            5 => .Some(Refusal { code: 0x87 }),
+            _ => fail .BadPacket,
+        }
+        return .Connack { refusal, welcome: Welcome { resumed } }
+    }
+    let p = properties(mut r, CONNACK)?
+    if code >= 0x80 { return .Connack { refusal: .Some(Refusal { code, detail: p.detail.clone() }), welcome: Welcome {} } }
+    if code != 0 { fail .BadPacket }
+    .Connack { refusal: .None, welcome: Welcome { resumed, receive_max: p.receive_max, max_qos: p.max_qos, retain: p.retain, max_packet: p.max_packet, keep_alive: p.keep_alive } }
+}
+
+priv fn publish(mut r: std.bytes.Reader, flags: u8, version: Version) -> ServerPacket fails { ProtocolError } {
+    let qos = Qos.from_level(flags >> 1 & 3) ?? { fail .BadPacket }
+    let duplicate = flags & 8 != 0
+    if duplicate && qos == .AtMostOnce { fail .BadPacket }
+    let topic = text(mut r)?
+    // An empty topic stands for an alias, and we allow none.
+    if !is_topic(topic) { fail .BadText }
+    let id: u16 = if qos == .AtMostOnce { 0 } else { packet_id(mut r)? }
+    let p = if version == .V5 { properties(mut r, PUBLISH)? } else { Properties {} }
+    let message = Message {
+        topic
+        qos
+        duplicate
+        retain: flags & 1 != 0
+        text: p.text
+        expires: p.expires
+        content_type: p.content_type.clone()
+        reply_to: p.reply_to.clone()
+        correlation: p.correlation.clone()
+        properties: p.user.clone()
+        payload: rest(mut r)
+    }
+    .Publish { id, message }
+}
+
+priv fn ack(mut r: std.bytes.Reader, kind: Ack, version: Version) -> ServerPacket fails { ProtocolError } {
+    let id = packet_id(mut r)?
+    let (code, detail) = if version == .V5 { reason(mut r, DETAIL)? } else { (0u8, "") }
+    .Ack { kind, id, code, detail }
+}
+
+/// A reason code and properties. Both may be missing, which means success.
+priv fn reason(mut r: std.bytes.Reader, allowed: [u8]) -> (u8, str) fails { ProtocolError } {
+    let code = r.u8() ?? { return (0, "") }
+    if r.is_empty() { return (code, "") }
+    (code, properties(mut r, allowed)?.detail)
+}
+
+const DETAIL: [u8] = [0x1F, 0x26]
+const DISCONNECT: [u8] = [0x11, 0x1C, 0x1F, 0x26]
+const PUBLISH: [u8] = [0x01, 0x02, 0x03, 0x08, 0x09, 0x0B, 0x26]
+const CONNACK: [u8] = [0x11, 0x12, 0x13, 0x15, 0x16, 0x1A, 0x1C, 0x1F, 0x21, 0x22, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A]
+
+/// The properties of any packet that we have a use for. The others are checked and forgotten.
+priv struct Properties {
+    text: bool = false
+    expires: Option<u32> = .None
+    content_type: Option<str> = .None
+    reply_to: Option<str> = .None
+    correlation: Option<Vec<u8>> = .None
+    user: Vec<Property> = []
+    detail: str = ""
+    receive_max: u64 = 65_535
+    max_qos: Qos = Qos.ExactlyOnce
+    retain: bool = true
+    max_packet: u64 = 268_435_460
+    keep_alive: Option<u16> = .None
+}
+
+priv fn properties(mut r: std.bytes.Reader, allowed: [u8]) -> Properties fails { ProtocolError } {
+    let size = varint(mut r)?
+    let block = r.take(size) ?? { fail .BadLength }
+    let b = std.bytes.Reader.new(block)
+    let p = Properties {}
+    let seen: u64 = 0
+    while !b.is_empty() {
+        let id = b.u8() ?? { fail .BadLength }
+        if allowed.find_byte(0, allowed.len(), id) == allowed.len() { fail .BadProperty }
+        let mark = 1u64 << id.to_u64()
+        // Only these two may come more than once.
+        if seen & mark != 0 && id != 0x26 && id != 0x0B { fail .BadProperty }
+        seen = seen | mark
+        match id {
+            0x01 => p.text = flag(mut b)?,
+            0x02 => p.expires = .Some(b.u32_be() ?? { fail .BadLength }),
+            0x03 => p.content_type = .Some(text(mut b)?),
+            0x08 => {
+                let to = text(mut b)?
+                if !is_topic(to) { fail .BadText }
+                p.reply_to = .Some(to)
+            }
+            0x09 => p.correlation = .Some(binary(mut b)?),
+            0x0B => if varint(mut b)? == 0 { fail .BadProperty },
+            0x11 => { let _ = b.u32_be() ?? { fail .BadLength } }
+            0x13 => p.keep_alive = .Some(b.u16_be() ?? { fail .BadLength }),
+            0x12 | 0x15 | 0x1A | 0x1C => { let _ = text(mut b)? }
+            0x16 => { let _ = binary(mut b)? }
+            0x1F => p.detail = text(mut b)?,
+            0x21 => {
+                p.receive_max = (b.u16_be() ?? { fail .BadLength }).to_u64()
+                if p.receive_max == 0 { fail .BadProperty }
+            }
+            0x22 => { let _ = b.u16_be() ?? { fail .BadLength } }
+            0x24 => p.max_qos = if flag(mut b)? { .AtLeastOnce } else { .AtMostOnce },
+            0x25 => p.retain = flag(mut b)?,
+            0x26 => {
+                let name = text(mut b)?
+                p.user.push(Property { name, value: text(mut b)? })
+            }
+            0x27 => {
+                p.max_packet = (b.u32_be() ?? { fail .BadLength }).to_u64()
+                if p.max_packet == 0 { fail .BadProperty }
+            }
+            0x28 | 0x29 | 0x2A => { let _ = flag(mut b)? }
+            _ => fail .BadProperty,
+        }
+    }
+    p
+}
+
+priv fn packet_id(mut r: std.bytes.Reader) -> PacketId fails { ProtocolError } {
+    let raw = r.u16_be() ?? { fail .BadLength }
+    PacketId.check(raw) ?? { fail .BadPacket }
+}
+
+priv fn flag(mut r: std.bytes.Reader) -> bool fails { ProtocolError } {
+    match r.u8() { .Some(0) => false, .Some(1) => true, .Some(_) => fail .BadProperty, .None => fail .BadLength }
+}
+
+priv fn varint(mut r: std.bytes.Reader) -> u64 fails { ProtocolError } {
+    let n: u64 = 0
+    for i in 0u64..4 {
+        let b = r.u8() ?? { fail .BadLength }
+        n += (b & 127).to_u64() << (i * 7)
+        if b < 128 { return n }
+    }
+    fail .BadLength
+}
+
+priv fn binary(mut r: std.bytes.Reader) -> Vec<u8> fails { ProtocolError } {
+    let size = r.u16_be() ?? { fail .BadLength }
+    let found = r.take(size.to_u64()) ?? { fail .BadLength }
+    found.to_vec()
+}
+
+priv fn text(mut r: std.bytes.Reader) -> str fails { ProtocolError } {
+    let raw = binary(mut r)?
+    let s = std.text.from_utf8(raw) catch { _ => fail .BadText }
+    if s.contains("\u{0}") { fail .BadText }
+    s
+}
+
+priv fn rest(mut r: std.bytes.Reader) -> Vec<u8> {
+    let n = r.remaining()
+    match r.take(n) { .Some(found) => found.to_vec(), .None => [] }
+}

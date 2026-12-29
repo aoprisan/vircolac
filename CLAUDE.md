@@ -1,6 +1,6 @@
 # vircolac
 
-Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `tls` a TLS layer for any transport. MQTT, AMQP and Kafka come later.
+Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client, `mqtt` the MQTT client, `tls` a TLS layer for any transport. AMQP and Kafka come later.
 
 ## Ground rules for Blood
 
@@ -8,17 +8,17 @@ Message-broker clients for the Blood language: one repository, one package per p
 - Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
 - After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
 - Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).
-- CI (`.github/workflows/ci.yml`) does the same on every push, and runs `selfcheck` against a real NATS server. It pins Blood by version and checksum: change both together with `workspace.blood`.
+- CI (`.github/workflows/ci.yml`) does the same on every push, and runs both self-checks against a real NATS server and Mosquitto. It pins Blood by version and checksum: change both together with `workspace.blood`.
 
 ## Design rules
 
 - **Pure codec in the middle.** No `needs`. Untrusted input fails and never traps: check lengths before indexing. Encoders check their arguments, so a subject can't smuggle in a second command.
 - **I/O behind services.** Libraries declare `needs` and never provide a host layer. Only `examples` may.
-- **No generic broker API.** Share plumbing, keep each protocol's API native. `Message` lives in `nats` until a second protocol needs the same shape.
+- **No generic broker API.** Share plumbing, keep each protocol's API native. NATS and MQTT each have their own `Message`: their fields differ.
 - **Core may grow, but not break `nats`.** Add to it only what a second protocol will need too.
 - **Refinement types** for ranges the protocol fixes. A limit the server announces at run time, such as `max_payload`, needs a run-time check.
 - **Long-lived work is a loop**, run by a task inside a `scope`. Stored closures can't capture.
-- **TLS is an upgrade of an open connection.** NATS sends `INFO` in plain text first. TLS has its own package, because it needs `.Fs`: `core` and `nats` must never depend on it. Certificate checks can't be switched off.
+- **TLS is an upgrade of an open connection.** NATS sends `INFO` in plain text first. TLS has its own package, because it needs `.Fs`: `core` and the clients must never depend on it. Certificate checks can't be switched off.
 
 ## Traps found so far
 
@@ -26,7 +26,7 @@ Message-broker clients for the Blood language: one repository, one package per p
 - `std.sim.NetEnv` has its own clock, which `with_timeout` and `std.tasks.sleep` don't move. In tests provide `std.tasks.SimClock` with `std.sim.SimNet` instead.
 - Reading a quiet simulated socket fails with `WouldBlock` at once; it doesn't wait. Every read loop has to handle `Read.Idle`.
 - `std.sys.Host` has no task runner. Programs also provide `std.tasks.PoolTasks`.
-- A closure passed to a function that `needs { std.tasks.Tasks }` counts as parallel code and can't change its captures. That's why the client has `open`, `run` and `close` instead of a `with_client` callback.
+- A closure passed to a function that `needs { std.tasks.Tasks }` counts as parallel code and can't change its captures. That's why the client has `open`, `run` and `close` instead of a `with_client` callback. `@inline` on the function lifts this, which is enough for test helpers.
 - A `linear struct` can't be shared with a `fork`, even when all its fields can. Leave `linear` off and let its linear fields enforce the clean-up.
 - `Channel.recv` fails at once in a cancelled scope while the channel is still open. A loop that waits on one must stop on failure, or it spins.
 - The VM stops a test after 64 MiB of allocations, and idle polling uses them up. Keep simulated waits under a second.
@@ -38,6 +38,9 @@ Message-broker clients for the Blood language: one repository, one package per p
 - `mut` methods on a `priv struct` can't be called from other files of the namespace. Leave `priv` off and say in a comment that it is internal.
 - `verify` liveness doesn't assume that the environment may stop: without an always-enabled `Idle` action, an unused budget counts as something that must still happen, and stuck states pass.
 - Change `link.blood` and its model together, then plant a mistake and see the model catch it.
+- Mosquitto passes a message of `ExactlyOnce` on only when it is released, so a PUBREC doesn't mean that it is safe. Never finish such a message before its PUBCOMP.
+- Mosquitto 2.0.18 stalls when many messages of `ExactlyOnce` wait beyond its window of 20. Paho sees the same, so keep fewer on the way in self-checks. It also drops messages for a client once too many wait.
+- In MQTT a message of `AtMostOnce` can be overtaken by others. Tests that rely on the order need a pause.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
 
 ## Where things stand

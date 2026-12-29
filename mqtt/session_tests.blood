@@ -1,0 +1,261 @@
+/// Two real `Session`s talk to each other over a wire that breaks at any moment. A session works
+/// both ways, so the second one plays the broker.
+namespace vircolac.mqtt
+
+priv struct Side {
+    s: Session
+    /// Written, and not yet read by the other side.
+    out: std.bytes.Bytes
+    /// Arrived, and not yet taken by the reader: number, id and ticket.
+    inbox: Vec<(u64, u16, u64)>
+    /// Numbers in the order the reader took them.
+    got: Vec<u64>
+    /// Passes messages of `ExactlyOnce` on only once they are released, as Mosquitto does, and
+    /// loses them if it forgets the session before that.
+    late: bool = false
+    /// Those messages: number and id.
+    held: Vec<(u64, u16)>
+}
+
+priv fn side(receive_max: u64) -> Side { Side { s: Session.new(.V5, receive_max), out: std.bytes.Bytes.new(), inbox: [], got: [], held: [] } }
+
+priv fn send(mut a: Side, exact: bool) {
+    let packet = std.bytes.Bytes.new()
+    let m = Message { topic: "t", payload: std.bytes.of_str("${a.s.last + 1}"), qos: if exact { .ExactlyOnce } else { .AtLeastOnce } }
+    let place = write_publish(mut packet, m, .V5) ?? .None
+    if place is .Some(p) { let _ = a.s.publish(packet, p.at, exact) }
+    a.s.pump(mut a.out)
+}
+
+/// One packet from `a` reaches `b`.
+priv fn carry(mut a: Side, mut b: Side) -> bool fails { ProtocolError } {
+    if a.out.is_empty() { return false }
+    match move decode(a.out, .V5, 1_000)? {
+        .More => fail .BadLength,
+        .Frame { value, used } => {
+            a.out.consume(used)
+            match value {
+                .Publish { id, message } => {
+                    let pid = PacketId.check(id) ?? { fail .BadPacket }
+                    if b.s.arrived(pid, message.qos, message.duplicate, mut b.out)? is .Some(ticket) {
+                        let n: u64 = 0
+                        for d in message.payload { n = n * 10 + (d - '0').to_u64() }
+                        b.inbox.push((n, id, ticket))
+                    }
+                }
+                .Ack { kind: .Pubrel, id, .. } => {
+                    let raw: u16 = id
+                    for (n, held) in b.held { if held == raw { b.got.push(n) } }
+                    b.held.retain({ h => h.1 != raw })
+                    b.s.release(id, mut b.out)
+                }
+                .Ack { kind, id, code, detail } => b.s.answered(kind, id, code, detail, mut b.out)?,
+                _ => fail .BadPacket,
+            }
+        }
+    }
+    true
+}
+
+priv fn take(mut b: Side) -> bool {
+    if b.inbox.is_empty() { return false }
+    let (n, id, ticket) = b.inbox.remove(0) catch { std.NotFound { .. } => return false }
+    let exact = b.s.inbound.lookup(id) is .Some(e) && e.exact
+    if b.late && exact { b.held.push((n, id)) } else { b.got.push(n) }
+    b.s.taken(id, ticket, mut b.out)
+    true
+}
+
+priv fn cut(mut a: Side, mut b: Side, keep: bool) {
+    a.out.clear()
+    b.out.clear()
+    a.s.lose()
+    b.s.lose()
+    if b.late && !keep {
+        b.inbox = []
+        b.held = []
+    }
+    a.s.join(keep, b.s.receive_max, 1_000, mut a.out)
+    b.s.join(keep, a.s.receive_max, 1_000, mut b.out)
+}
+
+priv fn times(got: Vec<u64>, n: u64) -> u64 {
+    let c: u64 = 0
+    for g in got { if g == n { c += 1 } }
+    c
+}
+
+/// First appearances, which have to come in order.
+priv fn in_order(got: Vec<u64>) -> bool {
+    let most: u64 = 0
+    for g in got {
+        if g > most + 1 { return false }
+        most = std.num.max(most, g)
+    }
+    true
+}
+
+/// Random traffic with breaks. With `keep` the sessions survive them.
+priv fn storm(mut t: std.Tape, keep: bool) -> bool {
+    let a = side(3)
+    let b = side(t.uint_span(1, 4))
+    b.late = t.draw<bool>()
+    a.s.join(false, b.s.receive_max, 1_000, mut a.out)
+    b.s.join(false, a.s.receive_max, 1_000, mut b.out)
+    let exact: Vec<bool> = []
+    for _i in 0..t.uint_span(1, 60) {
+        let fine = try {
+            match t.pick(9) {
+            0 | 1 => {
+                let e = t.draw<bool>()
+                exact.push(e)
+                send(mut a, e)
+                true
+            }
+            2 | 3 => carry(mut a, mut b)?,
+            4 | 5 => carry(mut b, mut a)?,
+            6 | 7 => take(mut b),
+            _ => {
+                cut(mut a, mut b, keep)
+                true
+            }
+        }
+        }
+        if fine is .Err(_) { return false }
+    }
+    // Calm: everything has to arrive now.
+    loop {
+        let moved = false
+        if (try carry(mut a, mut b)) is .Ok(true) { moved = true }
+        if (try carry(mut b, mut a)) is .Ok(true) { moved = true }
+        if take(mut b) { moved = true }
+        if !moved { break }
+    }
+    for i in 0..exact.len() {
+        let n = times(b.got, i + 1)
+        if n == 0 { return false }
+        if keep && exact[i] && n != 1 { return false }
+    }
+    let clean = a.s.settled(a.s.last) && a.s.parcels.is_empty() && a.s.ids.is_empty() && a.s.stored == 0 && a.s.flying == 0
+    clean && b.s.inbound.is_empty() && b.s.open == 0 && a.s.done.len() == exact.len()
+}
+
+test "whatever breaks, all messages arrive, and exactly once where promised" {
+    verify.property(seed: 31, trials: 3000) { mut t => storm(mut t, true) }
+}
+
+test "a broker that forgets us costs repetitions, never messages" {
+    verify.property(seed: 32, trials: 3000) { mut t => storm(mut t, false) }
+}
+
+test "without breaks messages arrive in order" {
+    let a = side(3)
+    let b = side(2)
+    a.s.join(false, 2, 1_000, mut a.out)
+    b.s.join(false, 3, 1_000, mut b.out)
+    for i in 0u64..20 { send(mut a, i % 3 == 0) }
+    // The window holds back what the other side couldn't take.
+    assert a.s.flying == 2
+    loop {
+        let x = carry(mut a, mut b)?
+        let y = carry(mut b, mut a)?
+        let z = take(mut b)
+        if !x && !y && !z { break }
+    }
+    assert b.got.len() == 20 && in_order(b.got)
+}
+
+test "messages sent again keep their id and say so, until the broker has forgotten us" {
+    let a = side(3)
+    a.s.join(false, 10, 1_000, mut a.out)
+    send(mut a, false)
+    let first = a.out.clone()
+    assert first.byte(0) == 0x32
+    for keep in [true, false] {
+        a.out.clear()
+        a.s.lose()
+        a.s.join(keep, 10, 1_000, mut a.out)
+        assert a.out.byte(0) == (if keep { 0x3Au8 } else { 0x32u8 })
+        assert a.out.view_range(1, a.out.len()) == first.view_range(1, first.len())
+    }
+}
+
+test "refusals end a message, and a broker with a lower limit doesn't block the rest" {
+    let a = side(3)
+    a.s.join(false, 10, 1_000, mut a.out)
+    send(mut a, true)
+    send(mut a, false)
+    a.s.answered(.Pubrec, 1, 0x97, "full", mut a.out)?
+    assert a.s.done[0].number == 1 && a.s.done[0].refusal == .Some(Refusal { code: 0x97, detail: "full" })
+    a.s.lose()
+    a.s.join(true, 10, 3, mut a.out)
+    assert a.s.done[1].refusal == .Some(Refusal { code: 0x95 })
+    assert a.s.settled(2) && a.s.stored == 0
+}
+
+test "answers that make no sense are errors, not traps" {
+    let a = side(1)
+    a.s.join(false, 10, 1_000, mut a.out)
+    send(mut a, true)
+    a.out.clear()
+    assert (try a.s.answered(.Puback, 1, 0, "", mut a.out)) is .Err(.BadPacket)
+    assert (try a.s.answered(.Pubcomp, 1, 0, "", mut a.out)) is .Err(.BadPacket)
+    a.s.answered(.Puback, 9, 0, "", mut a.out)?
+    assert a.out.is_empty()
+    a.s.answered(.Pubrec, 9, 0, "", mut a.out)?
+    assert a.out.view_of() == b"\x62\x03\x00\x09\x92"
+    assert (try a.s.asked(5, [0], "", true)) is .Err(.BadPacket)
+    let _ = a.s.arrived(1, .AtLeastOnce, false, mut a.out)?
+    assert (try a.s.arrived(1, .AtLeastOnce, false, mut a.out)) is .Err(.BadPacket)
+    assert (try a.s.arrived(2, .AtLeastOnce, false, mut a.out)) is .Err(.TooMany)
+}
+
+test "subscriptions are asked for again only when the broker has forgotten them" {
+    let a = side(3)
+    a.s.join(false, 10, 1_000, mut a.out)
+    a.s.ask(1, "x", .Some(SubscribeOptions {}))
+    a.s.pump(mut a.out)
+    assert a.s.asked(1, [1], "", true)? == (1, .Ok(.AtLeastOnce))
+    a.out.clear()
+    a.s.lose()
+    a.s.join(true, 10, 1_000, mut a.out)
+    assert a.out.is_empty()
+    a.s.lose()
+    a.s.join(false, 10, 1_000, mut a.out)
+    assert broker_decode(a.out, .V5)? is .Frame { value: .Subscribe { .. }, .. }
+    // An unanswered request is repeated either way, and nobody wants "x" after this.
+    a.s.ask(2, "x", .None)
+    a.s.lose()
+    a.out.clear()
+    a.s.join(false, 10, 1_000, mut a.out)
+    assert broker_decode(a.out, .V5)? is .Frame { value: .Unsubscribe { .. }, .. }
+    assert a.s.asks.len() == 1
+}
+
+test "ids are used again, but not while they are taken" {
+    let s = Session.new(.V5, 10)
+    let out = std.bytes.Bytes.new()
+    s.join(false, 10, 1000, mut out)
+    s.last_id = 65_533
+    for _i in 0u64..4 { let _ = s.publish(std.bytes.Bytes.from_vec(b"\x32\x05\x00\x01t\x00\x00"), 5, false) }
+    s.pump(mut out)
+    // 65534, 65535, 1 and 2. Start over just before those.
+    s.last_id = 65_533
+    let _ = s.publish(std.bytes.Bytes.from_vec(b"\x32\x05\x00\x01t\x00\x00"), 5, false)
+    s.pump(mut out)
+    assert s.last_id == 3 && s.ids.len() == 5
+}
+
+test "taking a message of a forgotten session doesn't acknowledge a new one" {
+    let s = Session.new(.V5, 10)
+    let out = std.bytes.Bytes.new()
+    s.join(false, 10, 1000, mut out)
+    let old = s.arrived(5, .AtLeastOnce, false, mut out)? ?? 0
+    s.lose()
+    s.join(false, 10, 1000, mut out)
+    let new = s.arrived(5, .AtLeastOnce, false, mut out)? ?? 0
+    s.taken(5, old, mut out)
+    assert out.is_empty()
+    s.taken(5, new, mut out)
+    assert out.view_of() == b"\x40\x02\x00\x05"
+}

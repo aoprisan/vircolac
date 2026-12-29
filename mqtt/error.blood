@@ -1,0 +1,91 @@
+namespace vircolac.mqtt
+
+/// The broker sent something that isn't MQTT. The connection can't be used after it.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProtocolError {
+    /// A packet type or flags that a broker may not send, or not now.
+    BadPacket
+    /// A length that doesn't match the content.
+    BadLength
+    /// Text that isn't UTF-8 or holds a NUL, or a topic with wildcards.
+    BadText
+    /// A property that is unknown, repeated, out of range or in the wrong packet.
+    BadProperty
+    /// Larger than `Options.max_packet`.
+    TooLarge
+    /// More unacknowledged messages than we allowed.
+    TooMany
+}
+
+/// An argument the protocol can't carry. Nothing was sent.
+@derive(Copy, Eq, Hash, Show)
+pub enum Invalid {
+    Topic
+    Filter
+    /// Text over 65,535 bytes or with a NUL in it.
+    Text
+    /// `resume` without a `client_id` to resume.
+    ClientId
+    /// MQTT 3.1.1 can't carry this.
+    NeedsV5
+}
+
+/// Everything a client call can fail with.
+@derive(Eq, Hash, Show)
+pub enum Error {
+    Conn(vircolac.ConnError)
+    Protocol(ProtocolError)
+    Invalid(Invalid)
+    /// The broker said no: to the connection, a subscription or a message.
+    Refused(Refusal)
+    /// The packet is over the limit the broker announced. Nothing was sent.
+    TooLarge { size: u64, max: u64 }
+    /// The broker announced that it doesn't support this quality of service, or retained messages.
+    /// Nothing was sent.
+    Unsupported
+}
+
+/// A reason code of MQTT 5. Those of 3.1.1 are translated.
+@derive(Eq, Hash, Show)
+pub struct Refusal {
+    pub code: u8
+    /// The broker's own words, if any.
+    pub detail: str = ""
+}
+
+/// What the code means.
+pub fn Refusal.meaning(r: Refusal) -> str {
+    match r.code {
+        0x81 => "malformed packet",
+        0x82 => "protocol error",
+        0x83 => "refused by the broker's own rules",
+        0x84 => "protocol version not supported",
+        0x85 => "client id not valid",
+        0x86 => "bad user name or password",
+        0x87 => "not authorized",
+        0x88 => "server unavailable",
+        0x89 => "server busy",
+        0x8A => "banned",
+        0x8B => "server shutting down",
+        0x8D => "keep-alive timeout",
+        0x8E => "another client took over this client id",
+        0x8F => "topic filter not valid",
+        0x90 => "topic name not valid",
+        0x91 => "packet id in use",
+        0x93 => "too many unacknowledged messages",
+        0x95 => "packet too large",
+        0x96 => "messages come too fast",
+        0x97 => "quota exceeded",
+        0x98 => "ended by an administrator",
+        0x99 => "payload doesn't have the announced format",
+        0x9A => "retained messages not supported",
+        0x9B => "quality of service not supported",
+        0x9C => "use another server",
+        0x9D => "server moved",
+        0x9E => "shared subscriptions not supported",
+        0x9F => "connection rate exceeded",
+        0xA1 => "subscription ids not supported",
+        0xA2 => "wildcards not supported",
+        _ => "no reason given",
+    }
+}

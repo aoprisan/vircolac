@@ -1,0 +1,103 @@
+/// The other half of the wire protocol, for tests: what a broker reads and writes.
+namespace vircolac.mqtt
+
+@derive(Eq, Show)
+priv enum ClientPacket {
+    Connect { client_id: str, clean: bool, keep_alive: u16, version: u8, session: u32, user: str, password: str, will: Option<Message> }
+    Publish { id: u16, message: Message }
+    Ack { kind: Ack, id: PacketId, code: u8 }
+    Subscribe { id: PacketId, filters: Vec<str>, bits: Vec<u8> }
+    Unsubscribe { id: PacketId, filters: Vec<str> }
+    Pingreq
+    Disconnect { forget: bool }
+}
+
+/// The broker side reads what the client side writes. Messages and acknowledgements look the same
+/// both ways, so for those the client's own decoder does.
+priv fn broker_decode(raw: [u8], version: Version) -> vircolac.Step<ClientPacket> fails { ProtocolError } {
+    let .Some((from, end)) = frame(raw, 1_000_000)? else { return .More }
+    let r = std.bytes.Reader.new(raw[from..end])
+    let v5 = version == .V5
+    let value: ClientPacket = match raw[0] >> 4 {
+        1 => broker_connect(mut r)?,
+        8 => {
+            let id = packet_id(mut r)?
+            if v5 { let _ = properties(mut r, [])? }
+            let filters: Vec<str> = []
+            let bits: Vec<u8> = []
+            while !r.is_empty() {
+                filters.push(text(mut r)?)
+                bits.push(r.u8() ?? { fail .BadLength })
+            }
+            .Subscribe { id, filters, bits }
+        }
+        10 => {
+            let id = packet_id(mut r)?
+            if v5 { let _ = properties(mut r, [])? }
+            let filters: Vec<str> = []
+            while !r.is_empty() { filters.push(text(mut r)?) }
+            .Unsubscribe { id, filters }
+        }
+        12 => .Pingreq,
+        14 => .Disconnect { forget: end - from > 0 },
+        _ => match move decode(raw, version, 1_000_000)? {
+            .Frame { value: .Publish { id, message }, .. } => .Publish { id, message },
+            .Frame { value: .Ack { kind, id, code, .. }, .. } => .Ack { kind, id, code },
+            _ => fail .BadPacket,
+        },
+    }
+    .Frame { value, used: end }
+}
+
+priv fn broker_connect(mut r: std.bytes.Reader) -> ClientPacket fails { ProtocolError } {
+    if text(mut r)? != "MQTT" { fail .BadPacket }
+    let version = r.u8() ?? { fail .BadLength }
+    let flags = r.u8() ?? { fail .BadLength }
+    let keep_alive = r.u16_be() ?? { fail .BadLength }
+    let session: u32 = 0
+    if version == 5 {
+        let block = r.take(varint(mut r)?) ?? { fail .BadLength }
+        if block.len() > 5 && block[0] == 0x11 {
+            let p = std.bytes.Reader.new(block[1..])
+            session = p.u32_be() ?? 0
+        }
+    }
+    let client_id = text(mut r)?
+    let will: Option<Message> = .None
+    if flags & 4 != 0 {
+        let p = if version == 5 { properties(mut r, [0x01, 0x02, 0x03, 0x08, 0x09, 0x26])? } else { Properties {} }
+        let topic = text(mut r)?
+        will = .Some(Message { topic, payload: binary(mut r)?, qos: Qos.from_level(flags >> 3 & 3) ?? .AtMostOnce, retain: flags & 0x20 != 0, expires: p.expires, properties: p.user.clone() })
+    }
+    let user = if flags & 0x80 != 0 { text(mut r)? } else { "" }
+    let password = if flags & 0x40 != 0 { text(mut r)? } else { "" }
+    .Connect { client_id, clean: flags & 2 != 0, keep_alive, version, session, user, password, will }
+}
+
+priv fn broker_connack(mut out: std.bytes.Bytes, code: u8, present: bool, block: [u8], version: Version) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if present { 1 } else { 0 })
+    b.push_byte(code)
+    if version == .V5 {
+        push_varint(mut b, block.len())
+        b.push_bytes(block)
+    }
+    push_packet(mut out, 0x20, b)
+}
+
+/// SUBACK, or UNSUBACK.
+priv fn broker_suback(mut out: std.bytes.Bytes, first: u8, id: PacketId, codes: [u8], version: Version) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(id)
+    if version == .V5 { b.push_byte(0) }
+    // UNSUBACK has no codes in 3.1.1.
+    if version == .V5 || first == 0x90 { b.push_bytes(codes) }
+    push_packet(mut out, first, b)
+}
+
+priv fn broker_publish(mut out: std.bytes.Bytes, m: Message, id: u16, version: Version) {
+    let start = out.len()
+    let place = write_publish(mut out, m, version) ?? .None
+    if place is .Some(p) { out.put_u16_be(p.at, id) }
+    if m.duplicate { out.set(start, out.byte(start) | 8) }
+}
