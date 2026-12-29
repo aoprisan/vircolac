@@ -1,0 +1,290 @@
+/// Batches of records, as they travel and as brokers store them.
+namespace vircolac.kafka
+
+/// A message to be sent.
+@derive(Eq, Show)
+pub struct Message {
+    pub topic: str
+    /// Messages with the same key go to the same partition, the one the Java client would choose.
+    pub key: Option<Vec<u8>> = .None
+    /// `.None` is a tombstone: in a compacted topic it deletes the key.
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<Header> = []
+    /// Otherwise the key decides, or whatever makes good batches.
+    pub partition: Option<u32> = .None
+    /// Milliseconds since 1970. Otherwise the time it is sent.
+    pub timestamp: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Header { pub key: str, pub value: Option<Vec<u8>> }
+
+/// A message that was read.
+@derive(Eq, Show)
+pub struct Record {
+    pub topic: str
+    pub partition: u32
+    /// Its place in the partition. Offsets grow, but can have gaps.
+    pub offset: i64
+    /// Milliseconds since 1970: when it was made or, if the topic says so, stored.
+    pub timestamp: i64
+    pub key: Option<Vec<u8>>
+    pub value: Option<Vec<u8>>
+    pub headers: Vec<Header>
+    /// When we got its partition. A commit for an earlier time is void.
+    priv ticket: u64
+}
+
+/// How to pack messages. Reading understands every kind.
+@derive(Copy, Eq, Show)
+pub enum Compression { None, Gzip, Snappy, Lz4, Zstd }
+
+/// Who sends a batch, and as which. A broker drops one it has already.
+@derive(Copy, Eq, Show)
+priv struct Origin { producer: i64, epoch: i16, sequence: i32 }
+
+/// Bytes in front of the records.
+const BATCH_HEAD: u64 = 61
+
+/// The bytes a message takes in a batch, at most.
+priv fn size_of(m: Message) -> u64 {
+    let n: u64 = 32
+    if m.key is .Some(k) { n += k.len() }
+    if m.value is .Some(v) { n += v.len() }
+    for h in m.headers {
+        n += h.key.len() + 10
+        if h.value is .Some(v) { n += v.len() }
+    }
+    n
+}
+
+/// One batch. `now` stands in for missing timestamps.
+priv fn encode_batch(messages: [Message], by: Origin, compression: Compression, now: i64) -> Vec<u8> {
+    // The others count from the first one, not from the oldest.
+    let first = if messages.is_empty() { now } else { messages[0].timestamp ?? now }
+    let last = first
+    for m in messages { last = std.num.max(last, m.timestamp ?? now) }
+    let records = std.bytes.Bytes.new()
+    let one = std.bytes.Bytes.new()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        one.clear()
+        one.push_byte(0)
+        put_varint(mut one, (m.timestamp ?? now) - first)
+        put_varint(mut one, i.to_i64())
+        put_part(mut one, m.key)
+        put_part(mut one, m.value)
+        put_varint(mut one, m.headers.len().to_i64())
+        for h in m.headers {
+            put_varint(mut one, h.key.len().to_i64())
+            one.push_str(h.key)
+            put_part(mut one, h.value)
+        }
+        put_varint(mut records, one.len().to_i64())
+        records.push_bytes(one)
+    }
+    let (kind, packed) = pack(records, compression)
+    let out = std.bytes.Bytes.with_capacity(packed.len() + BATCH_HEAD)
+    put_i64(mut out, 0)
+    put_i32(mut out, (packed.len() + BATCH_HEAD - 12).to_i32())
+    put_i32(mut out, -1)
+    put_i8(mut out, 2)
+    out.push_u32_be(0)
+    put_i16(mut out, kind)
+    put_i32(mut out, messages.len().to_i32() - 1)
+    put_i64(mut out, first)
+    put_i64(mut out, last)
+    put_i64(mut out, by.producer)
+    put_i16(mut out, by.epoch)
+    put_i32(mut out, by.sequence)
+    put_i32(mut out, messages.len().to_i32())
+    out.push_bytes(packed)
+    let sum = std.hash.crc32c(out.view_range(21, out.len()))
+    out.put_u32_be(17, sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn put_part(mut out: std.bytes.Bytes, v: Option<Vec<u8>>) {
+    match v {
+        .Some(b) => {
+            put_varint(mut out, b.len().to_i64())
+            out.push_bytes(b)
+        }
+        .None => put_varint(mut out, -1),
+    }
+}
+
+priv fn pack(raw: std.bytes.Bytes, how: Compression) -> (i16, Vec<u8>) {
+    match how {
+        .None => (0, raw.view_of().to_vec()),
+        .Gzip => (1, std.compress.gzip.compress(raw)),
+        .Snappy => match (try snappy.compress(raw)) {
+            .Ok(done) => (2, done.clone()),
+            // Only over 4 GiB.
+            .Err(_) => (0, raw.view_of().to_vec()),
+        }
+        .Lz4 => (3, lz4.compress_frame(raw)),
+        .Zstd => (4, std.compress.zstd.compress(raw)),
+    }
+}
+
+/// Java wraps Snappy into blocks of its own making, other clients don't.
+const JAVA_SNAPPY: [u8; 8] = b"\x82SNAPPY\x00"
+
+priv fn unpack(raw: [u8], kind: i16, most: u64) -> Vec<u8> fails { ProtocolError } {
+    match kind {
+        0 => raw.to_vec(),
+        1 => std.compress.gzip.decompress(raw, most) catch { _ => fail .BadCompression },
+        2 => {
+            if !raw.starts_with(JAVA_SNAPPY) { return snappy.decompress(raw, most) catch { _ => fail .BadCompression } }
+            let r = std.bytes.Reader.new(raw)
+            // The magic bytes and two version numbers.
+            r.skip(16) ?? { fail .BadLength }
+            let out: Vec<u8> = []
+            while !r.is_empty() {
+                let n = get_i32(mut r)?
+                if n < 0 { fail .BadLength }
+                let block = r.take(n.to_u64()) ?? { fail .BadLength }
+                out.append_move(snappy.decompress(block, most - out.len()) catch { _ => fail .BadCompression })
+            }
+            out
+        }
+        3 => lz4.decompress_frame(raw, most) catch { _ => fail .BadCompression },
+        4 => std.compress.zstd.decompress(raw, most) catch { _ => fail .BadCompression },
+        _ => fail .BadFormat,
+    }
+}
+
+/// A batch that was read, without its records unpacked.
+priv struct Batch {
+    base: i64
+    /// The offset after its last record.
+    end: i64
+    producer: i64
+    transactional: bool
+    /// Marks the end of a transaction instead of carrying messages.
+    control: bool
+    first_timestamp: i64
+    max_timestamp: i64
+    broker_time: bool
+    compression: i16
+    count: u64
+    records: Vec<u8>
+}
+
+/// The whole batches at the start of what was fetched. The last one is often cut off.
+priv fn decode_batches(raw: [u8]) -> Vec<Batch> fails { ProtocolError } {
+    let all: Vec<Batch> = []
+    let at: u64 = 0
+    while raw.len() - at >= BATCH_HEAD {
+        let r = std.bytes.Reader.new(raw[at..])
+        let base = get_i64(mut r)?
+        let size = get_i32(mut r)?
+        let _ = get_i32(mut r)?
+        if get_i8(mut r)? != 2 { fail .BadFormat }
+        if size.to_i64() < (BATCH_HEAD - 12).to_i64() { fail .BadLength }
+        let end = size.to_u64() + 12
+        if raw.len() - at < end { break }
+        let sum = r.u32_be() ?? { fail .BadLength }
+        if std.hash.crc32c(raw[at + 21..at + end]) != sum { fail .BadChecksum }
+        let attributes = get_i16(mut r)?
+        let last = get_i32(mut r)?
+        let first_timestamp = get_i64(mut r)?
+        let max_timestamp = get_i64(mut r)?
+        let producer = get_i64(mut r)?
+        let _ = get_i16(mut r)?
+        let _ = get_i32(mut r)?
+        let count = get_i32(mut r)?
+        if count < 0 || last < 0 || base < 0 || base > std.i64.MAX - last.to_i64() - 1 { fail .BadLength }
+        all.push(Batch {
+            base
+            end: base + last.to_i64() + 1
+            producer
+            transactional: attributes & 0x10 != 0
+            control: attributes & 0x20 != 0
+            first_timestamp
+            max_timestamp
+            broker_time: attributes & 0x08 != 0
+            compression: attributes & 0x07
+            count: count.to_u64()
+            records: raw[at + BATCH_HEAD..at + end].to_vec()
+        })
+        at += end
+    }
+    all
+}
+
+/// The records of a batch from offset `from` on.
+priv fn decode_records(b: Batch, topic: str, partition: u32, from: i64, ticket: u64, most: u64) -> Vec<Record> fails { ProtocolError } {
+    let plain = unpack(b.records, b.compression, most)?
+    let r = std.bytes.Reader.new(plain)
+    let all: Vec<Record> = []
+    for _i in 0..b.count {
+        let size = get_varint(mut r)?
+        if size < 0 { fail .BadLength }
+        let raw = r.take(size.to_u64()) ?? { fail .BadLength }
+        let x = std.bytes.Reader.new(raw)
+        let _ = get_i8(mut x)?
+        let later = get_varint(mut x)?
+        let delta = get_varint(mut x)?
+        if delta < 0 || delta >= b.end - b.base { fail .BadLength }
+        let offset = b.base + delta
+        if offset < from { continue }
+        let key = get_part(mut x)?
+        let value = get_part(mut x)?
+        let headers: Vec<Header> = []
+        let n = get_varint(mut x)?
+        if n < 0 || n.to_u64() > x.remaining() { fail .BadLength }
+        for _j in 0..n.to_u64() {
+            let name = get_part(mut x)? ?? { fail .BadLength }
+            headers.push(Header { key: std.text.from_utf8_lossy(name), value: get_part(mut x)? })
+        }
+        let timestamp = if b.broker_time { b.max_timestamp } else { b.first_timestamp.wrapping_add(later) }
+        all.push(Record { topic: topic.clone(), partition, offset, timestamp, key, value, headers, ticket })
+    }
+    all
+}
+
+priv fn get_part(mut r: std.bytes.Reader) -> Option<Vec<u8>> fails { ProtocolError } {
+    let n = get_varint(mut r)?
+    if n < 0 { return .None }
+    .Some((r.take(n.to_u64()) ?? { fail .BadLength }).to_vec())
+}
+
+/// Whether a control batch takes its producer's messages back.
+priv fn is_abort(b: Batch) -> bool {
+    let r = std.bytes.Reader.new(b.records)
+    // The size, attributes, two deltas and the key's length, then the key: a version and the kind.
+    let kind = try {
+        let _ = get_varint(mut r)?
+        let _ = get_i8(mut r)?
+        let _ = get_varint(mut r)?
+        let _ = get_varint(mut r)?
+        let _ = get_varint(mut r)?
+        let _ = get_i16(mut r)?
+        get_i16(mut r)?
+    } catch { _ => 1 }
+    kind == 0
+}
+
+/// Java's hash, so that all clients put a key into the same partition.
+priv fn murmur2(data: [u8]) -> u32 {
+    let m: u32 = 0x5BD1_E995
+    let h: u32 = 0x9747_B28C ^ data.len().to_u32()
+    let at: u64 = 0
+    while data.len() - at >= 4 {
+        let k = data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16 | data[at + 3].to_u32() << 24
+        k = k.wrapping_mul(m)
+        k = k ^ k >> 24
+        h = h.wrapping_mul(m) ^ k.wrapping_mul(m)
+        at += 4
+    }
+    let left = data.len() - at
+    if left >= 3 { h = h ^ data[at + 2].to_u32() << 16 }
+    if left >= 2 { h = h ^ data[at + 1].to_u32() << 8 }
+    if left >= 1 { h = (h ^ data[at].to_u32()).wrapping_mul(m) }
+    h = (h ^ h >> 13).wrapping_mul(m)
+    h ^ h >> 15
+}
+
+priv fn partition_of(key: [u8], count: u64) -> u32 { ((murmur2(key) & 0x7FFF_FFFF).to_u64() % count).to_u32() }

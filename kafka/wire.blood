@@ -1,0 +1,170 @@
+/// Kafka's basic types. "Flexible" requests count from 1, so that 0 can mean null, and end each
+/// structure with tagged fields, which we skip.
+namespace vircolac.kafka
+
+/// A request type in the one version we speak.
+@derive(Copy, Eq, Show)
+priv struct Api { key: i16, version: i16, flexible: bool }
+
+const PRODUCE: Api = Api { key: 0, version: 9, flexible: true }
+const FETCH: Api = Api { key: 1, version: 12, flexible: true }
+const LIST_OFFSETS: Api = Api { key: 2, version: 6, flexible: true }
+const METADATA: Api = Api { key: 3, version: 12, flexible: true }
+const OFFSET_COMMIT: Api = Api { key: 8, version: 9, flexible: true }
+const OFFSET_FETCH: Api = Api { key: 9, version: 9, flexible: true }
+const FIND_COORDINATOR: Api = Api { key: 10, version: 3, flexible: true }
+const SASL_HANDSHAKE: Api = Api { key: 17, version: 1, flexible: false }
+const API_VERSIONS: Api = Api { key: 18, version: 0, flexible: false }
+const CREATE_TOPICS: Api = Api { key: 19, version: 5, flexible: true }
+const DELETE_TOPICS: Api = Api { key: 20, version: 5, flexible: true }
+const INIT_PRODUCER: Api = Api { key: 22, version: 3, flexible: true }
+const SASL_AUTHENTICATE: Api = Api { key: 36, version: 1, flexible: false }
+const GROUP_HEARTBEAT: Api = Api { key: 68, version: 0, flexible: true }
+
+const CLIENT_ID: str = "vircolac"
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Uuid { high: u64, low: u64 }
+
+/// A whole request: size, header and body.
+priv fn frame(api: Api, id: i32, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_u32_be(0)
+    put_i16(mut out, api.key)
+    put_i16(mut out, api.version)
+    put_i32(mut out, id)
+    // Even here, the client's name has the old form.
+    put_i16(mut out, CLIENT_ID.len().to_i16())
+    out.push_str(CLIENT_ID)
+    if api.flexible { put_tags(mut out) }
+    out.push_bytes(body)
+    out.put_u32_be(0, (out.len() - 4).to_u32())
+    out
+}
+
+/// Splits the stream into answers: the number of the request, and what follows it.
+priv fn answer(raw: [u8], most: u64) -> vircolac.Step<(i32, Vec<u8>)> fails { ProtocolError } {
+    if raw.len() < 4 { return .More }
+    let r = std.bytes.Reader.new(raw)
+    let size = get_i32(mut r)?
+    if size < 4 { fail .BadLength }
+    if size.to_u64() > most { fail .TooLarge }
+    let end = size.to_u64() + 4
+    if raw.len() < end { return .More }
+    let id = get_i32(mut r)?
+    .Frame { value: (id, raw[8..end].to_vec()), used: end }
+}
+
+// Reading.
+
+priv fn get_i8(mut r: std.bytes.Reader) -> i8 fails { ProtocolError } { r.i8() ?? { fail .BadLength } }
+
+priv fn get_i16(mut r: std.bytes.Reader) -> i16 fails { ProtocolError } { r.i16_be() ?? { fail .BadLength } }
+
+priv fn get_i32(mut r: std.bytes.Reader) -> i32 fails { ProtocolError } { r.i32_be() ?? { fail .BadLength } }
+
+priv fn get_i64(mut r: std.bytes.Reader) -> i64 fails { ProtocolError } { r.i64_be() ?? { fail .BadLength } }
+
+priv fn get_uuid(mut r: std.bytes.Reader) -> Uuid fails { ProtocolError } {
+    let high = r.u64_be() ?? { fail .BadLength }
+    Uuid { high, low: r.u64_be() ?? { fail .BadLength } }
+}
+
+/// Seven bits per byte, the lowest first.
+priv fn get_uvarint(mut r: std.bytes.Reader) -> u64 fails { ProtocolError } {
+    let n: u64 = 0
+    for i in 0u64..10 {
+        let b = r.u8() ?? { fail .BadLength }
+        n = n | (b & 0x7F).to_u64() << (7 * i)
+        if b < 0x80 { return n }
+    }
+    fail .BadLength
+}
+
+/// Signed, with the sign in the lowest bit.
+priv fn get_varint(mut r: std.bytes.Reader) -> i64 fails { ProtocolError } {
+    let n = get_uvarint(mut r)?
+    let half = (n >> 1).to_i64()
+    if n & 1 == 0 { half } else { -half - 1 }
+}
+
+/// How many elements follow. Each takes at least one byte, so a lie can't make us reserve memory.
+priv fn get_count(mut r: std.bytes.Reader) -> u64 fails { ProtocolError } {
+    let n = get_uvarint(mut r)?
+    if n == 0 { return 0 }
+    if n - 1 > r.remaining() { fail .BadLength }
+    n - 1
+}
+
+/// `.None` for null.
+priv fn get_blob(mut r: std.bytes.Reader) -> Option<Vec<u8>> fails { ProtocolError } {
+    let n = get_uvarint(mut r)?
+    if n == 0 { return .None }
+    .Some((r.take(n - 1) ?? { fail .BadLength }).to_vec())
+}
+
+priv fn get_maybe(mut r: std.bytes.Reader) -> Option<str> fails { ProtocolError } {
+    match get_blob(mut r)? { .Some(b) => .Some(std.text.from_utf8_lossy(b)), .None => .None }
+}
+
+priv fn get_text(mut r: std.bytes.Reader) -> str fails { ProtocolError } { get_maybe(mut r)? ?? "" }
+
+priv fn skip_tags(mut r: std.bytes.Reader) fails { ProtocolError } {
+    for _i in 0..get_uvarint(mut r)? {
+        let _ = get_uvarint(mut r)?
+        let n = get_uvarint(mut r)?
+        r.skip(n) ?? { fail .BadLength }
+    }
+}
+
+priv fn skip_i32s(mut r: std.bytes.Reader) fails { ProtocolError } {
+    let n = get_count(mut r)?
+    r.skip(n * 4) ?? { fail .BadLength }
+}
+
+// Writing.
+
+priv fn put_i8(mut out: std.bytes.Bytes, v: i8) { out.push_byte(v.to_u8()) }
+
+priv fn put_i16(mut out: std.bytes.Bytes, v: i16) { out.push_u16_be(v.to_u16()) }
+
+priv fn put_i32(mut out: std.bytes.Bytes, v: i32) { out.push_u32_be(v.to_u32()) }
+
+priv fn put_i64(mut out: std.bytes.Bytes, v: i64) { out.push_u64_be(v.to_u64()) }
+
+priv fn put_uuid(mut out: std.bytes.Bytes, v: Uuid) {
+    out.push_u64_be(v.high)
+    out.push_u64_be(v.low)
+}
+
+priv fn put_uvarint(mut out: std.bytes.Bytes, v: u64) {
+    let left = v
+    while left >= 0x80 {
+        out.push_byte((left & 0x7F).to_u8() | 0x80)
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv fn put_varint(mut out: std.bytes.Bytes, v: i64) {
+    put_uvarint(mut out, if v >= 0 { v.to_u64() << 1 } else { (-(v + 1)).to_u64() << 1 | 1 })
+}
+
+priv fn put_count(mut out: std.bytes.Bytes, n: u64) { put_uvarint(mut out, n + 1) }
+
+priv fn put_blob(mut out: std.bytes.Bytes, v: [u8]) {
+    put_count(mut out, v.len())
+    out.push_bytes(v)
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, v: str) {
+    put_count(mut out, v.len())
+    out.push_str(v)
+}
+
+priv fn put_null(mut out: std.bytes.Bytes) { out.push_byte(0) }
+
+priv fn put_bool(mut out: std.bytes.Bytes, v: bool) { out.push_byte(if v { 1 } else { 0 }) }
+
+/// No tagged fields.
+priv fn put_tags(mut out: std.bytes.Bytes) { out.push_byte(0) }

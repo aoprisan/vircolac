@@ -1,0 +1,377 @@
+/// What a reader remembers, pure: its place in the group, where it is in each partition, and what
+/// has been dealt with. Internal; not `priv` because the client calls it from another file.
+namespace vircolac.kafka
+
+pub struct Intake {
+    topics: Vec<str>
+    grouped: bool
+    start: Start
+    auto_commit: bool
+    /// Messages read ahead for each partition, in bytes.
+    ahead: u64
+    /// The largest answer, and so the most that unpacks into.
+    most: u64
+
+    member: str = ""
+    /// `0` until we are in the group.
+    epoch: i32 = 0
+    /// Which topic an id stands for.
+    names: Map<Uuid, str>
+    ids: Map<str, Uuid>
+    /// What the group wants us to read, by id. Some may not have a name yet.
+    target: Vec<(Uuid, Vec<u32>)> = []
+    /// The target has changed and the group doesn't know yet that we follow it.
+    moved: bool = false
+
+    leaders: Map<Place, PartitionInfo>
+    parts: Map<Place, Reading>
+    /// Partitions with something to read, in turns.
+    ready: std.VecDeque<Place>
+    /// Counts partitions we were given. Commits only make sense for the time we have one.
+    tickets: u64 = 0
+    /// Offsets of partitions we have to hand over, to be committed first.
+    leaving: Map<Place, i64>
+    /// Commits asked for, and those the group has.
+    marks: u64 = 0
+    saved: u64 = 0
+    stale: bool = true
+    /// What the program should know about.
+    trouble: Option<Error> = .None
+}
+
+/// Where to begin in a partition without a committed offset.
+@derive(Copy, Eq, Show)
+pub enum Start {
+    /// With the oldest message there is.
+    Earliest
+    /// With the next one that comes.
+    Latest
+}
+
+pub struct Reading {
+    ticket: u64
+    /// The next offset to fetch. `.None` until we know.
+    position: Option<i64> = .None
+    /// The group may know where to begin.
+    asked: bool
+    busy: bool = false
+    inbox: std.VecDeque<Record>
+    held: u64 = 0
+    /// Where to go on after a restart, by the program and by the group.
+    done: i64 = -1
+    committed: i64 = -1
+}
+
+pub fn Intake.new(topics: Vec<str>, grouped: bool, start: Start, auto_commit: bool, ahead: u64, most: u64) -> Intake {
+    Intake {
+        topics: topics.clone()
+        grouped
+        start
+        auto_commit
+        ahead
+        most
+        names: Map.new()
+        ids: Map.new()
+        leaders: Map.new()
+        parts: Map.new()
+        ready: std.VecDeque.new()
+        leaving: Map.new()
+    }
+}
+
+/// Takes in who leads what.
+pub fn Intake.learn(mut s: Intake, topics: Vec<TopicInfo>) {
+    s.stale = false
+    for t in topics {
+        if !s.topics.contains(t.name) { continue }
+        if t.code != 0 {
+            if passes(t.code) { s.stale = true } else { s.trouble = .Some(.Refused(refusal(t.code, .None))) }
+            continue
+        }
+        // A topic that was deleted and made again has a new id.
+        if s.ids.lookup(t.name) is .Some(old) && old != t.id { let _ = s.names.remove(old) }
+        s.ids.insert(t.name.clone(), t.id)
+        s.names.insert(t.id, t.name.clone())
+        for p in t.partitions {
+            let at = Place { topic: t.name.clone(), partition: p.index }
+            if p.leader < 0 { s.stale = true }
+            s.leaders.insert(at.clone(), p)
+            if !s.grouped && !s.parts.contains(at) { add(mut s, at) }
+        }
+    }
+    if s.grouped { follow(mut s) }
+}
+
+priv fn add(mut s: Intake, at: Place) {
+    s.tickets += 1
+    s.parts.insert(at.clone(), Reading { ticket: s.tickets, asked: !s.grouped, inbox: std.VecDeque.new() })
+}
+
+/// Takes in the group's answer to a heartbeat. An error means that we have to join again, unless
+/// it passes; the client decides that.
+pub fn Intake.beaten(mut s: Intake, b: Beat) {
+    s.member = b.member.clone()
+    s.epoch = b.epoch
+    if b.assigned is .Some(all) {
+        s.target = all.clone()
+        s.moved = true
+        follow(mut s)
+    }
+}
+
+/// Gives up what isn't ours any more and takes what is.
+priv fn follow(mut s: Intake) {
+    let ours: Vec<Place> = []
+    for (id, partitions) in s.target {
+        let .Some(topic) = s.names.lookup(id) else {
+            // The group is ahead of us.
+            s.stale = true
+            continue
+        }
+        for partition in partitions { ours.push(Place { topic: topic.clone(), partition }) }
+    }
+    for at in s.parts.keys() {
+        if ours.contains(at) { continue }
+        if s.parts.remove(at) is .Some(p) && p.done > p.committed { s.leaving.insert(at.clone(), p.done) }
+    }
+    for at in ours { if !s.parts.contains(at) { add(mut s, at) } }
+}
+
+/// What we tell the group that we read. Only once we have let go of everything else, and have
+/// committed that.
+pub fn Intake.owned(s: Intake) -> Vec<(Uuid, Vec<u32>)> {
+    let all: Map<Uuid, Vec<u32>> = Map.new()
+    s.parts.for_each { at, _p => if s.ids.lookup(at.topic) is .Some(id) { all.push_entry(id, at.partition) } }
+    all.entries()
+}
+
+/// The group has thrown us out. Whatever we had is somebody else's.
+pub fn Intake.expelled(mut s: Intake) {
+    s.member = ""
+    s.epoch = 0
+    s.target = []
+    s.moved = false
+    s.parts = Map.new()
+    s.leaving = Map.new()
+    s.ready.clear()
+    // Nothing is left that could be committed.
+    s.saved = s.marks
+}
+
+/// The partitions whose committed offset we need.
+pub fn Intake.lost_places(s: Intake) -> Vec<Place> {
+    let all: Vec<Place> = []
+    s.parts.for_each { at, p => if !p.asked { all.push(at.clone()) } }
+    all
+}
+
+/// Takes in what the group has committed. Returns whether we have to ask again.
+pub fn Intake.found(mut s: Intake, all: Vec<Outcome>) -> bool {
+    let again = false
+    for r in all {
+        if r.code != 0 {
+            again = true
+            continue
+        }
+        let _ = s.parts.modify(r.place) { mut p =>
+            if p.asked { return }
+            p.asked = true
+            if r.offset >= 0 {
+                p.position = .Some(r.offset)
+                p.committed = r.offset
+                p.done = r.offset
+            }
+        }
+    }
+    again
+}
+
+/// The offsets to commit now.
+pub fn Intake.unsaved(s: Intake) -> (Vec<Place>, Vec<i64>) {
+    let places: Vec<Place> = []
+    let offsets: Vec<i64> = []
+    s.leaving.for_each { at, o =>
+        places.push(at.clone())
+        offsets.push(o)
+    }
+    s.parts.for_each { at, p =>
+        if p.done <= p.committed { return }
+        places.push(at.clone())
+        offsets.push(p.done)
+    }
+    (places, offsets)
+}
+
+/// Takes in the answer to a commit of `offsets`. `marks` is from when it was sent. Returns whether
+/// all of it is saved.
+pub fn Intake.kept(mut s: Intake, places: Vec<Place>, offsets: Vec<i64>, all: Vec<Outcome>, marks: u64) -> bool {
+    let well = all.len() >= places.len()
+    for r in all {
+        let .Some(i) = places.find_index({ p => p == r.place }) else { continue }
+        if r.code != 0 && passes(r.code) && r.code != UNKNOWN_TOPIC {
+            well = false
+            continue
+        }
+        // What the group will never take is as good as saved.
+        if r.code != 0 { s.trouble = .Some(.Refused(refusal(r.code, .None))) }
+        let _ = s.leaving.remove(r.place)
+        let _ = s.parts.modify(r.place) { mut p => p.committed = std.num.max(p.committed, offsets[i]) }
+    }
+    if well { s.saved = std.num.max(s.saved, marks) }
+    well
+}
+
+// Reading.
+
+/// The partitions a broker should look up a beginning for, and those it should send messages of.
+pub fn Intake.wants(s: Intake, node: i32) -> (Vec<Want>, Vec<Want>) {
+    let lost: Vec<Want> = []
+    let fetch: Vec<Want> = []
+    s.parts.for_each { at, p =>
+        let .Some(l) = s.leaders.lookup(at) else { return }
+        if l.leader != node || p.busy || !p.asked || p.held >= s.ahead { return }
+        match p.position {
+            .Some(offset) => fetch.push(Want { place: at.clone(), epoch: l.epoch, offset }),
+            .None => lost.push(Want { place: at.clone(), epoch: l.epoch, offset: -1 }),
+        }
+    }
+    (lost, fetch)
+}
+
+/// Marks partitions as asked for, or not any more.
+pub fn Intake.occupy(mut s: Intake, wants: Vec<Want>, busy: bool) {
+    for w in wants { let _ = s.parts.modify(w.place) { mut p => p.busy = busy } }
+}
+
+/// Takes in where partitions begin. Returns whether all went well.
+pub fn Intake.placed(mut s: Intake, all: Vec<Outcome>) -> bool {
+    let well = true
+    for r in all {
+        if r.code != 0 {
+            well = false
+            not_now(mut s, r.code)
+            continue
+        }
+        let _ = s.parts.modify(r.place) { mut p => if p.position is .None { p.position = .Some(std.num.max(r.offset, 0)) } }
+    }
+    well
+}
+
+priv fn not_now(mut s: Intake, code: i16) {
+    s.stale = true
+    if !passes(code) { s.trouble = .Some(.Refused(refusal(code, .None))) }
+}
+
+/// Takes in messages. `wants` is what we asked for. Returns whether all went well.
+pub fn Intake.arrived(mut s: Intake, wants: Vec<Want>, all: Vec<Got>) -> bool {
+    let well = true
+    for g in all {
+        let .Some(i) = wants.find_index({ w => w.place == g.place }) else { continue }
+        let from = wants[i].offset
+        // Meanwhile it may have been taken from us, or even been given to us again.
+        let ours = match s.parts.get_view(g.place) { .Some(p) => p.position == .Some(from), .None => false }
+        if !ours { continue }
+        if g.code == OFFSET_OUT_OF_RANGE {
+            // What we were about to read was deleted.
+            let _ = s.parts.modify(g.place) { mut p => p.position = .None }
+            continue
+        }
+        if g.code != 0 {
+            well = false
+            not_now(mut s, g.code)
+            continue
+        }
+        if (try unpack_into(mut s, g, from)) is .Err(e) {
+            well = false
+            s.trouble = .Some(.Protocol(e))
+        }
+    }
+    well
+}
+
+priv fn unpack_into(mut s: Intake, g: Got, from: i64) fails { ProtocolError } {
+    let batches = decode_batches(g.records)?
+    let .Some(before) = s.parts.get_view(g.place) else { return }
+    let ticket = before.ticket
+    // Producers whose transaction will be taken back. The broker names them again in each answer.
+    let aborting: Vec<i64> = []
+    let aborted = g.aborted.clone()
+    let position = from
+    let fresh: Vec<Record> = []
+    for b in batches {
+        // The broker may start with a batch we have read in part.
+        if b.end <= position { continue }
+        for (producer, first) in aborted { if first < b.end && !aborting.contains(producer) { aborting.push(producer) } }
+        aborted.retain({ a => a.1 >= b.end })
+        if b.control {
+            if is_abort(b) { aborting.retain({ p => p != b.producer }) }
+        } else if !(b.transactional && aborting.contains(b.producer)) {
+            fresh.append_move(decode_records(b, g.place.topic, g.place.partition, position, ticket, s.most)?)
+        }
+        position = b.end
+    }
+    let had = false
+    let _ = s.parts.modify(g.place) { mut p =>
+        had = !p.inbox.is_empty()
+        p.position = .Some(position)
+        for r in fresh {
+            p.held += weight(r)
+            p.inbox.push_back(r.clone())
+        }
+    }
+    if !had && !fresh.is_empty() { s.ready.push_back(g.place.clone()) }
+}
+
+priv fn weight(r: Record) -> u64 {
+    let n: u64 = 100
+    if r.key is .Some(k) { n += k.len() }
+    if r.value is .Some(v) { n += v.len() }
+    n
+}
+
+/// The next message, taking turns between partitions. Also the broker to ask for more, if the
+/// partition has just got room.
+pub fn Intake.take(mut s: Intake) -> Option<(Record, Option<i32>)> {
+    while s.ready.pop_front() is .Some(at) {
+        let got: Option<Record> = .None
+        let more = false
+        let room = false
+        let most = s.ahead
+        let auto = s.auto_commit && s.grouped
+        let marked = false
+        let _ = s.parts.modify(at) { mut p =>
+            if p.inbox.pop_front() is .Some(r) {
+                let full = p.held >= most
+                p.held -= weight(r)
+                room = full && p.held < most
+                if auto && r.offset + 1 > p.done {
+                    p.done = r.offset + 1
+                    marked = true
+                }
+                got = .Some(r)
+            }
+            more = !p.inbox.is_empty()
+        }
+        if marked { s.marks += 1 }
+        if more { s.ready.push_back(at.clone()) }
+        if got is .Some(r) {
+            let ask: Option<i32> = if room { match s.leaders.lookup(at) { .Some(l) => .Some(l.leader), .None => .None } } else { .None }
+            return .Some((r.clone(), ask))
+        }
+    }
+    .None
+}
+
+/// Notes that everything in this partition up to and including this message is dealt with.
+/// `false` if the partition is somebody else's by now.
+pub fn Intake.commit(mut s: Intake, r: Record) -> bool {
+    if !s.grouped { return false }
+    let ours = false
+    let _ = s.parts.modify(Place { topic: r.topic.clone(), partition: r.partition }) { mut p =>
+        if p.ticket != r.ticket { return }
+        ours = true
+        p.done = std.num.max(p.done, r.offset + 1)
+    }
+    if ours { s.marks += 1 }
+    ours
+}

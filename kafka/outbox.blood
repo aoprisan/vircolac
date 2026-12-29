@@ -1,0 +1,341 @@
+/// Messages on their way out, pure. Internal; not `priv` because the client calls it from another
+/// file.
+///
+/// Each partition has at most one batch on its way. A batch without an answer goes out again with
+/// the same number, so the broker can tell that it has it already: nothing is lost, doubled or
+/// overtaken.
+namespace vircolac.kafka
+
+pub struct Outbox {
+    max_batch: u64
+    compression: Compression
+    /// Our name at the brokers. `.None` until we have one.
+    producer: Option<(i64, i16)> = .None
+    /// The brokers have lost track of us. Once no batch is in doubt, we need a new name.
+    renewing: bool = false
+
+    topics: Map<str, TopicLane>
+    lanes: Map<Place, Lane>
+    /// Numbers of messages without a final answer, and their sizes.
+    open: Map<u64, u64>
+    last: u64 = 0
+    /// The oldest message without a final answer, or `last + 1`.
+    low: u64 = 1
+    /// Bytes held.
+    stored: u64 = 0
+    /// Something needs a fresh look at who leads what.
+    stale: bool = false
+    /// Final answers the client has to pass on.
+    events: Vec<Sent> = []
+}
+
+pub struct TopicLane {
+    /// `0` until we know it.
+    partitions: u64 = 0
+    /// Waiting for the number of partitions.
+    waiting: Vec<Queued> = []
+    /// How often in a row the brokers didn't know this topic.
+    strikes: u64 = 0
+    /// Where messages without a key go for now, and how many bytes went there.
+    current: u64 = 0
+    filled: u64 = 0
+}
+
+pub struct Lane {
+    leader: i32
+    queue: std.VecDeque<Queued>
+    /// The batch that is, or was, on its way.
+    batch: Option<Sending> = .None
+    /// The number of the next message, as the broker counts.
+    sequence: i32 = 0
+    /// Something up to this message was refused. Until then they go one at a time.
+    suspect: u64 = 0
+}
+
+pub struct Queued { number: u64, size: u64, message: Message }
+
+pub struct Sending {
+    messages: Vec<Queued>
+    raw: Vec<u8>
+    /// A request with it has no answer yet.
+    busy: bool = true
+    /// The broker may have it, for all we know.
+    doubtful: bool = true
+}
+
+/// The final answer to a message: where it is, or why it isn't.
+@derive(Eq, Show)
+pub struct Sent { number: u64, result: Result<Position, Error> }
+
+/// Where the broker put a message. `offset` is -1 if it only knows that it has it.
+@derive(Copy, Eq, Show)
+pub struct Position { pub partition: u32, pub offset: i64 }
+
+/// About ten seconds of asking. Until then, the topic may just be too new.
+const STRIKES: u64 = 20
+
+/// Messages without a key change the partition after this many bytes.
+const STICKY: u64 = 16_384
+
+pub fn Outbox.new(max_batch: u64, compression: Compression) -> Outbox {
+    Outbox { max_batch, compression, topics: Map.new(), lanes: Map.new(), open: Map.new() }
+}
+
+/// Takes in a message and returns its number.
+pub fn Outbox.publish(mut o: Outbox, move message: Message) -> u64 {
+    o.last += 1
+    let size = size_of(message)
+    o.open.insert(o.last, size)
+    o.stored += size
+    let topic = message.topic.clone()
+    if !o.topics.contains(topic) {
+        o.topics.insert(topic.clone(), TopicLane {})
+        o.stale = true
+    }
+    let q = Queued { number: o.last, size, message }
+    let known = match o.topics.get_view(topic) { .Some(t) => t.partitions > 0, .None => false }
+    if known { place(mut o, topic, q) } else { let _ = o.topics.modify(topic) { mut t => t.waiting.push(q.clone()) } }
+    o.last
+}
+
+/// Puts a message in line for a partition.
+priv fn place(mut o: Outbox, topic: str, q: Queued) {
+    let to: Option<u32> = .None
+    let _ = o.topics.modify(topic) { mut t =>
+        if q.message.partition is .Some(p) {
+            if p.to_u64() < t.partitions { to = .Some(p) }
+        } else if q.message.key is .Some(k) {
+            to = .Some(partition_of(k, t.partitions))
+        } else {
+            if t.filled >= STICKY {
+                t.current += 1
+                t.filled = 0
+            }
+            t.filled += q.size
+            to = .Some((t.current % t.partitions).to_u32())
+        }
+    }
+    let queued = false
+    if to is .Some(partition) {
+        queued = o.lanes.modify(Place { topic: topic.clone(), partition }) { mut l => l.queue.push_back(q.clone()) }
+    }
+    if !queued { finish(mut o, q.number, .Err(.Invalid(.Partition))) }
+}
+
+priv fn finish(mut o: Outbox, number: u64, result: Result<Position, Error>) {
+    let .Some(size) = o.open.remove(number) else { return }
+    o.stored -= size
+    while o.low <= o.last && !o.open.contains(o.low) { o.low += 1 }
+    o.events.push(Sent { number, result: result.clone() })
+}
+
+/// Whether everything up to this number has had its final answer.
+pub fn Outbox.settled(o: Outbox, number: u64) -> bool { o.low > number }
+
+/// The topics we need to know about.
+pub fn Outbox.wanted(o: Outbox) -> Vec<str> { o.topics.keys() }
+
+/// Takes in who leads what.
+pub fn Outbox.learn(mut o: Outbox, topics: Vec<TopicInfo>) {
+    o.stale = false
+    for t in topics {
+        if !o.topics.contains(t.name) { continue }
+        if t.code != 0 {
+            let strikes: u64 = 0
+            let _ = o.topics.modify(t.name) { mut x =>
+                x.strikes += 1
+                strikes = x.strikes
+            }
+            // There's no hope, or not any more.
+            if !passes(t.code) || (t.code == UNKNOWN_TOPIC && strikes >= STRIKES) { give_up(mut o, t.name, t.code) } else { o.stale = true }
+            continue
+        }
+        let count = t.partitions.len()
+        for p in t.partitions {
+            // Partitions are numbered without gaps.
+            if p.index.to_u64() >= count { continue }
+            let at = Place { topic: t.name.clone(), partition: p.index }
+            let known = o.lanes.modify(at) { mut l => l.leader = p.leader }
+            if !known {
+                o.lanes.insert(at, Lane { leader: p.leader, queue: std.VecDeque.new() })
+            }
+        }
+        let waiting: Vec<Queued> = []
+        let _ = o.topics.modify(t.name) { mut x =>
+            x.strikes = 0
+            x.partitions = std.num.max(x.partitions, count)
+            if count > 0 { waiting = std.mem.replace(mut x.waiting, []) }
+        }
+        for q in waiting { place(mut o, t.name, q) }
+        for p in t.partitions { if p.leader < 0 && has_work(o, Place { topic: t.name.clone(), partition: p.index }) { o.stale = true } }
+    }
+}
+
+priv fn has_work(o: Outbox, at: Place) -> bool {
+    match o.lanes.get_view(at) { .Some(l) => !(l.batch is .None) || !l.queue.is_empty(), .None => false }
+}
+
+/// Fails everything for a topic and forgets it, so that a later message asks anew.
+priv fn give_up(mut o: Outbox, topic: str, code: i16) {
+    let gone: Vec<u64> = []
+    if o.topics.remove(topic) is .Some(t) { for q in t.waiting { gone.push(q.number) } }
+    o.lanes.for_each { at, l =>
+        if at.topic != topic { return }
+        if l.batch is .Some(b) { for q in b.messages { gone.push(q.number) } }
+        for i in 0..l.queue.len() { if l.queue.get(i) is .Some(q) { gone.push(q.number) } }
+    }
+    o.lanes.retain({ at, _l => at.topic != topic })
+    for n in gone { finish(mut o, n, .Err(.Refused(refusal(code, .None)))) }
+}
+
+/// Whether we should ask for a name now.
+pub fn Outbox.nameless(o: Outbox) -> bool {
+    if o.producer is .None { return !o.open.is_empty() }
+    if !o.renewing { return false }
+    let doubt = false
+    o.lanes.for_each { _at, l => if l.batch is .Some(b) && b.doubtful { doubt = true } }
+    !doubt
+}
+
+/// Our new name. All counting starts over.
+pub fn Outbox.name(mut o: Outbox, producer: i64, epoch: i16) {
+    o.producer = .Some((producer, epoch))
+    o.renewing = false
+    o.lanes.for_each_mut { _at, mut l =>
+        l.sequence = 0
+        // The broker doesn't have this one, or we would have waited.
+        if std.mem.replace(mut l.batch, .None) is .Some(b) {
+            for i in 0..b.messages.len() { l.queue.push_front(b.messages[b.messages.len() - 1 - i].clone()) }
+        }
+    }
+}
+
+/// What may go to a broker now: the partitions, and a batch for each.
+pub fn Outbox.collect(mut o: Outbox, node: i32, now: i64) -> (Vec<Place>, Vec<Vec<u8>>) {
+    let places: Vec<Place> = []
+    let batches: Vec<Vec<u8>> = []
+    let .Some((producer, epoch)) = o.producer else { return (places, batches) }
+    let (most, how, renewing) = (o.max_batch, o.compression, o.renewing)
+    let total: u64 = 0
+    o.lanes.for_each_mut { at, mut l =>
+        if l.leader != node || total >= MAX_REQUEST { return }
+        if l.batch is .Some(b) {
+            if b.busy || (renewing && !b.doubtful) { return }
+            batches.push(b.raw.clone())
+            total += b.raw.len()
+            again(mut l)
+        } else {
+            if renewing || l.queue.is_empty() { return }
+            let messages: Vec<Queued> = []
+            let size = BATCH_HEAD
+            while l.queue.front() is .Some(q) {
+                if !messages.is_empty() && (size + q.size > most || q.number <= l.suspect) { break }
+                size += q.size
+                let alone = q.number <= l.suspect
+                if l.queue.pop_front() is .Some(x) { messages.push(x) }
+                if alone { break }
+            }
+            let plain: Vec<Message> = []
+            for q in messages { plain.push(q.message.clone()) }
+            let raw = encode_batch(plain, Origin { producer, epoch, sequence: l.sequence }, how, now)
+            total += raw.len()
+            batches.push(raw.clone())
+            l.batch = .Some(Sending { messages, raw })
+        }
+        places.push(at.clone())
+    }
+    (places, batches)
+}
+
+/// Bytes in a request, about. Brokers take up to 100 MiB, but nobody else could use the connection.
+const MAX_REQUEST: u64 = 4_194_304
+
+priv fn again(mut l: Lane) {
+    if std.mem.replace(mut l.batch, .None) is .Some(b) {
+        l.batch = .Some(Sending { messages: b.messages.clone(), raw: b.raw.clone() })
+    }
+}
+
+/// The request with these is gone, and nobody knows how far it got.
+pub fn Outbox.lose(mut o: Outbox, places: Vec<Place>) {
+    o.stale = true
+    for at in places { let _ = o.lanes.modify(at) { mut l => rest(mut l, true) } }
+}
+
+/// Makes the batch wait for its next chance.
+priv fn rest(mut l: Lane, doubtful: bool) {
+    if std.mem.replace(mut l.batch, .None) is .Some(b) {
+        l.batch = .Some(Sending { messages: b.messages.clone(), raw: b.raw.clone(), busy: false, doubtful })
+    }
+}
+
+/// Takes in the broker's answer. Returns whether all went well; if not, wait a little.
+pub fn Outbox.answered(mut o: Outbox, places: Vec<Place>, all: Vec<Outcome>) -> bool {
+    let well = true
+    let left = places.clone()
+    for r in all {
+        let .Some(i) = left.find_index({ p => p == r.place }) else { continue }
+        let _ = try left.remove(i)
+        if !one_answer(mut o, r) { well = false }
+    }
+    // An answer that leaves something out is as good as none.
+    if !left.is_empty() {
+        o.lose(left)
+        well = false
+    }
+    well
+}
+
+priv fn one_answer(mut o: Outbox, r: Outcome) -> bool {
+    let .Some(l) = o.lanes.get_view(r.place) else { return true }
+    let .Some(b) = l.batch else { return true }
+    if r.code == 0 || r.code == DUPLICATE {
+        let numbers: Vec<u64> = []
+        for q in b.messages { numbers.push(q.number) }
+        let _ = o.lanes.modify(r.place) { mut x =>
+            x.batch = .None
+            // It wraps around like the brokers' own count.
+            x.sequence = ((x.sequence.to_i64() + numbers.len().to_i64()) & 0x7FFF_FFFF).to_i32()
+        }
+        for i in 0..numbers.len() {
+            let offset = if r.code == 0 && r.offset >= 0 { r.offset + i.to_i64() } else { -1 }
+            finish(mut o, numbers[i], .Ok(Position { partition: r.place.partition, offset }))
+        }
+        return true
+    }
+    if passes(r.code) {
+        o.stale = true
+        let unsure = r.code == TIMED_OUT || r.code == APPEND_UNSURE
+        let _ = o.lanes.modify(r.place) { mut x => rest(mut x, unsure) }
+        return false
+    }
+    if r.code == OUT_OF_ORDER || r.code == UNKNOWN_PRODUCER || r.code == BAD_PRODUCER_EPOCH {
+        o.renewing = true
+        let _ = o.lanes.modify(r.place) { mut x => rest(mut x, false) }
+        return false
+    }
+    // Refused for good. The broker didn't count it, so the next batch gets the same number.
+    if b.messages.len() == 1 {
+        let number = b.messages[0].number
+        let _ = o.lanes.modify(r.place) { mut x => x.batch = .None }
+        finish(mut o, number, .Err(.Refused(refusal(r.code, r.text.clone()))))
+        return true
+    }
+    let _ = o.lanes.modify(r.place) { mut x =>
+        if std.mem.replace(mut x.batch, .None) is .Some(y) {
+            x.suspect = y.messages[y.messages.len() - 1].number
+            for i in 0..y.messages.len() { x.queue.push_front(y.messages[y.messages.len() - 1 - i].clone()) }
+        }
+    }
+    true
+}
+
+/// The brokers that have something to do.
+pub fn Outbox.busy_nodes(o: Outbox) -> Vec<i32> {
+    let all: Vec<i32> = []
+    o.lanes.for_each { _at, l =>
+        let ready = match l.batch { .Some(b) => !b.busy, .None => !l.queue.is_empty() }
+        if ready && !all.contains(l.leader) { all.push(l.leader) }
+    }
+    all
+}

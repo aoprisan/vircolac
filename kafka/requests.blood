@@ -1,0 +1,558 @@
+/// The bodies of requests, and what comes back.
+namespace vircolac.kafka
+
+/// One partition of one topic.
+@derive(Eq, Hash, Show)
+pub struct Place { pub topic: str, pub partition: u32 }
+
+@derive(Eq, Show)
+priv struct Node { id: i32, host: str, port: i32 }
+
+@derive(Eq, Show)
+priv struct TopicInfo { name: str, id: Uuid, code: i16, partitions: Vec<PartitionInfo> }
+
+@derive(Copy, Eq, Show)
+priv struct PartitionInfo { index: u32, leader: i32, epoch: i32 }
+
+@derive(Eq, Show)
+priv struct Layout { nodes: Vec<Node>, topics: Vec<TopicInfo> }
+
+/// What became of one partition's part of a request.
+@derive(Eq, Show)
+priv struct Outcome { place: Place, code: i16, offset: i64, text: Option<str> }
+
+@derive(Eq, Show)
+priv struct Want { place: Place, epoch: i32, offset: i64 }
+
+priv struct Got {
+    place: Place
+    code: i16
+    /// Producer and first offset of transactions that were taken back.
+    aborted: Vec<(i64, i64)>
+    records: Vec<u8>
+}
+
+/// What the group's coordinator tells its member.
+@derive(Eq, Show)
+priv struct Beat {
+    code: i16
+    text: Option<str>
+    member: str
+    epoch: i32
+    interval_ms: i32
+    /// `.None` means that nothing has changed.
+    assigned: Option<Vec<(Uuid, Vec<u32>)>>
+}
+
+/// Kafka wants the partitions of one topic together: the topics, each with positions in `places`.
+priv fn by_topic(places: Vec<Place>) -> Vec<(str, Vec<u64>)> {
+    let at: Map<str, Vec<u64>> = Map.new()
+    for i in 0..places.len() { at.push_entry(places[i].topic.clone(), i) }
+    at.entries()
+}
+
+priv fn get_partition(mut r: std.bytes.Reader) -> u32 fails { ProtocolError } {
+    let n = get_i32(mut r)?
+    if n < 0 { fail .BadLength }
+    n.to_u32()
+}
+
+priv fn done(r: std.bytes.Reader) fails { ProtocolError } { if !r.is_empty() { fail .BadLength } }
+
+// Who is where.
+
+priv fn metadata(topics: Vec<str>, create: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_count(mut out, topics.len())
+    for t in topics {
+        put_uuid(mut out, Uuid { high: 0, low: 0 })
+        put_text(mut out, t)
+        put_tags(mut out)
+    }
+    put_bool(mut out, create)
+    put_bool(mut out, false)
+    put_tags(mut out)
+    out
+}
+
+priv fn layout_of(raw: [u8]) -> Layout fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let nodes: Vec<Node> = []
+    for _i in 0..get_count(mut r)? {
+        let id = get_i32(mut r)?
+        let host = get_text(mut r)?
+        nodes.push(Node { id, host, port: get_i32(mut r)? })
+        let _ = get_maybe(mut r)?
+        skip_tags(mut r)?
+    }
+    let _ = get_maybe(mut r)?
+    let _ = get_i32(mut r)?
+    let topics: Vec<TopicInfo> = []
+    for _i in 0..get_count(mut r)? {
+        let code = get_i16(mut r)?
+        let name = get_text(mut r)?
+        let id = get_uuid(mut r)?
+        let _ = get_i8(mut r)?
+        let partitions: Vec<PartitionInfo> = []
+        for _j in 0..get_count(mut r)? {
+            let _ = get_i16(mut r)?
+            let index = get_partition(mut r)?
+            let leader = get_i32(mut r)?
+            partitions.push(PartitionInfo { index, leader, epoch: get_i32(mut r)? })
+            for _k in 0u64..3 { skip_i32s(mut r)? }
+            skip_tags(mut r)?
+        }
+        let _ = get_i32(mut r)?
+        skip_tags(mut r)?
+        topics.push(TopicInfo { name, id, code, partitions })
+    }
+    skip_tags(mut r)?
+    done(r)?
+    Layout { nodes, topics }
+}
+
+/// The lowest and highest version of each request the broker knows.
+priv fn ranges_of(raw: [u8]) -> Map<i16, (i16, i16)> fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    if get_i16(mut r)? != 0 { fail .BadAnswer }
+    let n = get_i32(mut r)?
+    if n < 0 || n.to_u64() > r.remaining() { fail .BadLength }
+    let all: Map<i16, (i16, i16)> = Map.new()
+    for _i in 0..n.to_u64() {
+        let key = get_i16(mut r)?
+        let low = get_i16(mut r)?
+        all.insert(key, (low, get_i16(mut r)?))
+    }
+    all
+}
+
+// Producing.
+
+priv fn init_producer() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_null(mut out)
+    put_i32(mut out, 0)
+    put_i64(mut out, -1)
+    put_i16(mut out, -1)
+    put_tags(mut out)
+    out
+}
+
+/// An error code, the producer's id and its epoch.
+priv fn producer_of(raw: [u8]) -> (i16, i64, i16) fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let code = get_i16(mut r)?
+    let id = get_i64(mut r)?
+    let epoch = get_i16(mut r)?
+    skip_tags(mut r)?
+    done(r)?
+    (code, id, epoch)
+}
+
+/// Waits for all replicas in sync.
+priv fn produce(places: Vec<Place>, batches: Vec<Vec<u8>>, timeout_ms: i32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_null(mut out)
+    put_i16(mut out, -1)
+    put_i32(mut out, timeout_ms)
+    let topics = by_topic(places)
+    put_count(mut out, topics.len())
+    for (topic, at) in topics {
+        put_text(mut out, topic)
+        put_count(mut out, at.len())
+        for i in at {
+            put_i32(mut out, places[i].partition.to_i32())
+            put_blob(mut out, batches[i])
+            put_tags(mut out)
+        }
+        put_tags(mut out)
+    }
+    put_tags(mut out)
+    out
+}
+
+priv fn produced(raw: [u8]) -> Vec<Outcome> fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let all: Vec<Outcome> = []
+    for _i in 0..get_count(mut r)? {
+        let topic = get_text(mut r)?
+        for _j in 0..get_count(mut r)? {
+            let partition = get_partition(mut r)?
+            let code = get_i16(mut r)?
+            let offset = get_i64(mut r)?
+            let _ = get_i64(mut r)?
+            let _ = get_i64(mut r)?
+            let detail: Option<str> = .None
+            for _k in 0..get_count(mut r)? {
+                let _ = get_i32(mut r)?
+                let text = get_maybe(mut r)?
+                if detail is .None { detail = text }
+                skip_tags(mut r)?
+            }
+            let text = get_maybe(mut r)?
+            skip_tags(mut r)?
+            all.push(Outcome { place: Place { topic: topic.clone(), partition }, code, offset, text: if text is .None { detail } else { text } })
+        }
+        skip_tags(mut r)?
+    }
+    let _ = get_i32(mut r)?
+    skip_tags(mut r)?
+    done(r)?
+    all
+}
+
+// Reading.
+
+/// `read_committed` in both: messages of a transaction count once it has succeeded.
+const COMMITTED_ONLY: i8 = 1
+
+priv fn fetch(wants: Vec<Want>, wait_ms: i32, most: i32, most_each: i32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_i32(mut out, -1)
+    put_i32(mut out, wait_ms)
+    put_i32(mut out, 1)
+    put_i32(mut out, most)
+    put_i8(mut out, COMMITTED_ONLY)
+    // No session: every request names all its partitions.
+    put_i32(mut out, 0)
+    put_i32(mut out, -1)
+    let places: Vec<Place> = []
+    for w in wants { places.push(w.place.clone()) }
+    let topics = by_topic(places)
+    put_count(mut out, topics.len())
+    for (topic, at) in topics {
+        put_text(mut out, topic)
+        put_count(mut out, at.len())
+        for i in at {
+            put_i32(mut out, wants[i].place.partition.to_i32())
+            put_i32(mut out, wants[i].epoch)
+            put_i64(mut out, wants[i].offset)
+            put_i32(mut out, -1)
+            put_i64(mut out, -1)
+            put_i32(mut out, most_each)
+            put_tags(mut out)
+        }
+        put_tags(mut out)
+    }
+    put_count(mut out, 0)
+    put_text(mut out, "")
+    put_tags(mut out)
+    out
+}
+
+priv fn fetched(raw: [u8]) -> (i16, Vec<Got>) fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let whole = get_i16(mut r)?
+    let _ = get_i32(mut r)?
+    let all: Vec<Got> = []
+    for _i in 0..get_count(mut r)? {
+        let topic = get_text(mut r)?
+        for _j in 0..get_count(mut r)? {
+            let partition = get_partition(mut r)?
+            let code = get_i16(mut r)?
+            for _k in 0u64..3 { let _ = get_i64(mut r)? }
+            let aborted: Vec<(i64, i64)> = []
+            for _k in 0..get_count(mut r)? {
+                let producer = get_i64(mut r)?
+                aborted.push((producer, get_i64(mut r)?))
+                skip_tags(mut r)?
+            }
+            let _ = get_i32(mut r)?
+            let records = get_blob(mut r)? ?? []
+            skip_tags(mut r)?
+            all.push(Got { place: Place { topic: topic.clone(), partition }, code, aborted, records })
+        }
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    done(r)?
+    (whole, all)
+}
+
+/// Looks up offsets by time: -2 is the earliest there is, -1 the end.
+priv fn list_offsets(wants: Vec<Want>, time: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_i32(mut out, -1)
+    put_i8(mut out, COMMITTED_ONLY)
+    let places: Vec<Place> = []
+    for w in wants { places.push(w.place.clone()) }
+    let topics = by_topic(places)
+    put_count(mut out, topics.len())
+    for (topic, at) in topics {
+        put_text(mut out, topic)
+        put_count(mut out, at.len())
+        for i in at {
+            put_i32(mut out, wants[i].place.partition.to_i32())
+            put_i32(mut out, wants[i].epoch)
+            put_i64(mut out, time)
+            put_tags(mut out)
+        }
+        put_tags(mut out)
+    }
+    put_tags(mut out)
+    out
+}
+
+priv fn offsets_listed(raw: [u8]) -> Vec<Outcome> fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let all: Vec<Outcome> = []
+    for _i in 0..get_count(mut r)? {
+        let topic = get_text(mut r)?
+        for _j in 0..get_count(mut r)? {
+            let partition = get_partition(mut r)?
+            let code = get_i16(mut r)?
+            let _ = get_i64(mut r)?
+            let offset = get_i64(mut r)?
+            let _ = get_i32(mut r)?
+            skip_tags(mut r)?
+            all.push(Outcome { place: Place { topic: topic.clone(), partition }, code, offset, text: .None })
+        }
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    done(r)?
+    all
+}
+
+// Groups.
+
+priv fn find_coordinator(group: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, group)
+    put_i8(mut out, 0)
+    put_tags(mut out)
+    out
+}
+
+priv fn coordinator_of(raw: [u8]) -> (Refusal, Node) fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let code = get_i16(mut r)?
+    let text = get_maybe(mut r)?
+    let id = get_i32(mut r)?
+    let host = get_text(mut r)?
+    let port = get_i32(mut r)?
+    skip_tags(mut r)?
+    done(r)?
+    (refusal(code, text), Node { id, host, port })
+}
+
+/// `epoch` 0 joins, and -1 leaves. Topics and the time limit are only told when joining.
+priv fn group_heartbeat(group: str, member: str, epoch: i32, limit_ms: i32, topics: Vec<str>, owned: Option<Vec<(Uuid, Vec<u32>)>>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, group)
+    put_text(mut out, member)
+    put_i32(mut out, epoch)
+    put_null(mut out)
+    put_null(mut out)
+    if epoch == 0 {
+        put_i32(mut out, limit_ms)
+        put_count(mut out, topics.len())
+        for t in topics { put_text(mut out, t) }
+    } else {
+        put_i32(mut out, -1)
+        put_null(mut out)
+    }
+    put_null(mut out)
+    match owned {
+        .Some(all) => {
+            put_count(mut out, all.len())
+            for (id, partitions) in all {
+                put_uuid(mut out, id)
+                put_count(mut out, partitions.len())
+                for p in partitions { put_i32(mut out, p.to_i32()) }
+                put_tags(mut out)
+            }
+        }
+        .None => put_null(mut out),
+    }
+    put_tags(mut out)
+    out
+}
+
+priv fn beat_of(raw: [u8]) -> Beat fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let code = get_i16(mut r)?
+    let text = get_maybe(mut r)?
+    let member = get_text(mut r)?
+    let epoch = get_i32(mut r)?
+    let interval_ms = get_i32(mut r)?
+    let assigned: Option<Vec<(Uuid, Vec<u32>)>> = .None
+    // A structure that can be missing starts with -1 or 1.
+    if get_i8(mut r)? >= 0 {
+        let all: Vec<(Uuid, Vec<u32>)> = []
+        for _i in 0..get_count(mut r)? {
+            let id = get_uuid(mut r)?
+            let partitions: Vec<u32> = []
+            for _j in 0..get_count(mut r)? { partitions.push(get_partition(mut r)?) }
+            skip_tags(mut r)?
+            all.push((id, partitions))
+        }
+        skip_tags(mut r)?
+        assigned = .Some(all)
+    }
+    skip_tags(mut r)?
+    done(r)?
+    Beat { code, text, member, epoch, interval_ms, assigned }
+}
+
+/// Each offset is that of the next message to read.
+priv fn offset_commit(group: str, member: str, epoch: i32, places: Vec<Place>, offsets: Vec<i64>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, group)
+    put_i32(mut out, epoch)
+    put_text(mut out, member)
+    put_null(mut out)
+    let topics = by_topic(places)
+    put_count(mut out, topics.len())
+    for (topic, at) in topics {
+        put_text(mut out, topic)
+        put_count(mut out, at.len())
+        for i in at {
+            put_i32(mut out, places[i].partition.to_i32())
+            put_i64(mut out, offsets[i])
+            put_i32(mut out, -1)
+            put_null(mut out)
+            put_tags(mut out)
+        }
+        put_tags(mut out)
+    }
+    put_tags(mut out)
+    out
+}
+
+priv fn committed(raw: [u8]) -> Vec<Outcome> fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let all: Vec<Outcome> = []
+    for _i in 0..get_count(mut r)? {
+        let topic = get_text(mut r)?
+        for _j in 0..get_count(mut r)? {
+            let partition = get_partition(mut r)?
+            let code = get_i16(mut r)?
+            skip_tags(mut r)?
+            all.push(Outcome { place: Place { topic: topic.clone(), partition }, code, offset: -1, text: .None })
+        }
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    done(r)?
+    all
+}
+
+priv fn offset_fetch(group: str, member: str, epoch: i32, places: Vec<Place>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_count(mut out, 1)
+    put_text(mut out, group)
+    put_text(mut out, member)
+    put_i32(mut out, epoch)
+    let topics = by_topic(places)
+    put_count(mut out, topics.len())
+    for (topic, at) in topics {
+        put_text(mut out, topic)
+        put_count(mut out, at.len())
+        for i in at { put_i32(mut out, places[i].partition.to_i32()) }
+        put_tags(mut out)
+    }
+    put_tags(mut out)
+    // Offsets that a transaction may still change aren't final.
+    put_bool(mut out, true)
+    put_tags(mut out)
+    out
+}
+
+/// The group's error code, and an offset for each partition: -1 if it has none.
+priv fn offsets_fetched(raw: [u8]) -> (i16, Vec<Outcome>) fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    if get_count(mut r)? != 1 { fail .BadAnswer }
+    let _ = get_text(mut r)?
+    let all: Vec<Outcome> = []
+    for _i in 0..get_count(mut r)? {
+        let topic = get_text(mut r)?
+        for _j in 0..get_count(mut r)? {
+            let partition = get_partition(mut r)?
+            let offset = get_i64(mut r)?
+            let _ = get_i32(mut r)?
+            let _ = get_maybe(mut r)?
+            let code = get_i16(mut r)?
+            skip_tags(mut r)?
+            all.push(Outcome { place: Place { topic: topic.clone(), partition }, code, offset, text: .None })
+        }
+        skip_tags(mut r)?
+    }
+    let code = get_i16(mut r)?
+    skip_tags(mut r)?
+    skip_tags(mut r)?
+    done(r)?
+    (code, all)
+}
+
+// Topics.
+
+/// What a new topic looks like.
+@derive(Eq, Show)
+pub struct Topic {
+    pub name: str
+    /// `.None` leaves it to the broker.
+    pub partitions: Option<u32> = .None
+    /// Copies of each partition. `.None` leaves it to the broker.
+    pub replicas: Option<u16> = .None
+    /// Kafka's names and values, such as `("cleanup.policy", "compact")`.
+    pub settings: Vec<(str, str)> = []
+}
+
+priv fn create_topic(t: Topic, timeout_ms: i32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_count(mut out, 1)
+    put_text(mut out, t.name)
+    put_i32(mut out, match t.partitions { .Some(n) => std.num.min(n, 0x7FFF_FFFF).to_i32(), .None => -1 })
+    put_i16(mut out, match t.replicas { .Some(n) => std.num.min(n, 0x7FFF).to_i16(), .None => -1 })
+    put_count(mut out, 0)
+    put_count(mut out, t.settings.len())
+    for (name, value) in t.settings {
+        put_text(mut out, name)
+        put_text(mut out, value)
+        put_tags(mut out)
+    }
+    put_tags(mut out)
+    put_i32(mut out, timeout_ms)
+    put_bool(mut out, false)
+    put_tags(mut out)
+    out
+}
+
+priv fn delete_topic(name: str, timeout_ms: i32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_count(mut out, 1)
+    put_text(mut out, name)
+    put_i32(mut out, timeout_ms)
+    put_tags(mut out)
+    out
+}
+
+/// What became of the one topic in a request to create or delete it.
+priv fn topic_verdict(raw: [u8]) -> Refusal fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    if get_count(mut r)? != 1 { fail .BadAnswer }
+    let _ = get_text(mut r)?
+    let code = get_i16(mut r)?
+    // The rest doesn't matter.
+    refusal(code, get_maybe(mut r)?)
+}
+
+priv fn is_topic(name: str) -> bool {
+    if name.is_empty() || name.len() > 249 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let fine = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '_' || b == '-'
+        if !fine { return false }
+    }
+    true
+}

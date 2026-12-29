@@ -1,0 +1,978 @@
+namespace vircolac.kafka
+
+pub struct Options {
+    /// Used unless the URL has credentials of its own. Without a user there is no login.
+    pub user: str = ""
+    pub password: str = ""
+    pub login: Login = .Plain
+    /// What to read with `next`, if anything.
+    pub read: Option<Read> = .None
+    pub compression: Compression = .None
+    /// For the TCP connection and, again, for the handshake.
+    pub connect_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// A broker that takes longer to answer is given up.
+    pub request_timeout: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+    /// How long closing waits for the group to take the last commits.
+    pub close_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+    /// `publish` waits once this many bytes are queued or unanswered.
+    pub max_pending: u64 = 33_554_432
+    /// Messages sent together to one partition, in bytes. Brokers refuse more than a mebibyte
+    /// unless they are told otherwise. A larger message goes alone.
+    pub max_batch: u64 = 524_288
+    /// The largest answer to accept, and the most that a batch may unpack to.
+    pub max_response: u64 = 134_217_728
+    /// How to come back when no broker answers. Set `attempts: 0` to stop instead.
+    pub reconnect: vircolac.Reconnect = vircolac.Reconnect {}
+}
+
+/// What a client reads.
+pub struct Read {
+    pub topics: Vec<str>
+    /// Clients with the same group share the partitions, and the group remembers how far they got.
+    /// Without one, this client reads all partitions and nobody remembers.
+    pub group: Option<str> = .None
+    /// Where to begin if the group doesn't know.
+    pub start: Start = .Earliest
+    /// Commit each message as soon as it is read. If the program dies while it handles one, that
+    /// one is gone.
+    pub auto_commit: bool = false
+    /// Commits are sent together, this often.
+    pub commit_every: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+    /// Bytes to read ahead for each partition.
+    pub ahead: u64 = 1_048_576
+}
+
+/// A connection to a cluster, shared by the caller and the tasks that `run` starts.
+///
+/// It talks to every broker it needs, notices when partitions move, and connects again when a
+/// broker goes away. Messages without an answer are sent again, and the brokers drop those they
+/// have already: as long as the client lives, each one arrives once and in order.
+///
+/// Every method takes the client by reference, so several tasks can share it.
+pub struct Client {
+    priv options: Options
+    priv servers: std.sync.Mutex<vircolac.Servers>
+    /// Tells this client's random choices from those of others.
+    priv seed: u64
+    /// What `open` found out, until `run` takes the connection.
+    priv first: std.sync.Mutex<Option<Connection>>
+    priv state: std.sync.Mutex<State>
+    /// Rings when the task that looks after the cluster has something to do.
+    priv look: std.sync.Channel<()>
+    /// Rings when there may be a broker nobody works for.
+    priv hire: std.sync.Channel<()>
+    /// Rings when there is something for the group.
+    priv nudge: std.sync.Channel<()>
+    /// Rings when `next` may find something.
+    priv fresh: std.sync.Channel<()>
+    /// Rings when a waiting publisher may find room again.
+    priv room: std.sync.Channel<()>
+    priv finished: std.sync.WaitFlag
+}
+
+pub enum Status {
+    Connected
+    /// No broker answers. Messages are queued until one does.
+    Reconnecting { why: Error }
+    /// It won't come back.
+    Stopped { why: Error }
+}
+
+priv linear struct State {
+    out: Outbox
+    in: Intake
+    nodes: Map<i32, vircolac.Endpoint>
+    /// Requests that any broker can answer.
+    asks: std.VecDeque<Ask>
+    down: Option<Error>
+    stopped: Option<Error>
+    reconnects: u64
+    refused: u64
+    last_error: Option<Error>
+    waiting: u64
+    counter: u64
+    confirms: Vec<Waiter<Result<Position, Error>>>
+    flushes: Vec<Waiter<()>>
+    /// Who waits until the group has a commit.
+    saves: Vec<Waiter<()>>
+    answers: Vec<Waiter<Result<Vec<u8>, Error>>>
+    /// Ring the tasks that send to a broker, and those that fetch from it.
+    senders: Vec<Waiter<()>>
+    fetchers: Vec<Waiter<()>>
+}
+
+priv struct Ask { number: u64, api: Api, body: std.bytes.Bytes, limit: std.time.Duration }
+
+priv linear struct Waiter<T> {
+    number: u64
+    sink: std.sync.Sink<T>
+}
+
+/// Connects to the first broker that answers. `urls` is one URL, or several separated by commas:
+/// `kafka://[user:password@]host[:9092]`, or `kafkas://` for TLS. The other brokers are found by
+/// themselves. Nothing more is sent or received until `run` runs:
+///
+/// ```
+/// let client = vircolac.kafka.Client.open("kafka://localhost", vircolac.kafka.Options {})?
+/// defer vircolac.kafka.Client.release(move client)
+/// scope {
+///     let io = fork { client.run() }
+///     defer client.close(move io)
+///     client.publish("greetings", b"hello")?
+///     client.flush(std.time.seconds(5))?
+/// }
+/// ```
+pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let servers = vircolac.Servers.parse(urls, SCHEME) catch { e => fail .Conn(e) }
+    if options.read is .Some(r) { for t in r.topics { if !is_topic(t) { fail .Invalid(.Topic) } } }
+    let raw = std.sys.Random.bytes(8) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
+    let seed: u64 = 0
+    for i in 0u64..8 { seed = seed << 8 | raw[i].to_u64() }
+    let first = open_any(mut servers, options)?
+    let intake = match options.read {
+        .Some(r) => Intake.new(r.topics, !(r.group is .None), r.start, r.auto_commit, r.ahead, options.max_response),
+        .None => Intake.new([], false, .Latest, false, 0, 0),
+    }
+    Client {
+        options: options.clone()
+        servers: std.sync.Mutex.new(servers)
+        seed
+        first: std.sync.Mutex.new(.Some(move first))
+        state: std.sync.Mutex.new(State {
+            out: Outbox.new(options.max_batch, options.compression)
+            in: intake
+            nodes: Map.new()
+            asks: std.VecDeque.new()
+            down: .None
+            stopped: .None
+            reconnects: 0
+            refused: 0
+            last_error: .None
+            waiting: 0
+            counter: 0
+            confirms: []
+            flushes: []
+            saves: []
+            answers: []
+            senders: []
+            fetchers: []
+        })
+        look: std.sync.Channel.new(1)
+        hire: std.sync.Channel.new(1)
+        nudge: std.sync.Channel.new(1)
+        fresh: std.sync.Channel.new(1)
+        room: std.sync.Channel.new(1)
+        finished: std.sync.WaitFlag.new()
+    }
+}
+
+/// Tries every known broker once and reports the last failure.
+priv fn open_any(mut servers: vircolac.Servers, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let left = servers.count()
+    let to = servers.current()
+    loop {
+        match move (try connect(to, options, nonce()?)) {
+            .Ok(found) => return found,
+            .Err(e) => {
+                left -= 1
+                if left == 0 { fail e }
+            }
+        }
+        to = servers.next()
+    }
+}
+
+priv fn nonce() -> str needs { std.sys.Random } fails { Error } {
+    std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) })
+}
+
+/// Moves bytes both ways until the client is closed or no broker answers any more. Fork it once.
+pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    scope {
+        let keeper = fork { keep_cluster(c) }
+        let group = fork { keep_group(c) }
+        staff(c, [])
+        std.tasks.Task.cancel(move keeper)
+        // It still has to commit and to leave.
+        let _ = std.tasks.Task.join(move group)
+    }
+    // If the caller cancelled us, nobody has been told yet.
+    stop(c, .Conn(.Cancelled))
+    c.finished.notify_all()
+}
+
+/// Commits what is still to be committed, for at most `close_timeout`, leaves the group and ends
+/// `run`.
+///
+/// Messages without an answer are forgotten: call `flush` first if they matter. `next` answers
+/// `.None` from now on.
+pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+    stop(c, .Conn(.Closed))
+    let _ = c.finished.wait_timeout(std.num.max(c.options.close_timeout.ns, 0).to_u64())
+    std.tasks.Task.cancel(move io)
+}
+
+/// Frees everything. Call it after `close`.
+pub fn Client.release(move c: Client) needs { vircolac.Transport } {
+    let Client { first, servers, state, look, hire, nudge, fresh, room, finished, .. } = move c
+    drop_it(std.sync.Mutex.into_inner(move first))
+    let _ = std.sync.Mutex.into_inner(move servers)
+    let State { confirms, flushes, saves, answers, senders, fetchers, .. } = std.sync.Mutex.into_inner(move state)
+    end_all(move confirms)
+    end_all(move flushes)
+    end_all(move saves)
+    end_all(move answers)
+    end_all(move senders)
+    end_all(move fetchers)
+    std.sync.Channel.release(move look)
+    std.sync.Channel.release(move hire)
+    std.sync.Channel.release(move nudge)
+    std.sync.Channel.release(move fresh)
+    std.sync.Channel.release(move room)
+    std.sync.WaitFlag.close(move finished)
+}
+
+pub fn Client.status(c: Client) -> Status {
+    c.state.with { mut s =>
+        if s.stopped is .Some(why) { return .Stopped { why: why.clone() } }
+        if s.down is .Some(why) { return .Reconnecting { why: why.clone() } }
+        .Connected
+    }
+}
+
+/// Why the client stopped, or `.None` while it is connected or still trying.
+pub fn Client.stopped(c: Client) -> Option<Error> { c.state.with { mut s => s.stopped.clone() } }
+
+/// How often connections were lost and found again, to any broker.
+pub fn Client.reconnects(c: Client) -> u64 { c.state.with { mut s => s.reconnects } }
+
+/// How many messages the brokers didn't take, and the last thing that went wrong, reading and the
+/// group included.
+pub fn Client.refused(c: Client) -> (u64, Option<Error>) { c.state.with { mut s => (s.refused, s.last_error.clone()) } }
+
+/// Our name in the group, or an empty one while we aren't in it.
+pub fn Client.member(c: Client) -> str { c.state.with { mut s => s.in.member.clone() } }
+
+/// The partitions this client reads now.
+pub fn Client.assigned(c: Client) -> Vec<Place> { c.state.with { mut s => s.in.parts.keys() } }
+
+// Publishing.
+
+/// Queues a message without a key.
+pub fn Client.publish(c: Client, topic: str, value: [u8]) fails { Error } {
+    c.send(Message { topic: topic.clone(), value: .Some(value.to_vec()) })?
+}
+
+/// Queues a message. Waits while `max_pending` bytes are queued or unanswered already.
+///
+/// Success means that it was queued. `flush` waits for the answers to all messages, and
+/// `send_confirmed` for one.
+pub fn Client.send(c: Client, message: Message) fails { Error } { let _ = enqueue(c, message) { _s, _n => {} }? }
+
+/// Sends a message and waits until all replicas in sync have it. Call it from several tasks to
+/// send several at a time.
+///
+/// After a `.Conn(.Timeout)` the message may still arrive.
+pub fn Client.send_confirmed(c: Client, message: Message, limit: std.time.Duration) -> Position fails { Error } {
+    let answer: std.sync.Channel<Result<Position, Error>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let number = enqueue(c, message) { mut s, n => s.confirms.push(Waiter { number: n, sink: answer.sink() }) }?
+    let got = answer.recv_timeout(std.num.max(limit.ns, 0).to_u64())
+    c.state.with { mut s => give_up_on(mut s.confirms, number) }
+    match got {
+        .Ok(.Ok(at)) => at,
+        .Ok(.Err(why)) => fail why.clone(),
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+}
+
+/// Waits until the brokers have answered for every message sent before. Fails with the reason if
+/// they didn't take one of them.
+pub fn Client.flush(c: Client, limit: std.time.Duration) fails { Error } {
+    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move done)
+    let before = c.state.with { mut s =>
+        if !(s.stopped is .None) {
+            done.close()
+        } else if s.out.settled(s.out.last) {
+            let _ = done.try_send(())
+        } else {
+            s.flushes.push(Waiter { number: s.out.last, sink: done.sink() })
+        }
+        s.refused
+    }
+    wait_for(c, done, limit)?
+    let (after, why) = c.refused()
+    if after > before && why is .Some(e) { fail e.clone() }
+}
+
+priv fn wait_for(c: Client, done: std.sync.Channel<()>, limit: std.time.Duration) fails { Error } {
+    match done.recv_timeout(std.num.max(limit.ns, 0).to_u64()) {
+        .Ok(_) => {}
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+}
+
+/// Checks and queues a message. Returns its number. `note` hears it before any answer can come.
+priv fn enqueue(c: Client, message: Message, note: (mut State, u64) -> () from { note }) -> u64 fails { Error } {
+    if !is_topic(message.topic) { fail .Invalid(.Topic) }
+    if (message.timestamp ?? 0) < 0 { fail .Invalid(.Timestamp) }
+    let size = size_of(message)
+    if size > c.options.max_pending { fail .TooLarge { size, max: c.options.max_pending } }
+    let waited = false
+    loop {
+        let sent: Result<Option<u64>, Error> = c.state.with { mut s =>
+            if waited { s.waiting -= 1 }
+            if s.stopped is .Some(why) { return .Err(why.clone()) }
+            if s.out.stored > 0 && s.out.stored + size > c.options.max_pending {
+                s.waiting += 1
+                return .Ok(.None)
+            }
+            let number = s.out.last + 1
+            note(mut s, number)
+            let _ = s.out.publish(message.clone())
+            pass_on(c, mut s)
+            // One ring wakes one publisher, so pass it on while there is room.
+            if s.waiting > 0 && s.out.stored < c.options.max_pending { ring(c.room) }
+            .Ok(.Some(number))
+        }
+        match sent {
+            .Err(e) => fail e.clone(),
+            .Ok(.Some(number)) => return number,
+            .Ok(.None) => {}
+        }
+        waited = true
+        if (try c.room.recv()) is .Err(_) {
+            // Either the client stopped or this task was cancelled. Trying again would spin.
+            c.state.with { mut s => s.waiting -= 1 }
+            fail c.stopped() ?? .Conn(.Cancelled)
+        }
+    }
+}
+
+// Reading.
+
+/// The next message, waiting for one. `.None` once the client has stopped, or when the calling
+/// task is cancelled. Messages of one partition come in order. Several tasks can share the work.
+pub fn Client.next(c: Client) -> Option<Record> {
+    loop {
+        match move look_in(c) {
+            .Some(found) => return found,
+            .None => {}
+        }
+        if (try c.fresh.recv()) is .Err(_) { return .None }
+    }
+}
+
+/// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
+pub fn Client.next_within(c: Client, limit: std.time.Duration) -> Option<Record> needs { std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now().to_i64() + limit.ns
+    loop {
+        match move look_in(c) {
+            .Some(found) => return found,
+            .None => {}
+        }
+        match c.fresh.recv_timeout(std.num.max(end - std.sys.Clock.now().to_i64(), 0).to_u64()) {
+            .Ok(_) => {}
+            .Err(.Timeout) => fail .Conn(.Timeout),
+            .Err(.Closed) => return .None,
+        }
+    }
+}
+
+/// `.None` if there is nothing yet, and `.Some(.None)` if nothing will come any more.
+priv fn look_in(c: Client) -> Option<Option<Record>> {
+    c.state.with { mut s =>
+        if !(s.stopped is .None) { return .Some(.None) }
+        let got = s.in.take()
+        let .Some((record, ask)) = got else { return .None }
+        if ask is .Some(node) { ring_for(s.fetchers, slot(node)) }
+        // One ring wakes one reader, so pass it on while there is more.
+        if !s.in.ready.is_empty() { ring(c.fresh) }
+        .Some(.Some(record.clone()))
+    }
+}
+
+/// Notes that this message and all before it in its partition are dealt with. The group gets to
+/// know within `commit_every`. `false` if the partition has gone to another reader: that one
+/// starts at the last commit, so it may read this message again.
+pub fn Client.commit(c: Client, r: Record) -> bool { c.state.with { mut s => s.stopped is .None && s.in.commit(r) } }
+
+/// Waits until the group has everything that was committed before.
+pub fn Client.flush_commits(c: Client, limit: std.time.Duration) fails { Error } {
+    let done: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move done)
+    c.state.with { mut s =>
+        if !(s.stopped is .None) {
+            done.close()
+        } else if s.in.saved >= s.in.marks {
+            let _ = done.try_send(())
+        } else {
+            s.saves.push(Waiter { number: s.in.marks, sink: done.sink() })
+            ring(c.nudge)
+        }
+    }
+    wait_for(c, done, limit)?
+}
+
+// Topics.
+
+/// Creates a topic. Fails with `.Refused` and code 36 if there is one by that name.
+pub fn Client.create_topic(c: Client, t: Topic, limit: std.time.Duration) fails { Error } {
+    if !is_topic(t.name) { fail .Invalid(.Topic) }
+    verdict_of(ask(c, CREATE_TOPICS, create_topic(t, millis(limit)), limit)?)?
+}
+
+/// Deletes a topic with everything in it. Fails with `.Refused` and code 3 if there is none.
+pub fn Client.delete_topic(c: Client, name: str, limit: std.time.Duration) fails { Error } {
+    if !is_topic(name) { fail .Invalid(.Topic) }
+    verdict_of(ask(c, DELETE_TOPICS, delete_topic(name, millis(limit)), limit)?)?
+}
+
+priv fn verdict_of(raw: Vec<u8>) fails { Error } {
+    let v = topic_verdict(raw) catch { e => fail .Protocol(e) }
+    if v.code != 0 { fail .Refused(v) }
+}
+
+priv fn millis(d: std.time.Duration) -> i32 { std.num.min(std.num.max(d.ns / 1_000_000, 1), 0x7FFF_FFFF).to_i32() }
+
+/// Hands a request to the task that looks after the cluster.
+priv fn ask(c: Client, api: Api, body: std.bytes.Bytes, limit: std.time.Duration) -> Vec<u8> fails { Error } {
+    let answer: std.sync.Channel<Result<Vec<u8>, Error>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let number = c.state.with { mut s =>
+        s.counter += 1
+        if s.stopped is .None {
+            s.answers.push(Waiter { number: s.counter, sink: answer.sink() })
+            s.asks.push_back(Ask { number: s.counter, api, body: body.clone(), limit })
+            ring(c.look)
+        } else {
+            answer.close()
+        }
+        s.counter
+    }
+    let got = answer.recv_timeout(std.num.max(limit.ns, 0).to_u64())
+    c.state.with { mut s => give_up_on(mut s.answers, number) }
+    match got {
+        .Ok(.Ok(raw)) => raw.clone(),
+        .Ok(.Err(why)) => fail why.clone(),
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+}
+
+// The task that looks after the cluster: who leads what, our name, and requests for anybody.
+
+/// Leaders are looked up this often even if nothing seems wrong.
+const REFRESH: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+/// Between two looks, when the first didn't settle it.
+const AGAIN: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+/// Between two looks for a topic nobody knows. See `STRIKES`.
+const PATIENCE: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    let delays = vircolac.Backoff.new(c.options.reconnect, c.seed)
+    let conn = c.first.with { mut f => std.mem.replace(mut f, .None) }
+    let due = true
+    loop {
+        if c.stopped() is .Some(_) { break }
+        if conn is .None {
+            // Connecting takes long, so not while others wait for the list.
+            let known = c.servers.with { mut s => s.clone() }
+            let found = try open_any(mut known, c.options)
+            c.servers.with { mut s => s = known.clone() }
+            match move found {
+                .Ok(found) => drop_it(std.mem.replace(mut conn, .Some(move found))),
+                .Err(e) => {
+                    c.state.with { mut s => s.down = .Some(e.clone()) }
+                    let .Some(wait) = delays.next() else {
+                        stop(c, e)
+                        break
+                    }
+                    if !rest_for(c, wait) { break }
+                    continue
+                }
+            }
+        }
+        let worked: Result<bool, Error> = try tend(c, mut conn, due)
+        match worked {
+            .Ok(settled) => {
+                delays.reset()
+                due = c.look.recv_timeout((if settled { REFRESH } else { AGAIN }).ns.to_u64()) is .Err(.Timeout)
+            }
+            .Err(.Unsupported { api, version }) => {
+                stop(c, .Unsupported { api, version })
+                break
+            }
+            .Err(e) => {
+                drop_it(std.mem.replace(mut conn, .None))
+                c.state.with { mut s =>
+                    s.down = .Some(e.clone())
+                    s.reconnects += 1
+                }
+                c.servers.with { mut s => let _ = s.next() }
+                due = true
+                if !rest_for(c, PAUSE) { break }
+            }
+        }
+    }
+    drop_it(move conn)
+}
+
+/// Waits. `false` if the client stops meanwhile.
+priv fn rest_for(c: Client, d: std.time.Duration) -> bool needs { std.tasks.Tasks } {
+    (try std.tasks.sleep(d)) is .Ok(_) && c.stopped() is .None
+}
+
+/// Does what there is to do. Returns whether everything is settled.
+priv fn tend(c: Client, mut conn: Option<Connection>, due: bool) -> bool needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    loop {
+        let .Some(a) = c.state.with { mut s => s.asks.pop_front() } else { break }
+        let got = try call_on(mut conn, a.api, a.body, a.limit, c.options.max_response)
+        c.state.with { mut s => tell(mut s.answers, a.number, got) }
+        if got is .Err(e) && !(e is .Unsupported { .. }) { fail e.clone() }
+    }
+    let nameless = c.state.with { mut s => s.out.nameless() }
+    if nameless {
+        let raw = call_on(mut conn, INIT_PRODUCER, init_producer(), c.options.request_timeout, c.options.max_response)?
+        let (code, producer, epoch) = producer_of(raw) catch { e => fail .Protocol(e) }
+        if code != 0 && !passes(code) { stop(c, .Refused(refusal(code, .None))) }
+        if code != 0 { return false }
+        c.state.with { mut s =>
+            s.out.name(producer, epoch)
+            pass_on(c, mut s)
+        }
+    }
+    let (topics, news) = c.state.with { mut s =>
+        let all = s.out.wanted()
+        for t in s.in.topics { if !all.contains(t) { all.push(t.clone()) } }
+        (all, s.out.stale || s.in.stale)
+    }
+    if !due && !news { return true }
+    let raw = call_on(mut conn, METADATA, metadata(topics, true), c.options.request_timeout, c.options.max_response)?
+    let l = layout_of(raw) catch { e => fail .Protocol(e) }
+    if l.nodes.is_empty() { return false }
+    learn(c, l)
+}
+
+priv fn learn(c: Client, l: Layout) -> bool {
+    let urls: Vec<str> = []
+    for n in l.nodes { urls.push(url_of(n)) }
+    let home = c.servers.with { mut s =>
+        s.learn(urls, SCHEME)
+        s.current()
+    }
+    let settled = c.state.with { mut s =>
+        s.down = .None
+        for n in l.nodes { if (try home.peer(url_of(n), SCHEME)) is .Ok(e) { s.nodes.insert(n.id, e.clone()) } }
+        s.out.learn(l.topics)
+        s.in.learn(l.topics)
+        pass_on(c, mut s)
+        for w in s.fetchers { let _ = w.sink.try_send(()) }
+        !s.out.stale && !s.in.stale
+    }
+    ring(c.hire)
+    ring(c.nudge)
+    settled
+}
+
+priv fn url_of(n: Node) -> str { if n.host.contains(":") { "[${n.host}]:${n.port}" } else { "${n.host}:${n.port}" } }
+
+// The tasks for the brokers, two for each: sending shouldn't wait for a long fetch.
+
+/// Starts tasks for brokers as they turn up. Each new one goes into a scope inside the last.
+priv fn staff(c: Client, known: Vec<i32>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    loop {
+        let extra: Option<i32> = c.state.with { mut s =>
+            for n in s.nodes.keys() { if !known.contains(n) { return .Some(n) } }
+            .None
+        }
+        if extra is .Some(node) {
+            let all = known.clone()
+            all.push(node)
+            scope {
+                let sender = fork { send_loop(c, node) }
+                let fetcher = fork { fetch_loop(c, node) }
+                staff(c, all)
+                std.tasks.Task.cancel(move sender)
+                std.tasks.Task.cancel(move fetcher)
+            }
+            return
+        }
+        if (try c.hire.recv()) is .Err(_) { return }
+    }
+}
+
+/// How long a task waits after something went wrong with its broker.
+const PAUSE: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+/// Connects to a broker unless there is a connection already.
+priv fn reach(c: Client, node: i32, mut conn: Option<Connection>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    if conn is .Some(_) { return }
+    let to = c.state.with { mut s => s.nodes.lookup(node) } ?? { fail .Conn(.Closed) }
+    let x = connect(to, c.options, nonce()?)?
+    drop_it(std.mem.replace(mut conn, .Some(move x)))
+}
+
+/// Like `call`, if there is a connection.
+priv fn call_on(mut conn: Option<Connection>, api: Api, body: std.bytes.Bytes, limit: std.time.Duration, most: u64) -> Vec<u8> needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    match move std.mem.replace(mut conn, .None) {
+        .Some(x) => {
+            let got = try call(mut x, api, body, limit, most)
+            drop_it(std.mem.replace(mut conn, .Some(move x)))
+            match move got { .Ok(raw) => raw, .Err(e) => fail e }
+        }
+        .None => fail .Conn(.Closed),
+    }
+}
+
+/// One request to a broker, over a new connection if there is none.
+priv fn request(c: Client, node: i32, mut conn: Option<Connection>, api: Api, body: std.bytes.Bytes, limit: std.time.Duration) -> Vec<u8> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    reach(c, node, mut conn)?
+    match (try call_on(mut conn, api, body, limit, c.options.max_response)) {
+        .Ok(raw) => raw.clone(),
+        .Err(e) => {
+            if !(e is .Unsupported { .. }) {
+                drop_it(std.mem.replace(mut conn, .None))
+                c.state.with { mut s => s.reconnects += 1 }
+            }
+            fail e.clone()
+        }
+    }
+}
+
+/// Something is wrong with a broker: have a look at the cluster, and wait a little.
+priv fn trouble(c: Client, why: Error) -> bool needs { std.tasks.Tasks } {
+    if why is .Unsupported { api, version } {
+        stop(c, .Unsupported { api, version })
+        return false
+    }
+    // A wrong password doesn't get right by trying.
+    c.state.with { mut s => s.last_error = .Some(why.clone()) }
+    ring(c.look)
+    rest_for(c, PAUSE)
+}
+
+priv fn send_loop(c: Client, node: i32) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    let bell: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let conn: Option<Connection> = .None
+    c.state.with { mut s => if s.stopped is .None { s.senders.push(Waiter { number: slot(node), sink: bell.sink() }) } else { bell.close() } }
+    loop {
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let (places, batches) = c.state.with { mut s => s.out.collect(node, now) }
+        if places.is_empty() {
+            if (try bell.recv()) is .Err(_) { break }
+            continue
+        }
+        let body = produce(places, batches, millis(c.options.request_timeout))
+        // The broker gets a little longer than it gives itself.
+        let limit = std.time.Duration { ns: c.options.request_timeout.ns + 1_000_000_000 }
+        let sent: Result<Vec<Outcome>, Error> = try {
+            let raw = request(c, node, mut conn, PRODUCE, body, limit)?
+            produced(raw) catch { e => fail Error.Protocol(e) }
+        }
+        let well = c.state.with { mut s =>
+            let well = match sent {
+                .Ok(all) => s.out.answered(places, all),
+                .Err(_) => {
+                    s.out.lose(places)
+                    false
+                }
+            }
+            pass_on(c, mut s)
+            well
+        }
+        if well { continue }
+        ring(c.look)
+        let why: Option<Error> = match sent { .Err(e) => .Some(e.clone()), .Ok(_) => .None }
+        if !(if why is .Some(e) { trouble(c, e) } else { rest_for(c, PAUSE) }) { break }
+    }
+    drop_it(move conn)
+    std.sync.Channel.release(move bell)
+}
+
+/// How long a broker may wait for new messages before it answers a fetch.
+const LONG_POLL_MS: i32 = 500
+
+/// The most to ask for in one answer. A broker still sends a larger batch if it is the first.
+const MOST_AT_ONCE: i32 = 33_554_432
+
+priv fn fetch_loop(c: Client, node: i32) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    let bell: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let conn: Option<Connection> = .None
+    c.state.with { mut s => if s.stopped is .None { s.fetchers.push(Waiter { number: slot(node), sink: bell.sink() }) } else { bell.close() } }
+    loop {
+        let (lost, wants) = c.state.with { mut s => s.in.wants(node) }
+        if lost.is_empty() && wants.is_empty() {
+            if (try bell.recv()) is .Err(_) { break }
+            continue
+        }
+        let done: Result<bool, Error> = if lost.is_empty() { try fetch_some(c, node, mut conn, wants) } else { try find_starts(c, node, mut conn, lost) }
+        match done {
+            .Ok(true) => {}
+            .Ok(false) => {
+                ring(c.look)
+                if !rest_for(c, PAUSE) { break }
+            }
+            .Err(e) => if !trouble(c, e) { break },
+        }
+    }
+    drop_it(move conn)
+    std.sync.Channel.release(move bell)
+}
+
+priv fn fetch_some(c: Client, node: i32, mut conn: Option<Connection>, wants: Vec<Want>) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let each = c.state.with { mut s => std.num.min(s.in.ahead, 0x7FFF_FFFF).to_i32() }
+    let raw = request(c, node, mut conn, FETCH, fetch(wants, LONG_POLL_MS, MOST_AT_ONCE, each), c.options.request_timeout)?
+    let (code, all) = fetched(raw) catch { e => fail .Protocol(e) }
+    if code != 0 { fail .Refused(refusal(code, .None)) }
+    c.state.with { mut s =>
+        let well = s.in.arrived(wants, all)
+        note_trouble(mut s)
+        if !s.in.ready.is_empty() { ring(c.fresh) }
+        well
+    }
+}
+
+priv fn find_starts(c: Client, node: i32, mut conn: Option<Connection>, lost: Vec<Want>) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let start = c.state.with { mut s => s.in.start }
+    let raw = request(c, node, mut conn, LIST_OFFSETS, list_offsets(lost, if start == .Earliest { -2 } else { -1 }), c.options.request_timeout)?
+    let all = offsets_listed(raw) catch { e => fail .Protocol(e) }
+    c.state.with { mut s =>
+        let well = s.in.placed(all)
+        note_trouble(mut s)
+        well
+    }
+}
+
+priv fn note_trouble(mut s: State) { if std.mem.replace(mut s.in.trouble, .None) is .Some(e) { s.last_error = .Some(e.clone()) } }
+
+/// Brokers have numbers from 0 on.
+priv fn slot(node: i32) -> u64 { std.num.max(node, 0).to_u64() }
+
+// The task for the group: heartbeats, partitions coming and going, commits.
+
+/// How long others wait for us to hand over a partition.
+const HANDOVER_MS: i32 = 30_000
+
+priv fn keep_group(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    let .Some(read) = c.options.read else { return }
+    let .Some(group) = read.group else { return }
+    let conn: Option<Connection> = .None
+    let coordinator: Option<i32> = .None
+    // When the next heartbeat is due.
+    let next: u64 = 0
+    loop {
+        let last = !(c.stopped() is .None)
+        let worked: Result<u64, Error> = try {
+            if coordinator is .None { coordinator = .Some(look_up(c, group, mut conn)?) }
+            serve_group(c, group, coordinator ?? -1, mut conn, next, last)?
+        }
+        if last { break }
+        match worked {
+            .Ok(at) => next = at,
+            .Err(e) => {
+                coordinator = .None
+                drop_it(std.mem.replace(mut conn, .None))
+                if hopeless(e) {
+                    stop(c, e)
+                    break
+                }
+                if !trouble(c, e) && c.stopped() is .None { break }
+                continue
+            }
+        }
+        let wait = std.num.min(next.to_i64() - std.sys.Clock.now().to_i64(), read.commit_every.ns)
+        let woken = c.nudge.recv_timeout(std.num.max(wait, 0).to_u64())
+        // A cancelled task finds the channel closed at once, and would spin.
+        if woken is .Err(.Closed) && c.stopped() is .None { break }
+    }
+    drop_it(move conn)
+}
+
+/// Whether asking the group again is no use.
+priv fn hopeless(e: Error) -> bool {
+    match e { .Refused(why) => !passes(why.code), .Unsupported { .. } => true, _ => false }
+}
+
+/// Finds the broker that looks after the group. Any other broker knows.
+priv fn look_up(c: Client, group: str, mut conn: Option<Connection>) -> i32 needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    drop_it(std.mem.replace(mut conn, .None))
+    let x = c.servers.with { mut s => s.next() }
+    let any = connect(x, c.options, nonce()?)?
+    let got = try call(mut any, FIND_COORDINATOR, find_coordinator(group), c.options.request_timeout, c.options.max_response)
+    disconnect(move any)
+    let raw = match got { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+    let (why, node) = coordinator_of(raw) catch { e => fail .Protocol(e) }
+    if why.code != 0 { fail .Refused(why) }
+    let home = c.servers.with { mut s => s.current() }
+    let to = home.peer(url_of(node), SCHEME) catch { e => fail .Conn(e) }
+    c.state.with { mut s => s.nodes.insert(node.id, to) }
+    ring(c.hire)
+    node.id
+}
+
+/// Commits, and tells the group that we are here. Returns when to do so again.
+priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connection>, due: u64, last: bool) -> u64 needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {
+    let limit = if last { c.options.close_timeout } else { c.options.request_timeout }
+    let most = c.options.max_response
+    let joined = c.state.with { mut s => s.in.epoch > 0 }
+    if joined { save(c, group, node, mut conn, limit)? }
+    if last {
+        if joined {
+            let (member, _) = who(c)
+            let _ = request(c, node, mut conn, GROUP_HEARTBEAT, group_heartbeat(group, member, -1, -1, [], .None), limit)?
+        }
+        return 0
+    }
+    let next = due
+    // A change of partitions is told at once, and so on until nothing changes.
+    loop {
+        let now = std.sys.Clock.now()
+        let (member, epoch) = who(c)
+        let (moved, owned, topics) = c.state.with { mut s =>
+            let moved = s.in.moved && s.in.leaving.is_empty()
+            if moved { s.in.moved = false }
+            (moved, s.in.owned(), s.in.topics.clone())
+        }
+        if !moved && epoch > 0 && now < next { break }
+        let told: Option<Vec<(Uuid, Vec<u32>)>> = if epoch == 0 { .Some([]) } else if moved { .Some(owned) } else { .None }
+        let raw = request(c, node, mut conn, GROUP_HEARTBEAT, group_heartbeat(group, member, epoch, HANDOVER_MS, topics, told), limit)?
+        let b = beat_of(raw) catch { e => fail .Protocol(e) }
+        if b.code == UNKNOWN_MEMBER || b.code == FENCED_MEMBER {
+            c.state.with { mut s =>
+                s.in.expelled()
+                pass_on(c, mut s)
+            }
+            continue
+        }
+        if b.code != 0 { fail .Refused(refusal(b.code, b.text)) }
+        c.state.with { mut s =>
+            s.in.beaten(b)
+            if s.in.stale { ring(c.look) }
+        }
+        next = now + std.num.max(b.interval_ms, 100).to_u64() * 1_000_000
+        save(c, group, node, mut conn, limit)?
+    }
+    let places = c.state.with { mut s => s.in.lost_places() }
+    if !places.is_empty() {
+        let (member, epoch) = who(c)
+        let raw = request(c, node, mut conn, OFFSET_FETCH, offset_fetch(group, member, epoch, places), limit)?
+        let (code, all) = offsets_fetched(raw) catch { e => fail .Protocol(e) }
+        if stale_member(code) { return 0 }
+        if code != 0 { fail .Refused(refusal(code, .None)) }
+        let again = c.state.with { mut s =>
+            let again = s.in.found(all)
+            for w in s.fetchers { let _ = w.sink.try_send(()) }
+            again
+        }
+        if again { return std.num.min(next, std.sys.Clock.now() + 200_000_000) }
+    }
+    next
+}
+
+/// The group has moved on, and the next heartbeat tells where to.
+priv fn stale_member(code: i16) -> bool { code == STALE_MEMBER || code == UNKNOWN_MEMBER || code == FENCED_MEMBER }
+
+priv fn who(c: Client) -> (str, i32) { c.state.with { mut s => (s.in.member.clone(), s.in.epoch) } }
+
+/// Commits what there is to commit.
+priv fn save(c: Client, group: str, node: i32, mut conn: Option<Connection>, limit: std.time.Duration) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let ((places, offsets), marks) = c.state.with { mut s => (s.in.unsaved(), s.in.marks) }
+    if places.is_empty() {
+        c.state.with { mut s =>
+            s.in.saved = std.num.max(s.in.saved, marks)
+            pass_on(c, mut s)
+        }
+        return
+    }
+    let (member, epoch) = who(c)
+    let raw = request(c, node, mut conn, OFFSET_COMMIT, offset_commit(group, member, epoch, places, offsets), limit)?
+    let all = committed(raw) catch { e => fail .Protocol(e) }
+    for r in all {
+        // Not a failure: the heartbeat that comes next sorts it out.
+        if stale_member(r.code) { return }
+        if r.code == NOT_COORDINATOR { fail .Refused(refusal(r.code, .None)) }
+    }
+    c.state.with { mut s =>
+        let _ = s.in.kept(places, offsets, all, marks)
+        note_trouble(mut s)
+        pass_on(c, mut s)
+    }
+}
+
+// Passing on what happened.
+
+/// Tells everyone concerned. Every change to the outbox ends with this.
+priv fn pass_on(c: Client, mut s: State) {
+    for n in s.out.busy_nodes() { ring_for(s.senders, slot(n)) }
+    if s.out.stale || s.out.nameless() { ring(c.look) }
+    let saves = std.mem.replace(mut s.saves, [])
+    std.Vec.drain_with(move saves) { move w => if s.in.saved >= w.number { answer_to(move w, ()) } else { s.saves.push(move w) } }
+    if s.out.events.is_empty() { return }
+    for e in std.mem.replace(mut s.out.events, []) {
+        if e.result is .Err(why) {
+            s.refused += 1
+            s.last_error = .Some(why.clone())
+        }
+        tell(mut s.confirms, e.number, e.result)
+    }
+    let flushes = std.mem.replace(mut s.flushes, [])
+    std.Vec.drain_with(move flushes) { move w => if s.out.settled(w.number) { answer_to(move w, ()) } else { s.flushes.push(move w) } }
+    if s.waiting > 0 { ring(c.room) }
+}
+
+/// Marks the client as stopped and wakes everyone who waits on it. The first reason stays.
+priv fn stop(c: Client, why: Error) {
+    c.state.with { mut s =>
+        if s.stopped is .None { s.stopped = .Some(why.clone()) }
+        end_all(std.mem.replace(mut s.confirms, []))
+        end_all(std.mem.replace(mut s.flushes, []))
+        end_all(std.mem.replace(mut s.saves, []))
+        end_all(std.mem.replace(mut s.answers, []))
+        end_all(std.mem.replace(mut s.senders, []))
+        end_all(std.mem.replace(mut s.fetchers, []))
+    }
+    c.look.close()
+    c.hire.close()
+    c.nudge.close()
+    c.fresh.close()
+    c.room.close()
+}
+
+/// A full channel means someone rang already, and a closed one that nobody needs to hear it.
+priv fn ring(bell: std.sync.Channel<()>) { let _ = bell.try_send(()) }
+
+priv fn ring_for(all: Vec<Waiter<()>>, number: u64) { for w in all { if w.number == number { let _ = w.sink.try_send(()) } } }
+
+priv fn answer_to<T: std.Portable>(move w: Waiter<T>, move answer: T) {
+    let Waiter { sink, .. } = move w
+    let _ = sink.try_send(move answer)
+    std.sync.Sink.release(move sink)
+}
+
+/// Answers whoever waits for this number, if anybody does.
+priv fn tell<T: std.Clone + std.Portable>(mut all: Vec<Waiter<T>>, number: u64, answer: T) {
+    let .Some(at) = all.find_index({ w => w.number == number }) else { return }
+    if move (try all.remove(at)) is .Ok(w) { answer_to(move w, answer.clone()) }
+}
+
+/// Without its sink, whoever waits finds the channel closed.
+priv fn give_up_on<T: std.Portable>(mut all: Vec<Waiter<T>>, number: u64) {
+    let .Some(at) = all.find_index({ w => w.number == number }) else { return }
+    if move (try all.remove(at)) is .Ok(w) {
+        let Waiter { sink, .. } = move w
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn end_all<T: std.Portable>(move all: Vec<Waiter<T>>) {
+    std.Vec.drain_with(move all) { move w =>
+        let Waiter { sink, .. } = move w
+        std.sync.Sink.release(move sink)
+    }
+}

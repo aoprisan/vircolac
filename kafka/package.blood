@@ -1,0 +1,12 @@
+/// A Kafka client. Depend on core by name only: a `.Path` source is refused once this package is fetched.
+Package {
+    name: "vircolac.kafka"
+    version: "0.1.0"
+    caps: [.Clock, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "vircolac", caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "snappy", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

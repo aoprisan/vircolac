@@ -1,0 +1,115 @@
+namespace vircolac.kafka
+
+/// The peer broke the rules of the protocol, or isn't Kafka at all.
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    /// A length or a count that doesn't fit what was sent.
+    BadLength
+    /// An answer to something we didn't ask.
+    BadAnswer
+    /// Records whose checksum is wrong.
+    BadChecksum
+    /// Records in the format from before Kafka 0.11, or in one from the future.
+    BadFormat
+    /// Records that can't be unpacked.
+    BadCompression
+    /// More than `Options.max_response`.
+    TooLarge
+}
+
+/// Something the caller passed can't be sent.
+@derive(Copy, Eq, Show)
+pub enum Invalid {
+    /// A topic has 1 to 249 letters, digits, dots, underscores and hyphens.
+    Topic
+    /// A partition the topic doesn't have.
+    Partition
+    /// Before 1970.
+    Timestamp
+    /// A user name or password with a NUL in it.
+    Login
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Conn(vircolac.ConnError)
+    Protocol(ProtocolError)
+    Invalid(Invalid)
+    /// The broker said no.
+    Refused(Refusal)
+    /// The broker is too old for request `api`, by Kafka's numbers, in the version we speak.
+    Unsupported { api: i16, version: i16 }
+    /// A message larger than `Options.max_pending`.
+    TooLarge { size: u64, max: u64 }
+}
+
+/// One of Kafka's error codes, and what the broker said about it.
+@derive(Eq, Show)
+pub struct Refusal { pub code: i16, pub text: str }
+
+priv fn refusal(code: i16, move text: Option<str>) -> Refusal { Refusal { code, text: text ?? reason_of(code) } }
+
+const OFFSET_OUT_OF_RANGE: i16 = 1
+const UNKNOWN_TOPIC: i16 = 3
+const NOT_COORDINATOR: i16 = 16
+const BAD_TOPIC: i16 = 17
+const APPEND_UNSURE: i16 = 20
+const TIMED_OUT: i16 = 7
+const UNKNOWN_MEMBER: i16 = 25
+const TOPIC_DENIED: i16 = 29
+const UNSUPPORTED: i16 = 35
+const OUT_OF_ORDER: i16 = 45
+const DUPLICATE: i16 = 46
+const BAD_PRODUCER_EPOCH: i16 = 47
+const UNKNOWN_PRODUCER: i16 = 59
+const FENCED_MEMBER: i16 = 110
+const STALE_MEMBER: i16 = 113
+
+/// Whether the same request can work later, or at another broker.
+priv fn passes(code: i16) -> bool {
+    match code {
+        3 | 5 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 19 | 20 | 41 | 51 | 56 | 71 | 74 | 75 | 78 | 84 | 89 | 100 => true,
+        _ => false,
+    }
+}
+
+priv fn reason_of(code: i16) -> str {
+    match code {
+        -1 => "unknown server error",
+        1 => "offset out of range",
+        2 => "corrupt message",
+        3 => "unknown topic or partition",
+        5 => "leader not available",
+        6 => "not the leader of this partition",
+        7 => "request timed out",
+        10 => "message too large",
+        15 => "coordinator not available",
+        16 => "not the coordinator",
+        17 => "invalid topic name",
+        18 => "messages larger than a segment",
+        19 => "not enough replicas",
+        20 => "not enough replicas after appending",
+        23 => "the group uses another protocol",
+        24 => "invalid group id",
+        25 => "unknown member",
+        29 => "topic authorization failed",
+        30 => "group authorization failed",
+        31 => "cluster authorization failed",
+        33 => "unsupported login mechanism",
+        34 => "illegal login state",
+        35 => "unsupported version",
+        36 => "topic already exists",
+        37 => "invalid number of partitions",
+        38 => "invalid replication factor",
+        44 => "policy violation",
+        45 => "out of order sequence number",
+        47 => "invalid producer epoch",
+        58 => "login failed",
+        59 => "unknown producer id",
+        81 => "group is full",
+        87 => "invalid message",
+        110 => "fenced member",
+        113 => "stale member",
+        _ => "error $code",
+    }
+}

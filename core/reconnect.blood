@@ -89,12 +89,20 @@ pub fn Servers.learn(mut s: Servers, urls: Vec<str>, scheme: Scheme) {
         for n in s.named { if same_place(n, e) { known = true } }
         for f in found { if same_place(f, e) { known = true } }
         if known { continue }
-        // A cluster announces addresses, and certificates mostly carry names: expect the known one.
-        let is_address = !(parse_ip(e.host) is .None)
-        let tls_name: Option<str> = if is_address { .Some(s.current.certificate_name()) } else { .None }
-        found.push(Endpoint { host: e.host.clone(), port: e.port, tls: s.current.tls || e.tls, userinfo: s.current.userinfo.clone(), tls_name })
+        found.push(s.current.beside(e))
     }
     s.learned = found
+}
+
+/// Another server of the same cluster, by the URL it announced. It gets the credentials and the TLS
+/// setting of this one.
+pub fn Endpoint.peer(known: Endpoint, url: str, scheme: Scheme) -> Endpoint fails { ConnError } { known.beside(Endpoint.parse(url, scheme)?) }
+
+priv fn Endpoint.beside(known: Endpoint, e: Endpoint) -> Endpoint {
+    // A cluster announces addresses, and certificates mostly carry names: expect the known one.
+    let is_address = !(parse_ip(e.host) is .None)
+    let tls_name: Option<str> = if is_address { .Some(known.certificate_name()) } else { .None }
+    Endpoint { host: e.host.clone(), port: e.port, tls: known.tls || e.tls, userinfo: known.userinfo.clone(), tls_name }
 }
 
 priv fn same_place(a: Endpoint, b: Endpoint) -> bool { a.host == b.host && a.port == b.port }

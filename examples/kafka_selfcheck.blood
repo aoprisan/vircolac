@@ -1,0 +1,174 @@
+/// Manual: kafka_selfcheck [URL [CA.pem]]. Checks the Kafka client against a real cluster (4.0 or
+/// later) and prints what it measured. With a file of certificate authorities, over TLS.
+namespace vircolac.examples.kafka_selfcheck
+
+const COUNT: u64 = 20_000
+
+priv fn limit() -> std.time.Duration { std.time.seconds(20) }
+
+priv fn rich(topic: str) -> vircolac.kafka.Message {
+    vircolac.kafka.Message {
+        topic: topic.clone()
+        key: .Some(b"\x00\xff\r\n".to_vec())
+        value: .Some(std.bytes.of_str("ü"))
+        headers: [
+            vircolac.kafka.Header { key: "text", value: .Some(b"yes".to_vec()) }
+            vircolac.kafka.Header { key: "text", value: .Some([]) }
+            vircolac.kafka.Header { key: "nothing", value: .None }
+        ]
+        timestamp: .Some(1_700_000_000_123)
+    }
+}
+
+/// Runs `body` with a client that reads `topic`, if any.
+@inline
+priv fn with_client<E>(url: str, topic: Option<str>, group: Option<str>, how: vircolac.kafka.Compression, body: (vircolac.kafka.Client) -> () from { body } fails E) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error, E } {
+    let read: Option<vircolac.kafka.Read> = match topic { .Some(t) => .Some(vircolac.kafka.Read { topics: [t.clone()], group: group.clone() }), .None => .None }
+    let client = vircolac.kafka.Client.open(url, vircolac.kafka.Options { read, compression: how })?
+    defer vircolac.kafka.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        body(client)?
+        assert client.stopped() is .None
+    }
+}
+
+priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+    let topic = "vircolac.check.${std.sys.Clock.wall().ns}"
+    with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c =>
+        c.create_topic(vircolac.kafka.Topic { name: topic.clone(), partitions: .Some(4) }, limit())?
+        assert (try c.create_topic(vircolac.kafka.Topic { name: topic.clone() }, limit())) is .Err(.Refused(vircolac.kafka.Refusal { code: 36, .. }))
+    }?
+    defer { let _ = try with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c => c.delete_topic(topic, limit())? } }
+
+    for how in [vircolac.kafka.Compression.None, vircolac.kafka.Compression.Gzip, vircolac.kafka.Compression.Snappy, vircolac.kafka.Compression.Lz4, vircolac.kafka.Compression.Zstd] {
+        with_client<vircolac.kafka.Error>(url, .Some(topic.clone()), .None, how) { c => everything(c, topic)? }?
+    }
+    std.sys.Stdio.eprintln("keys, headers, tombstones, half a megabyte, every compression: ok")
+
+    with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c =>
+        let huge = vircolac.kafka.Message { topic: topic.clone(), value: .Some(Vec.filled(5_000_000, 7)) }
+        for _i in 0u64..50 { c.publish(topic, b"x")? }
+        let why = try c.send_confirmed(huge, limit())
+        std.sys.Stdio.eprintln("DBG $why ${c.refused()} ${c.reconnects()}")
+        assert why is .Err(.Refused(vircolac.kafka.Refusal { code: 10, .. }))
+        for _i in 0u64..50 { c.publish(topic, b"x")? }
+        assert (try c.flush(limit())) is .Ok(_) && c.refused().0 == 1
+        let nowhere = vircolac.kafka.Message { topic: topic.clone(), value: .None, partition: .Some(4) }
+        assert (try c.send_confirmed(nowhere, limit())) is .Err(.Invalid(.Partition))
+    }?
+    std.sys.Stdio.eprintln("a message too large, while 100 others get through: ok")
+
+    let load = "$topic.load"
+    with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c => c.create_topic(vircolac.kafka.Topic { name: load.clone(), partitions: .Some(4) }, limit())? }?
+    defer { let _ = try with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c => c.delete_topic(load, limit())? } }
+    with_client<vircolac.kafka.Error>(url, .Some(load.clone()), .Some(load.clone()), .None) { c => rush(c, load) }?
+
+    // Everything was committed, so a new member of the group finds only what is new.
+    with_client<vircolac.kafka.Error>(url, .Some(load.clone()), .Some(load.clone()), .None) { c =>
+        c.publish(load, b"new")?
+        let got = c.next_within(limit())?
+        if got is .Some(r) { assert r.value == .Some(b"new".to_vec()) && c.commit(r) } else { assert false }
+        c.flush_commits(limit())?
+        share(url, load, c)?
+    }?
+    std.sys.Stdio.eprintln("a group remembers, and shares its partitions: ok")
+}
+
+priv fn everything(c: vircolac.kafka.Client, topic: str) needs { std.sys.Clock } fails { vircolac.kafka.Error } {
+    let at = c.send_confirmed(rich(topic), limit())?
+    let tomb = vircolac.kafka.Message { topic: topic.clone(), key: .Some(b"k".to_vec()), value: .None }
+    let grave = c.send_confirmed(tomb, limit())?
+    let large: Vec<u8> = Vec.filled(500_000, 7)
+    let big = c.send_confirmed(vircolac.kafka.Message { topic: topic.clone(), value: .Some(large.clone()), partition: .Some(2) }, limit())?
+    assert big.partition == 2
+    let found: u64 = 0
+    while found < 3 {
+        let .Some(r) = c.next_within(limit())? else { break }
+        let here = vircolac.kafka.Position { partition: r.partition, offset: r.offset }
+        if here == at {
+            let m = rich(topic)
+            assert r.key == m.key && r.value == m.value && r.headers == m.headers && m.timestamp is .Some(then) && then == r.timestamp
+            found += 1
+        }
+        if here == grave {
+            assert r.key == tomb.key && r.value is .None
+            found += 1
+        }
+        if here == big {
+            assert r.value == .Some(large.clone())
+            found += 1
+        }
+    }
+    assert found == 3
+}
+
+/// Two members of a group: each gets partitions, and together they read every message.
+priv fn share(url: str, topic: str, first: vircolac.kafka.Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+    with_client<vircolac.kafka.Error>(url, .Some(topic.clone()), .Some(topic.clone()), .None) { second =>
+        let end = std.sys.Clock.now() + 30_000_000_000
+        while (first.assigned().len() != 2 || second.assigned().len() != 2) && std.sys.Clock.now() < end {
+            std.tasks.sleep(std.time.millis(50)) catch { _ => fail .Conn(.Cancelled) }
+        }
+        assert first.assigned().len() == 2 && second.assigned().len() == 2
+        for i in 0u64..400 { second.send(vircolac.kafka.Message { topic: topic.clone(), key: .Some(std.bytes.of_str("$i")), value: .Some(std.bytes.of_str("$i")) })? }
+        second.flush(limit())?
+        let seen: Set<Vec<u8>> = Set.new()
+        gather(first, mut seen)
+        gather(second, mut seen)
+        assert seen.len() == 400
+    }?
+}
+
+/// Reads until nothing comes for a while.
+priv fn gather(c: vircolac.kafka.Client, mut seen: Set<Vec<u8>>) needs { std.sys.Clock } {
+    while (try c.next_within(std.time.millis(1500))) is .Ok(.Some(r)) {
+        if r.value is .Some(v) { let _ = seen.insert(v.clone()) }
+        assert c.commit(r)
+    }
+}
+
+priv fn rush(c: vircolac.kafka.Client, topic: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let from = std.sys.Clock.now()
+    let right = scope {
+        let sender = fork {
+            for i in 0..COUNT { c.send(vircolac.kafka.Message { topic: topic.clone(), value: .Some(std.bytes.of_str("$i")), partition: .Some((i % 4).to_u32()) })? }
+            c.flush(limit())?
+        }
+        let right: u64 = 0
+        let next: Vec<u64> = [0, 1, 2, 3]
+        for _i in 0..COUNT {
+            let .Ok(.Some(r)) = (try c.next_within(limit())) else { break }
+            let p = r.partition.to_u64()
+            if r.value == .Some(std.bytes.of_str("${next[p]}")) && c.commit(r) { right += 1 }
+            next[p] += 4
+        }
+        if std.tasks.Task.join(move sender) is .Err(_) || (try c.flush_commits(limit())) is .Err(_) { 0 } else { right }
+    }
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    std.sys.Stdio.eprintln("$right of $COUNT messages confirmed, read in order and committed, $ms ms")
+    assert right == COUNT
+}
+
+priv fn secure(url: str, ca_file: str) needs { std.sys.Fs, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+    let pem = std.sys.Fs.read(ca_file) catch { e => fail .Conn(vircolac.ConnError.from_io(e, "read $ca_file")) }
+    let roots = vircolac.tls.roots_from_pem(pem) catch { e => fail .Conn(e) }
+    provide { vircolac.tls.Tls(roots) } { run(url)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        try {
+            let url = if args.is_empty() { "kafka://127.0.0.1" } else { args[0].clone() }
+            if args.len() > 1 { secure(url, args[1])? } else { run(url)? }
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("kafka_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

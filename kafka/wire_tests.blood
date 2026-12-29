@@ -1,0 +1,210 @@
+/// The expected bytes were written by Kafka's own Java classes, version 4.3.2.
+namespace vircolac.kafka
+
+priv fn hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+priv fn same(b: std.bytes.Bytes, expected: str) -> bool { std.enc.hex_str(b.view_of()) == expected }
+
+priv fn at(partition: u32) -> Place { Place { topic: "t", partition } }
+
+priv const ID: Uuid = Uuid { high: 1, low: 2 }
+
+test "requests are what Java sends" {
+    assert same(metadata(["t"], true), "0200000000000000000000000000000000027400010000")
+    assert same(produce([at(1)], [b"xyz".to_vec()], 100), "00ffff0000006402027402000000010478797a000000")
+    assert same(fetch([Want { place: at(1), epoch: 4, offset: 9 }], 500, 1000, 100), "ffffffff000001f400000001000003e80100000000ffffffff0202740200000001000000040000000000000009ffffffffffffffffffffffff000000640000010100")
+    assert same(list_offsets([Want { place: at(1), epoch: 4, offset: -1 }], -2), "ffffffff01020274020000000100000004fffffffffffffffe000000")
+    assert same(init_producer(), "0000000000ffffffffffffffffffff00")
+    assert same(find_coordinator("g"), "02670000")
+    assert same(group_heartbeat("g", "", 0, 300, ["t"], .Some([])), "0267010000000000000000012c020274000100")
+    assert same(group_heartbeat("g", "m", 3, 300, ["t"], .Some([(ID, [0, 1])])), "0267026d000000030000ffffffff000002000000000000000100000000000000020300000000000000010000")
+    assert same(group_heartbeat("g", "m", 3, 300, ["t"], .None), "0267026d000000030000ffffffff00000000")
+    assert same(offset_commit("g", "m", 3, [at(1)], [9]), "026700000003026d0002027402000000010000000000000009ffffffff00000000")
+    assert same(offset_fetch("g", "m", 3, [at(1)]), "020267026d00000003020274020000000100000100")
+    assert same(create_topic(Topic { name: "t", partitions: .Some(2), settings: [("cleanup.policy", "compact")] }, 100), "02027400000002ffff01020f636c65616e75702e706f6c69637908636f6d706163740000000000640000")
+    assert same(delete_topic("t", 100), "0202740000006400")
+}
+
+test "reads Java's answers" {
+    let l = layout_of(hex("000000000200000001026800002384027200026300000001030000027400000000000000010000000000000002000200000000000000000001000000040300000001000000020200000001020000000200800000000000030275000000000000000000000000000000000001800000000000"))?
+    assert l.nodes == [Node { id: 1, host: "h", port: 9092 }]
+    assert l.topics[0] == TopicInfo { name: "t", id: ID, code: 0, partitions: [PartitionInfo { index: 0, leader: 1, epoch: 4 }] }
+    assert l.topics[1].name == "u" && l.topics[1].code == UNKNOWN_TOPIC
+    assert produced(hex("020274030000000100000000000000000007ffffffffffffffffffffffffffffffff010000000000020057ffffffffffffffffffffffffffffffffffffffffffffffff020000000008626164206b6579000000000000000000"))? == [
+        Outcome { place: at(1), code: 0, offset: 7, text: .None },
+        Outcome { place: at(2), code: 87, offset: -1, text: .Some("bad key") },
+    ]
+    let (code, got) = fetched(hex("0000000000000000000002027403000000010000000000000000000a00000000000000090000000000000000020000000000000005000000000000000300ffffffff0478797a0101090000000200000005000000000200060000000000000000ffffffffffffffffffffffffffffffff00ffffffff00000000"))?
+    assert code == 0 && got.len() == 2
+    assert got[0].place == at(1) && got[0].aborted == [(5, 3)] && got[0].records == b"xyz".to_vec()
+    assert got[1].place == at(2) && got[1].code == 6 && got[1].records.is_empty()
+    assert offsets_listed(hex("0000000002027402000000010000ffffffffffffffff000000000000000900000004000000"))? == [Outcome { place: at(1), code: 0, offset: 9, text: .None }]
+    assert producer_of(hex("000000000000000000000000004d000300"))? == (0, 77, 3)
+    assert coordinator_of(hex("000000000000000000000202680000238400"))?.1 == Node { id: 2, host: "h", port: 9092 }
+    let beat = Beat { code: 0, text: .None, member: "m", epoch: 3, interval_ms: 5000, assigned: .Some([(ID, [0, 1])]) }
+    assert beat_of(hex("00000000000000026d0000000300001388010200000000000000010000000000000002030000000000000001000000"))? == beat
+    assert beat_of(hex("00000000000000026d0000000300001388ff00"))?.assigned is .None
+    assert committed(hex("0000000002027402000000010071000000"))? == [Outcome { place: at(1), code: STALE_MEMBER, offset: -1, text: .None }]
+    assert offsets_fetched(hex("0000000002026702027402000000010000000000000009ffffffff010000000000000000"))? == (0, [Outcome { place: at(1), code: 0, offset: 9, text: .None }])
+    assert topic_verdict(hex("00000000020274002407657869737473ffffffffffff010000"))? == Refusal { code: 36, text: "exists" }
+    assert topic_verdict(hex("000000000202740000000000"))?.code == 0
+}
+
+test "refuses every answer that is cut short" {
+    let raw = hex("000000000200000001026800002384027200026300000001030000027400000000000000010000000000000002000200000000000000000001000000040300000001000000020200000001020000000200800000000000030275000000000000000000000000000000000001800000000000")
+    for i in 0..raw.len() { assert (try layout_of(raw[..i])) is .Err(_) }
+    raw = hex("020274030000000100000000000000000007ffffffffffffffffffffffffffffffff010000000000020057ffffffffffffffffffffffffffffffffffffffffffffffff020000000008626164206b6579000000000000000000")
+    for i in 0..raw.len() { assert (try produced(raw[..i])) is .Err(_) }
+    raw = hex("0000000000000000000002027403000000010000000000000000000a00000000000000090000000000000000020000000000000005000000000000000300ffffffff0478797a0101090000000200000005000000000200060000000000000000ffffffffffffffffffffffffffffffff00ffffffff00000000")
+    for i in 0..raw.len() { assert (try fetched(raw[..i])) is .Err(_) }
+    raw = hex("0000000002027402000000010000ffffffffffffffff000000000000000900000004000000")
+    for i in 0..raw.len() { assert (try offsets_listed(raw[..i])) is .Err(_) }
+    raw = hex("000000000000000000000000004d000300")
+    for i in 0..raw.len() { assert (try producer_of(raw[..i])) is .Err(_) }
+    raw = hex("000000000000000000000202680000238400")
+    for i in 0..raw.len() { assert (try coordinator_of(raw[..i])) is .Err(_) }
+    raw = hex("00000000000000026d0000000300001388010200000000000000010000000000000002030000000000000001000000")
+    for i in 0..raw.len() { assert (try beat_of(raw[..i])) is .Err(_) }
+    raw = hex("0000000002027402000000010071000000")
+    for i in 0..raw.len() { assert (try committed(raw[..i])) is .Err(_) }
+    raw = hex("0000000002026702027402000000010000000000000009ffffffff010000000000000000")
+    for i in 0..raw.len() { assert (try offsets_fetched(raw[..i])) is .Err(_) }
+}
+
+test "nonsense never traps" {
+    let seeds = ["000000000200000001026800002384027200026300000001030000027400000000000000010000000000000002000200000000000000000001000000040300000001000000020200000001020000000200800000000000030275000000000000000000000000000000000001800000000000", "020274030000000100000000000000000007ffffffffffffffffffffffffffffffff010000000000020057ffffffffffffffffffffffffffffffffffffffffffffffff020000000008626164206b6579000000000000000000", "0000000000000000000002027403000000010000000000000000000a00000000000000090000000000000000020000000000000005000000000000000300ffffffff0478797a0101090000000200000005000000000200060000000000000000ffffffffffffffffffffffffffffffff00ffffffff00000000", "0000000002027402000000010000ffffffffffffffff000000000000000900000004000000", "000000000000000000000000004d000300", "000000000000000000000202680000238400", "00000000000000026d0000000300001388010200000000000000010000000000000002030000000000000001000000", "00000000000000026d0000000300001388ff00", "0000000002027402000000010071000000", "0000000002026702027402000000010000000000000009ffffffff010000000000000000", "00000000020274002407657869737473ffffffffffff010000", "000000000202740000000000"]
+    verify.property(seed: 1, trials: 1500) { mut t =>
+        let raw = hex(seeds[t.uint_span(0, seeds.len() - 1)])
+        for _i in 0..t.uint_span(0, 4) { raw[t.uint_span(0, raw.len() - 1)] = t.draw<u8>() }
+        let _ = try layout_of(raw)
+        let _ = try produced(raw)
+        let _ = try fetched(raw)
+        let _ = try offsets_listed(raw)
+        let _ = try producer_of(raw)
+        let _ = try coordinator_of(raw)
+        let _ = try beat_of(raw)
+        let _ = try committed(raw)
+        let _ = try offsets_fetched(raw)
+        let _ = try topic_verdict(raw)
+        let _ = try ranges_of(raw)
+        let _ = try login_answer(raw)
+        let _ = try answer(raw, 1000)
+        true
+    }
+}
+
+test "hashes keys like Java" {
+    assert murmur2(hex("")) == 275646681
+    assert murmur2(hex("61")) == 2731586172
+    assert murmur2(hex("6162")) == 316155434
+    assert murmur2(hex("616263")) == 479470107
+    assert murmur2(hex("61626364")) == 2971317748
+    assert murmur2(hex("68656c6c6f20776f726c64")) == 1221641059
+    assert murmur2(hex("c3bc")) == 1419834458
+    assert partition_of(b"abc", 7) == 4
+}
+
+priv fn three() -> Vec<Message> {
+    [
+        Message { topic: "t", key: .Some(b"k".to_vec()), value: .Some(b"hello hello hello hello".to_vec()), headers: [
+            Header { key: "h", value: .Some(b"1".to_vec()) },
+            Header { key: "n", value: .None },
+        ], timestamp: .Some(1000) },
+        Message { topic: "t", value: .Some(b"b".to_vec()), timestamp: .Some(1005) },
+        Message { topic: "t", key: .Some(b"t".to_vec()), value: .None, timestamp: .Some(990) },
+    ]
+}
+
+priv fn matches(raw: [u8]) -> bool fails { ProtocolError } {
+    let batches = decode_batches(raw)?
+    let all = decode_records(batches[0], "t", 1, 0, 9, 100_000)?
+    let sent = three()
+    if batches.len() != 1 || all.len() != 3 || batches[0].producer != 77 { return false }
+    for i in 0u64..3 {
+        let r = all[i]
+        if r.key != sent[i].key || r.value != sent[i].value || r.headers != sent[i].headers { return false }
+        if r.offset != i.to_i64() || r.timestamp != (sent[i].timestamp ?? 0) || r.partition != 1 { return false }
+    }
+    true
+}
+
+test "writes a batch as Java does" {
+    let raw = encode_batch(three(), Origin { producer: 77, epoch: 3, sequence: 5 }, .None, 0)
+    assert std.enc.hex_str(raw) == "000000000000000000000067ffffffff02f9e3ab3800000000000200000000000003e800000000000003ed000000000000004d000300000005000000034a000000026b2e68656c6c6f2068656c6c6f2068656c6c6f2068656c6c6f0402680231026e010e000a02010262000e00130402740100"
+}
+
+test "reads what Java has packed" {
+    assert matches(hex("000000000000000000000067ffffffff02f9e3ab3800000000000200000000000003e800000000000003ed000000000000004d000300000005000000034a000000026b2e68656c6c6f2068656c6c6f2068656c6c6f2068656c6c6f0402680231026e010e000a02010262000e00130402740100"))?
+    assert matches(hex("00000000000000000000006bffffffff02b218ccae00010000000200000000000003e800000000000003ed000000000000004d000300000005000000031f8b08000000000000fff362606060cad6cb48cdc9c957c020599832980c99f218f918b89818999218f8188459984a1819001e6342ba36000000"))?
+    assert matches(hex("000000000000000000000070ffffffff02fa8756a100020000000200000000000003e800000000000003ed000000000000004d0003000000050000000382534e415050590000000001000000010000002b36304a000000026b2e68656c6c6f204206005c0402680231026e010e000a02010262000e00130402740100"))?
+    assert matches(hex("00000000000000000000006affffffff02fc7c938700030000000200000000000003e800000000000003ed000000000000004d0003000000050000000304224d186040822a000000dd4a000000026b2e68656c6c6f200600f0090402680231026e010e000a02010262000e0013040274010000000000"))?
+    assert matches(hex("000000000000000000000069ffffffff021cf34d0200040000000200000000000003e800000000000003ed000000000000004d0003000000050000000328b52ffd005864010054024a000000026b2e68656c6c6f200402680231026e010e000a02010262000e00130402740100010099cb17010000"))?
+}
+
+test "every compression survives a round trip" {
+    for how in [Compression.None, Compression.Gzip, Compression.Snappy, Compression.Lz4, Compression.Zstd] {
+        assert matches(encode_batch(three(), Origin { producer: 77, epoch: 3, sequence: 5 }, how, 0))?
+    }
+}
+
+test "a damaged batch is refused, and a cut one is left out" {
+    let raw = hex("000000000000000000000067ffffffff02f9e3ab3800000000000200000000000003e800000000000003ed000000000000004d000300000005000000034a000000026b2e68656c6c6f2068656c6c6f2068656c6c6f2068656c6c6f0402680231026e010e000a02010262000e00130402740100")
+    for i in 17..raw.len() {
+        let bad = raw.clone()
+        bad[i] = bad[i] ^ 16u8
+        let got = try decode_batches(bad)
+        assert got is .Err(_)
+    }
+    let two = raw.clone()
+    two.append_move(raw[..raw.len() - 1].to_vec())
+    assert decode_batches(two)?.len() == 1
+}
+
+test "a packed batch can't blow up" {
+    let big = encode_batch([Message { topic: "t", value: .Some(std.Vec.filled(200_000, 0u8)) }], Origin { producer: 1, epoch: 0, sequence: 0 }, .Gzip, 0)
+    assert big.len() < 2000
+    let b = decode_batches(big)?
+    assert (try decode_records(b[0], "t", 0, 0, 0, 100_000)) is .Err(_)
+    assert decode_records(b[0], "t", 0, 0, 0, 300_000)?.len() == 1
+}
+
+test "records full of nonsense never trap" {
+    let origin = Origin { producer: 1, epoch: 0, sequence: 0 }
+    verify.property(seed: 2, trials: 600) { mut t =>
+        let how = [Compression.None, Compression.Gzip, Compression.Snappy, Compression.Lz4, Compression.Zstd][t.uint_span(0, 4)]
+        let raw = encode_batch(three(), origin, how, 0)
+        let batches = decode_batches(raw)?
+        if batches.len() != 1 { return false }
+        let b = batches[0].clone()
+        for _i in 0..t.uint_span(1, 3) { b.records[t.uint_span(0, b.records.len() - 1)] = t.draw<u8>() }
+        let _ = try decode_records(b, "t", 0, 0, 0, 10_000)
+        true
+    }
+}
+
+test "tells a commit from an abort" {
+    let abort = decode_batches(hex("00000000000000050000004200000000022984fac300300000000000000000000003e800000000000003e8000000000000004d0003ffffffff000000012000000008000000000c00000000000000"))?
+    let commit = decode_batches(hex("0000000000000005000000420000000002ddba2c8b00300000000000000000000003e800000000000003e8000000000000004d0003ffffffff000000012000000008000000010c00000000000000"))?
+    assert abort[0].control && is_abort(abort[0]) && abort[0].end == 6
+    assert commit[0].control && !is_abort(commit[0])
+}
+
+test "SCRAM as in RFC 7677" {
+    let s = Scram.new(.Sha256, "user", "pencil", "rOprNGfwEbeRWgbNEkqO")
+    assert s.first() == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let server = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let proof = s.proof(server)
+    assert proof == .Some("c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    assert s.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+    assert !s.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=")
+    assert !s.verify("e=other-error")
+}
+
+test "SCRAM refuses a server that answers wrongly" {
+    for bad in ["", "r=abc,s=AAAA,i=4096", "r=other1,s=AAAA,i=4096", "r=abc1,s=!!,i=4096", "r=abc1,s=AAAA,i=0", "r=abc1,s=AAAA,i=999999999", "r=abc1,s=AAAA"] {
+        let s = Scram.new(.Sha512, "a,b=c", "pw", "abc")
+        assert s.first() == "n,,n=a=2Cb=3Dc,r=abc"
+        assert s.proof(bad) is .None
+        assert !s.verify("v=")
+    }
+}

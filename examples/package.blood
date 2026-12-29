@@ -7,6 +7,7 @@ Package {
         Dep { name: "vircolac.nats", caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "vircolac.mqtt", caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "vircolac.amqp", caps: [.Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "vircolac.kafka", caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "vircolac.tls", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
     ]
 }

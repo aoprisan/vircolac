@@ -1,0 +1,152 @@
+namespace vircolac.kafka
+
+/// `kafka://host:9092`, or `kafkas://host:9093` for TLS. Kafka itself has no URLs.
+const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "kafka", tls: "kafkas", port: 9092, tls_port: .Some(9093) }
+
+/// How to prove who we are. Used only if there is a user name.
+@derive(Copy, Eq, Show)
+pub enum Login {
+    /// Sends the password as it is, so use it over TLS.
+    Plain
+    ScramSha256
+    ScramSha512
+}
+
+/// One connection to one broker. It carries one request at a time.
+/// Not marked `linear`, or it could not be used under a time limit; `fd` enforces the clean-up.
+priv struct Connection {
+    fd: std.os.Fd
+    /// The number of the last request.
+    count: i32
+    ranges: Map<i16, (i16, i16)>
+}
+
+/// Connects, asks what the broker can do, and logs in.
+priv fn connect(to: vircolac.Endpoint, options: Options, nonce: str) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let (user, password) = login_of(to.userinfo, options) catch { e => fail .Conn(e) }
+    if user.contains("\u{0}") || password.contains("\u{0}") { fail .Invalid(.Login) }
+    let fd = vircolac.Transport.connect(to, options.connect_timeout) catch { e => fail .Conn(e) }
+    let shaken: Result<(i32, Map<i16, (i16, i16)>), Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(shake_hands(fd, to, user, password, options, nonce)?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    match move shaken {
+        .Ok((count, ranges)) => Connection { fd, count, ranges },
+        .Err(e) => {
+            vircolac.Transport.close(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn disconnect(move c: Connection) needs { vircolac.Transport } {
+    let Connection { fd, .. } = move c
+    vircolac.Transport.close(move fd)
+}
+
+priv fn drop_it(move c: Option<Connection>) needs { vircolac.Transport } { if move c is .Some(x) { disconnect(move x) } }
+
+priv fn shake_hands(
+    fd: std.os.Fd,
+    to: vircolac.Endpoint,
+    user: str,
+    password: str,
+    options: Options,
+    nonce: str,
+) -> (i32, Map<i16, (i16, i16)>) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    if to.tls { vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) } }
+    let raw = exchange(fd, API_VERSIONS, 1, std.bytes.Bytes.new(), HANDSHAKE_MOST)?
+    let ranges = ranges_of(raw) catch { e => fail .Protocol(e) }
+    if user.is_empty() { return (1, ranges) }
+
+    let hello = std.bytes.Bytes.new()
+    let mechanism: str = match options.login { .Plain => "PLAIN", .ScramSha256 => "SCRAM-SHA-256", .ScramSha512 => "SCRAM-SHA-512" }
+    put_i16(mut hello, mechanism.len().to_i16())
+    hello.push_str(mechanism)
+    let offer = std.bytes.Reader.new(exchange(fd, SASL_HANDSHAKE, 2, hello, HANDSHAKE_MOST)?)
+    let code = get_i16(mut offer) catch { e => fail .Protocol(e) }
+    if code != 0 { fail .Refused(refusal(code, .None)) }
+
+    let digest: Digest = match options.login {
+        .Plain => {
+            let _ = login_step(fd, 3, "\u{0}$user\u{0}$password")?
+            return (3, ranges)
+        }
+        .ScramSha256 => .Sha256,
+        .ScramSha512 => .Sha512,
+    }
+    let scram = Scram.new(digest, user, password, nonce)
+    let first = login_step(fd, 3, scram.first())?
+    let proof = scram.proof(first) ?? { fail .Protocol(.BadAnswer) }
+    let last = login_step(fd, 4, proof)?
+    // Without this, anybody could pretend to be the broker.
+    if !scram.verify(last) { fail .Refused(Refusal { code: 58, text: "the broker doesn't know the password" }) }
+    (4, ranges)
+}
+
+/// Before we know who it is, a peer doesn't get to send much.
+const HANDSHAKE_MOST: u64 = 1_048_576
+
+priv fn login_step(fd: std.os.Fd, id: i32, text: str) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let body = std.bytes.Bytes.new()
+    put_i32(mut body, text.len().to_i32())
+    body.push_str(text)
+    let raw = exchange(fd, SASL_AUTHENTICATE, id, body, HANDSHAKE_MOST)?
+    let (why, said) = login_answer(raw) catch { e => fail .Protocol(e) }
+    if why.code != 0 { fail .Refused(why) }
+    said
+}
+
+priv fn login_answer(raw: [u8]) -> (Refusal, str) fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let code = get_i16(mut r)?
+    let n = get_i16(mut r)?
+    let text: Option<str> = if n < 0 { .None } else { .Some(std.text.from_utf8_lossy(r.take(n.to_u64()) ?? { fail .BadLength })) }
+    let m = get_i32(mut r)?
+    let said = if m < 0 { "" } else { std.text.from_utf8_lossy(r.take(m.to_u64()) ?? { fail .BadLength }) }
+    (refusal(code, text), said)
+}
+
+/// Sends one request and waits for its answer.
+priv fn exchange(fd: std.os.Fd, api: Api, id: i32, body: std.bytes.Bytes, most: u64) -> Vec<u8> needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    vircolac.write_all(fd, frame(api, id, body)) catch { e => fail .Conn(e) }
+    // A broker says nothing unless asked, so there is never anything left from before.
+    let frames = vircolac.FrameBuffer.new()
+    loop {
+        let found: Option<(i32, Vec<u8>)> = frames.next<(i32, Vec<u8>), ProtocolError>({ raw => answer(raw, most)? }) catch { e => fail .Protocol(e) }
+        if move found is .Some((number, raw)) {
+            if number != id { fail .Protocol(.BadAnswer) }
+            if !api.flexible { return raw }
+            // The header of a flexible answer has tagged fields of its own.
+            let r = std.bytes.Reader.new(raw)
+            skip_tags(mut r) catch { e => fail .Protocol(e) }
+            let at = r.pos()
+            return raw[at..].to_vec()
+        }
+        frames.read_more(fd) catch { e => fail .Conn(e) }
+    }
+}
+
+/// One request on an open connection. After a failure other than `.Unsupported`, the connection is
+/// of no use any more.
+priv fn call(mut c: Connection, api: Api, body: std.bytes.Bytes, limit: std.time.Duration, most: u64) -> Vec<u8> needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let known = match c.ranges.lookup(api.key) { .Some((low, high)) => low <= api.version && api.version <= high, .None => false }
+    if !known { fail .Unsupported { api: api.key, version: api.version } }
+    c.count = if c.count == std.i32.MAX { 1 } else { c.count + 1 }
+    let id = c.count
+    try {
+        with_timeout(limit) { exchange(c.fd, api, id, body, most)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail .Conn(.Timeout)
+        e => fail e
+    }
+}
+
+/// Credentials in the URL win: `user:password@` or `user@`.
+priv fn login_of(userinfo: str, o: Options) -> (str, str) fails { vircolac.ConnError } {
+    if userinfo.is_empty() { return (o.user.clone(), o.password.clone()) }
+    let colon = userinfo.find(":") catch { std.NotFound { .. } => return (vircolac.unescape(userinfo)?, o.password.clone()) }
+    (vircolac.unescape(userinfo[..colon])?, vircolac.unescape(userinfo[colon + 1..])?)
+}
