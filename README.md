@@ -206,8 +206,6 @@ grants: [
 blood pkg add github:aoprisan/vircolac@v0.1.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
 ```
 
-`v0.1.0` isn't tagged yet. Until it is, put a full commit SHA after the `@`.
-
 ## Working on it
 
 CI runs all of this on every push, the self-checks included, against a real NATS server, Mosquitto and RabbitMQ.
