@@ -1,0 +1,208 @@
+/// Watching the keys of a bucket.
+namespace vircolac.nats
+
+/// What a watch begins with.
+@derive(Copy, Eq, Show)
+pub enum From {
+    /// The latest entry of every key.
+    Latest
+    /// Everything the bucket has kept.
+    History
+    /// Only what changes from now on.
+    Now
+}
+
+@derive(Copy)
+pub struct WatchOptions {
+    pub from: From = .Latest
+    /// Leave the values out.
+    pub headers_only: bool = false
+    pub heartbeat: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+}
+
+@derive(Eq, Show)
+pub enum Change {
+    /// A key was set or deleted: see `Entry.operation`.
+    Entry(Entry)
+    /// All that was there when the watch began has come. This comes once.
+    Ready
+}
+
+/// Brings the changes of a bucket, in order. After a break it goes on where it was, so nothing is
+/// missed that the bucket still knows. An old value that was replaced meanwhile may be left out.
+///
+/// It uses a consumer that needs no acknowledgements. That is fast, but what gets lost doesn't come
+/// again by itself. So the watch counts, and at the first gap it makes a new consumer.
+///
+/// Only one task can read it. Give it back with `Client.end_watch`.
+pub struct Watch {
+    priv bucket: Bucket
+    priv filter: str
+    priv options: WatchOptions
+    priv flow: Flow
+    /// How many messages of this consumer have come.
+    priv place: u64
+    /// The last revision that has come.
+    priv last: u64
+    priv era: u64
+    /// This consumer is of no use any more.
+    priv stale: bool
+    /// How many entries are missing until `Ready`.
+    priv left: u64
+    priv ready: bool
+}
+
+/// Watches the keys that match a filter: a key, or a pattern such as `orders.*`, or `>` for all.
+pub fn Bucket.watch(b: Bucket, c: Client, filter: str, options: WatchOptions) -> Watch needs { std.tasks.Tasks } fails { Error } {
+    if !is_key_filter(filter) { fail .Invalid(.Name) }
+    // Start behind a number, not at "now": that would be another "now" after a break.
+    let last = if options.from is .Now { b.js.stream(c, b.stream())?.last_sequence } else { 0 }
+    let era = c.reconnects()
+    let (name, left) = watch_consumer(b, c, filter, options, last)?
+    let flow = new_flow(b.js, c, b.stream(), name, FlowOptions { ahead: 256, heartbeat: options.heartbeat })?
+    // At once, or what is replaced before the first `next` would never come.
+    refill(flow, c) ?? ()
+    Watch { bucket: b.clone(), filter: filter.clone(), options, flow, place: 0, last, era, stale: false, left: if options.from is .Now { 0 } else { left }, ready: false }
+}
+
+/// The next change, waiting for one. `.None` once the client has stopped, or when the calling task
+/// is cancelled. Fails with `.Api` if the bucket is gone.
+pub fn Watch.next(mut w: Watch, c: Client) -> Option<Change> needs { std.tasks.Tasks } fails { Error } { w.wait(c, .None)? }
+
+/// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
+pub fn Watch.next_within(mut w: Watch, c: Client, limit: std.time.Duration) -> Option<Change> needs { std.tasks.Tasks } fails { Error } {
+    w.wait(c, .Some(std.num.max(limit.ns, 0).to_u64()))?
+}
+
+pub fn Client.end_watch(c: Client, move w: Watch) {
+    drop_consumer(w.bucket, c, w.flow.consumer)
+    let Watch { flow, bucket: _, filter: _, options: _, place: _, last: _, era: _, stale: _, left: _, ready: _ } = move w
+    let Flow { sub, pull, js: _, stream: _, consumer: _, heartbeat: _, inbox: _ } = move flow
+    c.unsubscribe(move sub)
+    let _ = std.sync.Mutex.into_inner(move pull)
+}
+
+/// Makes a consumer, and returns its name and how many entries it will bring at first.
+priv fn watch_consumer(b: Bucket, c: Client, filter: str, options: WatchOptions, last: u64) -> (str, u64) needs { std.tasks.Tasks } fails { Error } {
+    let n = c.subs.with { mut r =>
+        r.last += 1
+        r.last
+    }
+    let name = "watch-${c.mark}-$n"
+    let other: Vec<Setting> = [Setting { name: "mem_storage", value: .Bool { value: true } }, Setting { name: "num_replicas", value: std.json.Value.from_u64(1) }]
+    if options.headers_only { other.push(Setting { name: "headers_only", value: .Bool { value: true } }) }
+    let info = b.js.create_consumer(c, b.stream(), ConsumerConfig {
+        name: name.clone()
+        durable: false
+        start: if last > 0 { .Sequence(last + 1) } else if options.from is .Latest { .LastPerSubject } else { .First }
+        filters: ["$$KV.${b.name}.$filter"]
+        ack: .Nothing
+        // The server cleans up if nobody does.
+        inactive_threshold: .Some(std.time.seconds(60))
+        other
+    })?
+    (name, info.pending)
+}
+
+/// Only asks: if it gets lost, the server cleans up later.
+priv fn drop_consumer(b: Bucket, c: Client, name: str) { c.publish("${prefix(b.js)}.CONSUMER.DELETE.${b.stream()}.$name", b"") ?? () }
+
+/// Goes on with a new consumer.
+fn Watch.renew(mut w: Watch, c: Client) needs { std.tasks.Tasks } fails { Error } {
+    let era = c.reconnects()
+    // Somebody may have deleted the bucket and made a new one, which counts from one again.
+    if w.last > 0 && w.bucket.js.stream(c, w.bucket.stream())?.last_sequence < w.last { w.last = 0 }
+    let (name, left) = watch_consumer(w.bucket, c, w.filter, w.options, w.last)?
+    drop_consumer(w.bucket, c, w.flow.consumer)
+    w.flow.consumer = name
+    w.flow.pull.with { mut p => p.forget() }
+    w.place = 0
+    w.left = left
+    w.era = era
+    w.stale = false
+}
+
+fn Watch.wait(mut w: Watch, c: Client, limit: Option<u64>) -> Option<Change> needs { std.tasks.Tasks } fails { Error } {
+    let slice = std.num.min(w.flow.heartbeat / 4, LOOK * 5)
+    let quiet: u64 = 0
+    let waited: u64 = 0
+    loop {
+        if w.stale || c.reconnects() != w.era {
+            w.stale = true
+            if (try w.renew(c)) is .Err(e) {
+                if c.stopped() is .Some(_) { return .None }
+                // Anything else may pass: the server is just starting, or it has no leader.
+                if e is .Api { code, .. } && code != 503 && code != 500 { fail e.clone() }
+                if (try std.tasks.sleep(REST)) is .Err(_) { return .None }
+                waited += REST.ns.to_u64()
+                if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
+                continue
+            }
+            quiet = 0
+        }
+        if (try refill(w.flow, c)) is .Err(e) {
+            if c.stopped() is .Some(_) { return .None }
+            fail e.clone()
+        }
+        if !w.ready && w.left == 0 {
+            w.ready = true
+            return .Some(.Ready)
+        }
+        let step = if limit is .Some(l) { std.num.min(slice, std.num.max(l - std.num.min(waited, l), 1)) } else { slice }
+        let got = try w.flow.sub.next_within(std.time.Duration { ns: step.to_i64() })
+        if got is .Ok(.None) { return .None }
+        if got is .Ok(.Some(m)) {
+            quiet = 0
+            let found = if m.status is .Some(status) { w.heed(m, status.to_u64())? } else { w.accept(m)? }
+            if found is .Some(e) { return .Some(.Entry(e.clone())) }
+            if w.stale && (try std.tasks.sleep(LITTLE)) is .Err(_) { return .None }
+            continue
+        }
+        waited += step
+        quiet += step
+        // No sign of life: whatever was on its way is lost.
+        if quiet >= w.flow.heartbeat * 2 { w.stale = true }
+        if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
+    }
+}
+
+/// Before making a new consumer, so that a server in trouble isn't flooded.
+const LITTLE: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+
+/// Takes a message.
+fn Watch.accept(mut w: Watch, m: Message) -> Option<Entry> fails { Error } {
+    let d = read_delivery(m)?
+    // A straggler from an earlier consumer.
+    if d.consumer != w.flow.consumer { return .None }
+    w.flow.pull.with { mut p => p.message() }
+    if d.place != w.place + 1 {
+        w.stale = true
+        return .None
+    }
+    w.place = d.place
+    w.last = d.sequence
+    w.left = std.num.min(if w.left > 0 { w.left - 1 } else { 0 }, d.pending)
+    .Some(read_entry(w.bucket.name, d.message.subject, d.message.headers, d.message.payload, d.sequence, d.time)?)
+}
+
+/// Takes a notice.
+fn Watch.heed(mut w: Watch, m: Message, status: u64) -> Option<Entry> fails { Error } {
+    let number = pull_number(w.flow, m)
+    let (meaning, current) = w.flow.pull.with { mut p =>
+        let current = number >= p.floor
+        (p.notice(number, status, m.reason, unsent(m)), current)
+    }
+    if !current { return .None }
+    // The server only says that it is idle when it has nothing left to send.
+    if status == 100 {
+        // It also says how far it got, which shows if the last entries were lost.
+        let sent = if m.headers.first("Nats-Last-Consumer") is .Some(n) { (try std.num.parse_u64(n)).ok() ?? 0 } else { 0 }
+        if sent > w.place { w.stale = true } else { w.left = 0 }
+    }
+    match meaning {
+        .Fine => {}
+        .Hopeless => if m.reason.starts_with("Consumer ") { w.stale = true } else { fail .Api { code: status, err_code: 0, reason: m.reason.clone() } },
+        _ => { w.stale = true }
+    }
+    .None
+}

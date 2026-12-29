@@ -31,15 +31,19 @@ const REST: std.time.Duration = std.time.Duration { ns: 250_000_000 }
 /// Starts to read from a consumer, which has to exist.
 pub fn JetStream.flow(js: JetStream, c: Client, stream: str, consumer: str, options: FlowOptions) -> Flow needs { std.tasks.Tasks } fails { Error } {
     let _ = js.consumer(c, stream, consumer)?
+    let f = new_flow(js, c, stream, consumer, options)?
+    // Only fails if the client has stopped, which `next` reports too.
+    refill(f, c) ?? ()
+    f
+}
+
+priv fn new_flow(js: JetStream, c: Client, stream: str, consumer: str, options: FlowOptions) -> Flow fails { Error } {
     let inbox = private_inbox(c)
     let ahead = std.num.max(options.ahead, 1)
     // The server takes half a second at least.
     let heartbeat = std.num.max(options.heartbeat.ns, 500_000_000).to_u64()
     let sub = c.subscribe("$inbox.*", SubscribeOptions { capacity: ahead * 2 + 64 })?
-    let f = Flow { js: js.clone(), stream: stream.clone(), consumer: consumer.clone(), heartbeat, inbox, sub, pull: std.sync.Mutex.new(Pull.new(ahead, c.reconnects())) }
-    // Only fails if the client has stopped, which `next` reports too.
-    refill(f, c) ?? ()
-    f
+    Flow { js: js.clone(), stream: stream.clone(), consumer: consumer.clone(), heartbeat, inbox, sub, pull: std.sync.Mutex.new(Pull.new(ahead, c.reconnects())) }
 }
 
 /// Asks for more messages if it is time to.
@@ -98,10 +102,8 @@ priv fn take(f: Flow, c: Client, m: Message) -> Option<Delivery> needs { std.tas
         f.pull.with { mut p => p.message() }
         return .Some(read_delivery(m)?)
     }
-    let number = if m.subject.starts_with(f.inbox) && m.subject.len() > f.inbox.len() { (try std.num.parse_u64(m.subject[f.inbox.len() + 1..])).ok() ?? 0 } else { 0 }
-    let left: Option<u64> = if m.headers.first("Nats-Pending-Messages") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None }
     let meaning = f.pull.with { mut p =>
-        let n = p.notice(number, status.to_u64(), m.reason, left)
+        let n = p.notice(pull_number(f, m), status.to_u64(), m.reason, unsent(m))
         if n is .Rest || n is .Nobody { p.resting = true }
         n
     }
@@ -114,6 +116,18 @@ priv fn take(f: Flow, c: Client, m: Message) -> Option<Delivery> needs { std.tas
     if meaning is .Nobody { still_there(f.js, c, f.stream, f.consumer)? }
     std.tasks.sleep(REST) ?? ()
     .None
+}
+
+/// Which pull a notice is about.
+priv fn pull_number(f: Flow, m: Message) -> u64 {
+    if !m.subject.starts_with(f.inbox) || m.subject.len() <= f.inbox.len() { return 0 }
+    (try std.num.parse_u64(m.subject[f.inbox.len() + 1..])).ok() ?? 0
+}
+
+/// How many messages of a pull won't come any more.
+priv fn unsent(m: Message) -> Option<u64> {
+    let .Some(n) = m.headers.first("Nats-Pending-Messages") else { return .None }
+    (try std.num.parse_u64(n)).ok()
 }
 
 /// Fails if the server says that the consumer or the stream is gone. It may also just not be ready,

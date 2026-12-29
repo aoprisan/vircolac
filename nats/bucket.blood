@@ -1,0 +1,204 @@
+/// The key-value store: buckets of keys, each with its latest value and, if you want, older ones.
+namespace vircolac.nats
+
+/// A bucket. It holds no connection, so copy it around as you like. Get one from
+/// `JetStream.create_bucket` or `JetStream.bucket`.
+///
+/// Reads go to the server that takes the writes, so what was written is there to be read.
+@derive(Eq, Show)
+pub struct Bucket {
+    priv js: JetStream
+    priv name: str
+}
+
+/// Creates a bucket. If there is one with the same name and settings already, that is fine.
+pub fn JetStream.create_bucket(js: JetStream, c: Client, config: BucketConfig) -> Bucket needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(config.name)?
+    let _ = js.create_stream(c, bucket_stream(config, []))?
+    Bucket { js: js.clone(), name: config.name.clone() }
+}
+
+/// Changes a bucket. It gets exactly these settings, so start from those in `Bucket.status`.
+pub fn JetStream.update_bucket(js: JetStream, c: Client, config: BucketConfig) -> Bucket needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(config.name)?
+    // Settings of other clients that we have no name for.
+    let old = js.stream(c, "KV_${config.name}")?.config
+    let new = bucket_stream(config, old.other)
+    new.subjects = old.subjects.clone()
+    let _ = js.update_stream(c, new)?
+    Bucket { js: js.clone(), name: config.name.clone() }
+}
+
+/// A bucket that exists. Fails with `.Api { code: 404, .. }` if there is none.
+pub fn JetStream.bucket(js: JetStream, c: Client, name: str) -> Bucket needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(name)?
+    let _ = js.stream(c, "KV_$name")?
+    Bucket { js: js.clone(), name: name.clone() }
+}
+
+/// The names of all buckets.
+pub fn JetStream.buckets(js: JetStream, c: Client) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    let all: Vec<str> = []
+    for s in js.streams(c)? { if s.starts_with("KV_") { all.push(s[3..].clone()) } }
+    all
+}
+
+/// Deletes a bucket with everything in it.
+pub fn JetStream.delete_bucket(js: JetStream, c: Client, name: str) needs { std.tasks.Tasks } fails { Error } {
+    check_bucket(name)?
+    js.delete_stream(c, "KV_$name")?
+}
+
+pub fn Bucket.status(b: Bucket, c: Client) -> BucketStatus needs { std.tasks.Tasks } fails { Error } {
+    read_bucket(b.js.stream(c, b.stream())?)?
+}
+
+// Reading.
+
+/// The value of a key, or `.None` if it has none or was deleted.
+pub fn Bucket.get(b: Bucket, c: Client, key: str) -> Option<Entry> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(e) = b.last(c, key)? else { return .None }
+    if e.operation is .Put { .Some(e) } else { .None }
+}
+
+/// The value a key had at this revision, or `.None` if the bucket hasn't kept it.
+pub fn Bucket.get_revision(b: Bucket, c: Client, key: str, revision: u64) -> Option<Entry> needs { std.tasks.Tasks } fails { Error } {
+    check_key(key)?
+    let .Some(r) = b.js.message(c, b.stream(), revision)? else { return .None }
+    let e = b.entry(r)?
+    if e.key == key && e.operation is .Put { .Some(e) } else { .None }
+}
+
+/// The last entry of a key, even if it says that the key was deleted.
+fn Bucket.last(b: Bucket, c: Client, key: str) -> Option<Entry> needs { std.tasks.Tasks } fails { Error } {
+    check_key(key)?
+    let .Some(r) = b.js.last_message(c, b.stream(), "$$KV.${b.name}.$key")? else { return .None }
+    .Some(b.entry(r)?)
+}
+
+fn Bucket.entry(b: Bucket, r: Record) -> Entry fails { Error } {
+    read_entry(b.name, r.subject, r.headers, r.payload, r.sequence, read_time(r.time)?)?
+}
+
+/// The keys that match a filter, such as `>` for all of them, in order.
+pub fn Bucket.keys(b: Bucket, c: Client, filter: str) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    let last: Map<str, bool> = Map.new()
+    for e in b.collect(c, filter, WatchOptions { headers_only: true })? { last.insert(e.key.clone(), e.operation is .Put) }
+    let all: Vec<str> = []
+    for k in last.keys() { if last.get(k) ?? false { all.push(k.clone()) } }
+    all.sort()
+    all
+}
+
+/// All that the bucket still knows about a key, the oldest first. Deletions are part of it.
+pub fn Bucket.history(b: Bucket, c: Client, key: str) -> Vec<Entry> needs { std.tasks.Tasks } fails { Error } {
+    check_key(key)?
+    b.collect(c, key, WatchOptions { from: .History })?
+}
+
+/// What a watch brings until it is up to date.
+fn Bucket.collect(b: Bucket, c: Client, filter: str, options: WatchOptions) -> Vec<Entry> needs { std.tasks.Tasks } fails { Error } {
+    let w = b.watch(c, filter, options)?
+    defer c.end_watch(move w)
+    let all: Vec<Entry> = []
+    loop {
+        match w.next_within(c, b.js.limit)? {
+            .Some(.Entry(e)) => all.push(e.clone()),
+            .Some(.Ready) => return all,
+            .None => fail c.stopped() ?? .Conn(.Cancelled),
+        }
+    }
+}
+
+// Writing.
+
+/// Sets a key, and returns its new revision. The last writer wins.
+///
+/// If the connection breaks, it is sent again within `JetStream.limit`. After a `.Conn` it may be
+/// stored or not.
+pub fn Bucket.put(b: Bucket, c: Client, key: str, value: [u8]) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    b.write(c, key, value, .None, .Put)?
+}
+
+/// Sets a key that has no value. If it has one, this fails with an error that `Error.is_conflict` knows.
+pub fn Bucket.create(b: Bucket, c: Client, key: str, value: [u8]) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let expect: u64 = 0
+    let tries: u64 = 0
+    loop {
+        match (try b.write(c, key, value, .Some(expect), .Put)) {
+            .Ok(revision) => return revision,
+            .Err(e) => {
+                tries += 1
+                if !e.is_conflict() || tries == 5 { fail e.clone() }
+                // A deleted key has a revision, too.
+                expect = match b.last(c, key)? {
+                    .Some(old) => if old.operation is .Put { fail e.clone() } else { old.revision },
+                    .None => 0,
+                }
+            }
+        }
+    }
+}
+
+/// Sets a key only if this is still its revision. If somebody has changed it since, this fails with
+/// an error that `Error.is_conflict` knows: read the key again and decide anew.
+pub fn Bucket.update(b: Bucket, c: Client, key: str, value: [u8], revision: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    b.write(c, key, value, .Some(revision), .Put)?
+}
+
+/// Deletes a key. Its history stays, and those who watch it are told.
+pub fn Bucket.delete(b: Bucket, c: Client, key: str) needs { std.tasks.Tasks } fails { Error } {
+    let _ = b.write(c, key, b"", .None, .Delete)?
+}
+
+/// Deletes a key only if this is still its revision. Fails like `update`.
+pub fn Bucket.delete_revision(b: Bucket, c: Client, key: str, revision: u64) needs { std.tasks.Tasks } fails { Error } {
+    let _ = b.write(c, key, b"", .Some(revision), .Delete)?
+}
+
+/// Deletes a key and its history.
+pub fn Bucket.purge(b: Bucket, c: Client, key: str) needs { std.tasks.Tasks } fails { Error } {
+    let _ = b.write(c, key, b"", .None, .Purge)?
+}
+
+/// A deleted key leaves a mark behind for ever. This removes the marks older than `age`, with the
+/// history of those keys, and returns how many. A watch that was cut off for longer than `age`
+/// doesn't hear of these deletions any more.
+pub fn Bucket.sweep(b: Bucket, c: Client, age: std.time.Duration) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let limit = std.num.max(std.sys.Clock.wall().ns - std.num.max(age.ns, 0), 0).to_u64()
+    let last: Map<str, Entry> = Map.new()
+    for e in b.collect(c, ">", WatchOptions { headers_only: true })? { last.insert(e.key.clone(), e.clone()) }
+    let count: u64 = 0
+    for k in last.keys() {
+        let e = last.get(k) ?? { continue }
+        if e.operation is .Put || e.time > limit { continue }
+        // Only up to the mark: somebody may have set the key again.
+        let o = std.json.object()
+        put_text(mut o, "filter", "$$KV.${b.name}.$k")
+        put_num(mut o, "seq", .Some(e.revision + 1))
+        let _ = call(b.js, c, "STREAM.PURGE.${b.stream()}", std.json.ObjectBuilder.finish(move o))?
+        count += 1
+    }
+    count
+}
+
+fn Bucket.write(b: Bucket, c: Client, key: str, value: [u8], expect: Option<u64>, operation: Operation) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    check_key(key)?
+    let headers = Headers.new()
+    match operation {
+        .Put => {}
+        .Delete => headers.add("KV-Operation", "DEL"),
+        .Purge => {
+            headers.add("KV-Operation", "PURGE")
+            headers.add("Nats-Rollup", "sub")
+        }
+    }
+    // Another domain is only reached through its API.
+    let start = if b.js.domain is .Some(_) { "${prefix(b.js)}." } else { "" }
+    let m = NewMessage { subject: "$start$$KV.${b.name}.$key", payload: value.to_vec(), headers, expect_last_on_subject: expect }
+    b.js.publish_with(c, m)?.sequence
+}
+
+fn Bucket.stream(b: Bucket) -> str { "KV_${b.name}" }
+
+priv fn check_key(key: str) fails { Error } { if !is_key(key) { fail .Invalid(.Name) } }

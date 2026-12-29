@@ -1,0 +1,170 @@
+/// Manual: kv_selfcheck [URL]. Needs a server with JetStream (`nats-server -js`). It makes and
+/// deletes the bucket VIRCOLAC_CHECK.
+namespace vircolac.examples.kv_selfcheck
+
+const NAME: str = "VIRCOLAC_CHECK"
+const KEYS: u64 = 5_000
+
+priv fn limit() -> std.time.Duration { std.time.seconds(10) }
+
+priv fn conflict<T: std.Clone>(r: Result<T, vircolac.nats.Error>) -> bool { r is .Err(e) && e.is_conflict() }
+
+priv fn show(e: vircolac.nats.Entry) -> str { "${e.key}=${std.text.from_utf8_lossy(e.value)} ${match e.operation { .Put => "put", .Delete => "delete", .Purge => "purge" }}" }
+
+priv fn buckets(js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    let config = vircolac.nats.BucketConfig { name: NAME, history: 5, storage: .Memory, max_value_size: .Some(1000) }
+    let b = js.create_bucket(c, config)?
+    // Again is fine.
+    js.create_bucket(c, config)?
+    assert b.status(c)?.config == config && js.buckets(c)?.contains(NAME)
+    let changed = b.status(c)?.config
+    changed.description = "for a check"
+    js.update_bucket(c, changed)?
+    assert js.bucket(c, NAME)?.status(c)?.config == changed
+    assert (try js.bucket(c, "NO_SUCH_BUCKET")) is .Err(.Api { code: 404, .. })
+    assert (try js.bucket(c, "no.good")) is .Err(.Invalid(.Name))
+}
+
+priv fn values(b: vircolac.nats.Bucket, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    assert b.get(c, "a")? is .None
+    let one = b.put(c, "a", b"one")?
+    assert b.get(c, "a")? is .Some(e) && e.value == b"one" && e.revision == one && e.time > 1_700_000_000_000_000_000
+    let two = b.update(c, "a", b"two", one)?
+    assert two > one && conflict(try b.update(c, "a", b"three", one)) && conflict(try b.create(c, "a", b"new"))
+    assert b.get_revision(c, "a", one)? is .Some(old) && old.value == b"one"
+    assert b.get_revision(c, "b", one)? is .None && b.get_revision(c, "a", 1_000_000)? is .None
+    assert conflict(try b.delete_revision(c, "a", one))
+    b.delete(c, "a")?
+    assert b.get(c, "a")? is .None
+    // A deleted key can be created again.
+    let again = b.create(c, "a", b"again")?
+    assert b.get(c, "a")? is .Some(new) && new.revision == again
+    let all: Vec<str> = []
+    for e in b.history(c, "a")? { all.push(show(e)) }
+    assert std.text.join(all, ", ") == "a=one put, a=two put, a= delete, a=again put"
+    b.purge(c, "a")?
+    let left = b.history(c, "a")?
+    assert left.len() == 1 && left[0].operation is .Purge
+    assert (try b.put(c, "a b", b"")) is .Err(.Invalid(.Name)) && (try b.put(c, "a.*", b"")) is .Err(.Invalid(.Name))
+    // Larger than the bucket allows.
+    let big: Vec<u8> = Vec.filled(5000, 1)
+    assert (try b.put(c, "big", big)) is .Err(.Api { .. })
+}
+
+priv fn listing(b: vircolac.nats.Bucket, c: vircolac.nats.Client) needs { std.tasks.Tasks, std.sys.Clock } fails { vircolac.nats.Error } {
+    b.put(c, "x.1", b"")?
+    b.put(c, "x.2", b"2")?
+    b.put(c, "y/z=1", b"3")?
+    b.delete(c, "x.1")?
+    assert b.keys(c, ">")? == ["x.2", "y/z=1"] && b.keys(c, "x.*")? == ["x.2"] && b.keys(c, "nothing")?.is_empty()
+    // The marks of `a` and `x.1`.
+    assert b.sweep(c, std.time.seconds(3600))? == 0 && b.sweep(c, std.time.seconds(0))? == 2
+    assert b.history(c, "x.1")?.is_empty() && b.status(c)?.values == 2
+}
+
+priv fn next(mut w: vircolac.nats.Watch, c: vircolac.nats.Client) -> str needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    match w.next_within(c, limit())? {
+        .Some(.Entry(e)) => show(e),
+        .Some(.Ready) => "ready",
+        .None => "over",
+    }
+}
+
+priv fn watching(b: vircolac.nats.Bucket, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    let w = b.watch(c, "x.*", vircolac.nats.WatchOptions {})?
+    defer c.end_watch(move w)
+    let now = b.watch(c, ">", vircolac.nats.WatchOptions { from: .Now, headers_only: true })?
+    defer c.end_watch(move now)
+    assert next(mut w, c)? == "x.2=2 put" && next(mut w, c)? == "ready" && next(mut now, c)? == "ready"
+    b.put(c, "other", b"5")?
+    b.put(c, "x.3", b"6")?
+    b.delete(c, "x.2")?
+    b.purge(c, "x.3")?
+    assert next(mut w, c)? == "x.3=6 put" && next(mut w, c)? == "x.2= delete" && next(mut w, c)? == "x.3= purge"
+    assert next(mut now, c)? == "other= put" && next(mut now, c)? == "x.3= put"
+    assert (try w.next_within(c, std.time.millis(200))) is .Err(.Conn(.Timeout))
+}
+
+/// Many tasks count with one key. None may be lost.
+priv fn count(b: vircolac.nats.Bucket, c: vircolac.nats.Client, times: u64) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    let done: u64 = 0
+    while done < times {
+        let old = b.get(c, "counter")?
+        let (value, revision): (u64, u64) = if old is .Some(e) { ((try std.num.parse_u64(std.text.from_utf8_lossy(e.value))).ok() ?? 0, e.revision) } else { (0, 0) }
+        let r = try b.update(c, "counter", std.bytes.of_str("${value + 1}"), revision)
+        if r is .Ok(_) { done += 1 } else if !conflict(r) { let _ = r? }
+    }
+}
+
+priv fn counting(b: vircolac.nats.Bucket, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    let ok = scope {
+        let one = fork { count(b, c, 200)? }
+        let two = fork { count(b, c, 200)? }
+        let three = fork { count(b, c, 200)? }
+        let a = std.tasks.Task.join(move one) is .Ok(_)
+        let b2 = std.tasks.Task.join(move two) is .Ok(_)
+        let d = std.tasks.Task.join(move three) is .Ok(_)
+        a && b2 && d
+    }
+    assert ok && b.get(c, "counter")? is .Some(e) && e.value == b"600"
+}
+
+priv fn many(b: vircolac.nats.Bucket, js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let list: Vec<vircolac.nats.NewMessage> = []
+    // What `put` sends, but all at once.
+    for i in 0..KEYS { list.push(vircolac.nats.NewMessage { subject: "$$KV.$NAME.many.$i", payload: std.bytes.of_str("$i") }) }
+    for r in js.publish_all(c, list) { assert r is .Ok(_) }
+    let start = std.sys.Clock.now()
+    assert b.keys(c, "many.*")?.len() == KEYS
+    std.sys.Stdio.eprintln("$KEYS keys listed in ${(std.sys.Clock.now() - start) / 1_000_000} ms")
+}
+
+priv fn deleted(b: vircolac.nats.Bucket, js: vircolac.nats.JetStream, c: vircolac.nats.Client) needs { std.tasks.Tasks } fails { vircolac.nats.Error } {
+    // Servers don't always say something here, so the watch may have to notice the silence.
+    let w = b.watch(c, "x.*", vircolac.nats.WatchOptions { from: .Now, heartbeat: std.time.seconds(1) })?
+    defer c.end_watch(move w)
+    assert next(mut w, c)? == "ready"
+    js.delete_bucket(c, NAME)?
+    assert (try w.next_within(c, limit())) is .Err(.Api { code: 404, .. })
+    assert !js.buckets(c)?.contains(NAME)
+}
+
+priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let c = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac kv_selfcheck" })?
+    defer vircolac.nats.Client.release(move c)
+    scope {
+        let io = fork { c.run() }
+        defer c.close(move io)
+        let js = vircolac.nats.JetStream { limit: limit() }
+        js.delete_bucket(c, NAME) ?? ()
+        buckets(js, c)?
+        std.sys.Stdio.eprintln("buckets: ok")
+        let b = js.bucket(c, NAME)?
+        values(b, c)?
+        std.sys.Stdio.eprintln("values, revisions and history: ok")
+        listing(b, c)?
+        std.sys.Stdio.eprintln("listing and sweeping: ok")
+        watching(b, c)?
+        std.sys.Stdio.eprintln("watching: ok")
+        counting(b, c)?
+        std.sys.Stdio.eprintln("three tasks count with one key: ok")
+        many(b, js, c)?
+        deleted(b, js, c)?
+        std.sys.Stdio.eprintln("a bucket that goes away: ok")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        try {
+            run(if args.is_empty() { "nats://127.0.0.1:4222" } else { args[0].clone() })?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("kv_selfcheck: $e")
+                1
+            }
+        }
+    }
+}

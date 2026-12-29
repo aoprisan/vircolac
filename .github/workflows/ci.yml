@@ -43,6 +43,7 @@ jobs:
           sleep 2
           blood run vircolac.examples.selfcheck.main -- nats://127.0.0.1:4222
           blood run vircolac.examples.jetstream_selfcheck.main -- nats://127.0.0.1:4222
+          blood run vircolac.examples.kv_selfcheck.main -- nats://127.0.0.1:4222
       - name: Against Mosquitto
         run: |
           sudo apt-get update

@@ -1,0 +1,205 @@
+/// The bucket `box` for the fake server, with consumers that need no acknowledgements. Tests make
+/// it misbehave by changing its fields.
+namespace vircolac.nats
+
+@derive(Show)
+struct FakeWatcher {
+    name: str
+    filter: str
+    headers_only: bool
+    /// The revisions still to send.
+    queue: Vec<u64>
+    place: u64
+    pulls: Vec<FakePull>
+}
+
+struct FakeBucket {
+    /// Stores one entry, then hangs up instead of answering.
+    cut: bool = false
+    /// With `cut`: somebody else sets the key before the client is back, and its id is forgotten.
+    replace: bool = false
+    /// Loses this many entries on the way to a watch.
+    lose: u64 = 0
+    /// Forgets all consumers with the connection.
+    forgetful: bool = false
+    /// Not a word to pulls.
+    deaf: bool = false
+    gone: bool = false
+    /// Answers this many calls about consumers with an error that passes.
+    busy: u64 = 0
+
+    history: u64 = 3
+    last: u64 = 0
+    kept: Vec<Record> = []
+    ids: Map<str, u64> = Map.new()
+    watchers: Vec<FakeWatcher> = []
+    /// How many consumers were made and deleted.
+    made: u64 = 0
+    dropped: u64 = 0
+    /// The last configuration of the stream.
+    config: str = ""
+}
+
+const BUCKET_STATE: str = "\"state\":{\"messages\":"
+const BUCKET_CONFIG: str = "{\"name\":\"KV_box\",\"subjects\":[\"$$KV.box.>\"],\"retention\":\"limits\",\"storage\":\"file\",\"discard\":\"new\",\"max_msgs_per_subject\":3,\"metadata\":{\"a\":\"b\"},\"allow_direct\":false,\"allow_rollup_hdrs\":true,\"deny_delete\":true}"
+const NOT_THERE: str = "{\"error\":{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}"
+
+fn FakeBucket.new_connection(mut b: FakeBucket) {
+    for i in 0..b.watchers.len() { b.watchers[i].pulls = [] }
+    if b.forgetful { b.watchers = [] }
+}
+
+fn FakeBucket.info(b: FakeBucket) -> str {
+    let config = if b.config.is_empty() { BUCKET_CONFIG } else { b.config }
+    "{\"config\":$config,$BUCKET_STATE${b.kept.len()},\"last_seq\":${b.last}}}"
+}
+
+fn FakeBucket.newest(b: FakeBucket, subject: str) -> u64 {
+    let found: u64 = 0
+    for r in b.kept { if r.subject == subject { found = r.sequence } }
+    found
+}
+
+fn FakeBucket.store(mut b: FakeBucket, subject: str, headers: Headers, payload: Vec<u8>) {
+    b.last += 1
+    let same: u64 = 0
+    for r in b.kept { if r.subject == subject { same += 1 } }
+    let drop = if headers.first("Nats-Rollup") is .Some(_) { same } else if same >= b.history { same + 1 - b.history } else { 0 }
+    let left: Vec<Record> = []
+    for r in b.kept {
+        if r.subject == subject && drop > 0 { drop -= 1 } else { left.push(r.clone()) }
+    }
+    left.push(Record { subject: subject.clone(), sequence: b.last, headers: headers.clone(), payload: payload.clone(), time: "2026-01-02T03:04:05.000000006Z" })
+    b.kept = left
+    for i in 0..b.watchers.len() { if filter_matches(b.watchers[i].filter, subject) { b.watchers[i].queue.push(b.last) } }
+}
+
+fn FakeBucket.take(mut b: FakeBucket, subject: str, to: str, headers: Headers, payload: Vec<u8>) -> (Vec<Answer>, bool) {
+    let body = std.text.from_utf8_lossy(payload)
+    let v = std.json.Value.parse(body) ?? .Null
+    if b.gone && subject.starts_with("$$JS.API.CONSUMER.MSG.") { return ([], false) }
+    if b.gone { return ([text_answer(to, NOT_THERE)], false) }
+    if subject.starts_with("$$KV.") {
+        let id = headers.first("Nats-Msg-Id") ?? ""
+        if (try b.ids.get(id)) is .Ok(n) { return ([text_answer(to, "{\"stream\":\"KV_box\",\"seq\":$n,\"duplicate\":true}")], false) }
+        if headers.first("Nats-Expected-Last-Subject-Sequence") is .Some(e) && e != "${b.newest(subject)}" {
+            return ([text_answer(to, "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence\"}}")], false)
+        }
+        b.store(subject, headers, payload)
+        let n = b.last
+        b.ids.insert(id.clone(), n)
+        if b.cut {
+            b.cut = false
+            if b.replace {
+                b.ids = Map.new()
+                b.store(subject, Headers.new(), b"other".to_vec())
+            }
+            return ([], true)
+        }
+        let out = b.deliver()
+        out.push(text_answer(to, "{\"stream\":\"KV_box\",\"seq\":$n}"))
+        return (out, false)
+    }
+    if subject.starts_with("$$JS.API.STREAM.MSG.GET.") {
+        let found: Option<Record> = .None
+        let wanted = text(v, "last_by_subj")
+        for r in b.kept { if r.subject == wanted || r.sequence == num(v, "seq") { found = .Some(r.clone()) } }
+        let .Some(r) = found else { return ([text_answer(to, "{\"error\":{\"code\":404,\"err_code\":10037,\"description\":\"no message found\"}}")], false) }
+        let head = "NATS/1.0\r\n"
+        for h in r.headers.pairs { head.push("${h.name}: ${h.value}\r\n") }
+        head.push("\r\n")
+        let data = std.enc.base64_str(r.payload, .Standard)
+        return ([text_answer(to, "{\"message\":{\"subject\":\"${r.subject}\",\"seq\":${r.sequence},\"hdrs\":\"${std.enc.base64_str(std.bytes.of_str(head), .Standard)}\",\"data\":\"$data\",\"time\":\"${r.time}\"}}")], false)
+    }
+    if subject.starts_with("$$JS.API.STREAM.PURGE.") {
+        let filter = text(v, "filter")
+        let below = num(v, "seq")
+        b.kept.retain({ r => r.subject != filter || r.sequence >= below })
+        return ([text_answer(to, "{\"success\":true,\"purged\":1}")], false)
+    }
+    if subject.starts_with("$$JS.API.STREAM.CREATE.") || subject.starts_with("$$JS.API.STREAM.UPDATE.") { b.config = body.clone() }
+    if subject.starts_with("$$JS.API.STREAM.") { return ([text_answer(to, b.info())], false) }
+
+    let name = subject.split(".")[subject.split(".").len() - 1].clone()
+    if subject.starts_with("$$JS.API.CONSUMER.DELETE.") {
+        b.dropped += 1
+        b.watchers.retain({ w => w.name != name })
+        return ([], false)
+    }
+    if subject.starts_with("$$JS.API.CONSUMER.CREATE.") {
+        if b.busy > 0 {
+            b.busy -= 1
+            return ([text_answer(to, "{\"error\":{\"code\":503,\"err_code\":10008,\"description\":\"system temporarily unavailable\"}}")], false)
+        }
+        let c = v.get("config") ?? .Null
+        let filter = text(c, "filter_subject")
+        let queue: Vec<u64> = []
+        for r in b.kept {
+            let wanted = filter_matches(filter, r.subject) && r.sequence >= num(c, "opt_start_seq")
+            if text(c, "deliver_policy") == "last_per_subject" && b.newest(r.subject) != r.sequence { wanted = false }
+            if wanted { queue.push(r.sequence) }
+        }
+        let pending = queue.len()
+        b.made += 1
+        b.watchers.push(FakeWatcher { name: name.clone(), filter, headers_only: (c.get("headers_only") ?? .Null).as_bool() ?? false, queue, place: 0, pulls: [] })
+        return ([text_answer(to, "{\"stream_name\":\"KV_box\",\"name\":\"$name\",\"config\":{\"deliver_policy\":\"all\",\"ack_policy\":\"none\"},\"num_pending\":$pending}")], false)
+    }
+    if subject.starts_with("$$JS.API.CONSUMER.MSG.NEXT.") && !b.deaf {
+        for i in 0..b.watchers.len() {
+            if b.watchers[i].name == name {
+                b.watchers[i].pulls.push(FakePull { reply: to.clone(), left: num(v, "batch"), time: num(v, "expires") / 1_000_000, beat: num(v, "idle_heartbeat") / 1_000_000, quiet: 0 })
+            }
+        }
+        return (b.deliver(), false)
+    }
+    ([], false)
+}
+
+fn FakeBucket.deliver(mut b: FakeBucket) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    for i in 0..b.watchers.len() {
+        let w = b.watchers[i].clone()
+        if w.pulls.is_empty() || w.queue.is_empty() { continue }
+        let rest: Vec<u64> = []
+        for k in 0..w.queue.len() {
+            if w.pulls.is_empty() {
+                rest.push(w.queue[k])
+                continue
+            }
+            // What was replaced or purged is passed over.
+            for r in b.kept {
+                if r.sequence != w.queue[k] { continue }
+                w.place += 1
+                w.pulls[0].left -= 1
+                w.pulls[0].quiet = 0
+                if b.lose > 0 { b.lose -= 1 } else {
+                    let back = "$$JS.ACK.KV_box.${w.name}.1.${r.sequence}.${w.place}.1000.${w.queue.len() - k - 1}"
+                    let payload: Vec<u8> = if w.headers_only { [] } else { r.payload.clone() }
+                    out.push(Answer { to: w.pulls[0].reply.clone(), message: Message { subject: r.subject.clone(), reply: .Some(back), headers: r.headers.clone(), status: .None, payload } })
+                }
+            }
+            if w.pulls[0].left == 0 { let _ = try w.pulls.remove(0) }
+        }
+        w.queue = rest
+        b.watchers[i] = w
+    }
+    out
+}
+
+/// A millisecond has passed.
+fn FakeBucket.tick(mut b: FakeBucket) -> Vec<Answer> {
+    if b.watchers.is_empty() || b.deaf { return [] }
+    let out = b.deliver()
+    for i in 0..b.watchers.len() {
+        for k in 0..b.watchers[i].pulls.len() {
+            b.watchers[i].pulls[k].quiet += 1
+            if b.watchers[i].pulls[k].quiet >= b.watchers[i].pulls[k].beat {
+                b.watchers[i].pulls[k].quiet = 0
+                let n = notice(b.watchers[i].pulls[k].reply, 100, "Idle Heartbeat", .None)
+                n.message.headers.add("Nats-Last-Consumer", "${b.watchers[i].place}")
+                out.push(n)
+            }
+        }
+    }
+    out
+}

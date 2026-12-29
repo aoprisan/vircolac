@@ -82,7 +82,10 @@ priv fn serve_one(
     let greeted = false
     let hushed = script.mute
     // It forgets pulls with the connection.
-    js.with { mut j => j.pulls = [] }
+    js.with { mut j =>
+        j.pulls = []
+        j.kv.new_connection()
+    }
     loop {
         let raw = std.bytes.Bytes.new()
         let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch {

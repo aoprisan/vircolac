@@ -41,3 +41,7 @@ pub enum Error {
     /// JetStream answered with something that makes no sense.
     BadReply
 }
+
+/// Whether somebody else was faster: the message expected another last sequence than there is, or
+/// the key another revision. Nothing was stored.
+pub fn Error.is_conflict(e: Error) -> bool { e is .Api { err_code, .. } && (err_code == 10071 || err_code == 10164) }

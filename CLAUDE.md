@@ -35,6 +35,9 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - When `with_timeout` runs out, a wait on a channel inside it fails with `.Closed` like one that is over, and the timeout itself isn't always raised. Decide by `c.stopped()`, not by `.Closed`.
 - A channel closes when its last `Sink` is released. If sinks come and go, keep one of your own (`keeper` in `nats/jetstream.blood`).
 - JetStream doesn't answer pulls for a consumer that it doesn't know: silence. Ask for the consumer's info to find out.
+- "Wrong last sequence" after a repetition doesn't prove that the first copy wasn't stored: a server forgets the ids of messages that were replaced when it restarts. `settle_stored` in `nats/jetstream.blood` says `.Conn(.Closed)` then.
+- A server doesn't always tell a pull that its stream was deleted (seen on 2.10.22 and 2.15.4). Then only the missing heartbeats show it.
+- `std.test.assert_eq_str` takes a label first, then the two texts.
 - A filter with wildcards must not go into the subject of `CONSUMER.CREATE`; the body is enough.
 - Core NATS ignores a second `SUB` with a known number, checked on 2.10.22. Subscribing again relies on it.
 - One simulated TLS handshake takes much of a test's 64 MiB. Do one or two per test. A test that ends with "byte cap spent" may also be waiting for a fake server that never started.

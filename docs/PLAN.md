@@ -25,7 +25,9 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 14. **JetStream.** In `nats/`: `jetstream_codec.blood` (pure: settings, answers, where a delivery stands) is checked against what a real server says, `pull.blood` (pure) counts what a flow still expects, `jetstream.blood` manages and publishes, `flow.blood` reads. The simulated server has a small stream that outlives connections, and loses answers on cue. Checked by hand against nats-server 2.10.22 and 2.15.4: 38 cut connections in ten seconds, and `kill -9` of the server three times, all under load. Nothing confirmed was missing, nothing was stored twice, nothing stayed unread. **Not checked: a cluster**, so moving leaders only happen in the simulation.
 
+15. **Key-value store.** In `nats/`: `bucket_codec.blood` (pure) says how a bucket looks as a stream, after ADR-8 of `nats-io/nats-architecture-and-design`; `bucket.blood` reads and writes; `watch.blood` follows changes with a consumer that needs no acknowledgements, and makes a new one at any gap. Checked by hand against nats-server 2.10.22 and 2.15.4: the Go client reads our buckets and we read its, and three tasks counted with one key through cut connections and `kill -9` of the server, with nothing lost or counted twice. **Not checked: a cluster.**
+
 ## Next
 
-- The key-value store on top of JetStream.
+- JetStream and the key-value store on a cluster of three servers, with leaders that die.
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

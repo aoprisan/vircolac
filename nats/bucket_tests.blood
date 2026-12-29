@@ -1,0 +1,281 @@
+/// The key-value store: the pure parts, then the client against the fake server.
+namespace vircolac.nats
+
+test "keys can't leave their bucket" {
+    for good in ["a", "a.b", "A-z_0/9=x", "a.b.c"] { assert is_key(good) && is_key_filter(good) }
+    for bad in ["", ".", ".a", "a.", "a..b", "a b", "a\r\nPUB x 0", "ö", "a$$b", "a*"] { assert !is_key(bad) && !is_key_filter(bad) }
+    for filter in [">", "*", "a.*", "a.>", "*.b"] { assert !is_key(filter) && is_key_filter(filter) }
+    for wrong in [">.a", "a.>.b"] { assert !is_key_filter(wrong) }
+    for name in ["", "a.b", "a b", "*", "a/b", "x".repeat(201)] { assert (try check_bucket(name)) == .Err(.Invalid(.Name)) }
+    check_bucket("My-box_1")?
+}
+
+test "a bucket is a stream like the other clients make it" {
+    let config = BucketConfig { name: "box", description: "d", history: 7, max_age: .Some(std.time.seconds(60)), max_bytes: .Some(9999), max_value_size: .Some(10), storage: .Memory, replicas: 3 }
+    let v = write_stream(bucket_stream(config, []))
+    assert text(v, "name") == "KV_box" && texts(v, "subjects") == ["$$KV.box.>"] && text(v, "discard") == "new" && num(v, "max_msgs_per_subject") == 7
+    for flag in ["allow_rollup_hdrs", "deny_delete", "allow_direct"] { assert v.get(flag)? == .Bool { value: true } }
+    let info = StreamInfo { config: bucket_stream(config, []), messages: 4, bytes: 5, first_sequence: 1, last_sequence: 6, consumers: 0 }
+    assert read_bucket(info)? == BucketStatus { config, values: 4, bytes: 5, last_revision: 6 }
+    info.config.name = "OTHER"
+    assert (try read_bucket(info)) == .Err(.BadReply)
+}
+
+test "reads entries, and every way to say that a key is gone" {
+    let of = ["KV-Operation", "KV-Operation", "KV-Operation", "Nats-Marker-Reason", "Nats-Marker-Reason", "Nats-Marker-Reason", "Other"]
+    let value = ["DEL", "PURGE", "PUT", "MaxAge", "Purge", "Remove", "DEL"]
+    let means: Vec<Operation> = [.Delete, .Purge, .Put, .Purge, .Purge, .Delete, .Put]
+    for i in 0..of.len() {
+        let h = Headers.new()
+        h.add(of[i], value[i])
+        assert read_operation(h) == means[i]
+    }
+    let e = read_entry("box", "$$KV.box.a.b", Headers.new(), b"v".to_vec(), 3, 4)?
+    assert e == Entry { key: "a.b", value: b"v".to_vec(), revision: 3, operation: .Put, time: 4 }
+    for bad in ["", "$$KV.box.", "$$KV.boxer.a", "$$KV.other.a"] { assert (try read_entry("box", bad, Headers.new(), [], 1, 1)) == .Err(.BadReply) }
+    assert read_time("1970-01-01T00:00:01.000000002Z")? == 1_000_000_002 && read_time("1960-01-01T00:00:00Z")? == 0
+    for bad in ["", "yesterday", "2026-13-01T00:00:00Z"] { assert (try read_time(bad)) == .Err(.BadReply) }
+}
+
+priv fn boxed(ms: i64) -> Bucket { Bucket { js: within(ms), name: "box" } }
+
+/// The next change as text.
+priv fn step(mut w: Watch, c: Client) -> str needs { std.tasks.Tasks } fails { Error } {
+    match w.next_within(c, std.time.millis(900))? {
+        .Some(.Entry(e)) => "${e.key}=${std.text.from_utf8_lossy(e.value)}@${e.revision}${match e.operation { .Put => "", .Delete => " deleted", .Purge => " purged" }}",
+        .Some(.Ready) => "ready",
+        .None => "over",
+    }
+}
+
+test "sim: sets, reads and deletes keys" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let b = boxed(500)
+            assert b.get(c, "a")? is .None && b.put(c, "a", b"1")? == 1
+            assert b.get(c, "a")? is .Some(e) && e.value == b"1" && e.revision == 1 && e.time == 1767323045000000006
+            assert b.update(c, "a", b"2", 1)? == 2
+            assert (try b.update(c, "a", b"3", 1)) is .Err(old) && old.is_conflict()
+            assert (try b.create(c, "a", b"3")) is .Err(there) && there.is_conflict()
+            assert b.get_revision(c, "a", 1)? is .Some(first) && first.value == b"1" && b.get_revision(c, "b", 1)? is .None && b.get_revision(c, "a", 9)? is .None
+            assert (try b.delete_revision(c, "a", 1)) is .Err(late) && late.is_conflict()
+            b.delete(c, "a")?
+            assert b.get(c, "a")? is .None && b.get_revision(c, "a", 3)? is .None && b.create(c, "a", b"4")? == 4
+            assert b.create(c, "b", b"")? == 5
+            b.purge(c, "a")?
+            f.js.with { mut j => assert j.kv.kept.len() == 2 && j.kv.kept[1].headers.first("KV-Operation") == .Some("PURGE") }
+            for bad in ["", "a b", "a.*", ">"] {
+                assert (try b.put(c, bad, b"")) == .Err(.Invalid(.Name)) && (try b.get(c, bad)) == .Err(.Invalid(.Name)) && (try b.purge(c, bad)) == .Err(.Invalid(.Name))
+            }
+        }?
+    }
+}
+
+test "sim: an update that broke off is not called refused when it may have been stored" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let b = boxed(900)
+            f.js.with { mut j => j.kv.cut = true }
+            // Stored once, and the server knows the repetition.
+            assert b.create(c, "a", b"1")? == 1
+            f.js.with { mut j =>
+                j.kv.cut = true
+                j.kv.replace = true
+            }
+            assert (try b.update(c, "a", b"2", 1)) == .Err(.Conn(.Closed))
+            assert c.reconnects() == 2 && b.get(c, "a")? is .Some(e) && e.value == b"other"
+        }?
+    }
+}
+
+test "sim: lists keys and history, and sweeps up" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let b = boxed(900)
+            assert b.keys(c, ">")?.is_empty() && b.history(c, "a")?.is_empty()
+            for k in ["z", "a.1", "a.2"] { b.put(c, k, b"1")? }
+            b.put(c, "a.1", b"2")?
+            b.delete(c, "a.2")?
+            assert b.keys(c, ">")? == ["a.1", "z"] && b.keys(c, "a.*")? == ["a.1"]
+            let h = b.history(c, "a.2")?
+            assert h.len() == 2 && h[0].operation is .Put && h[0].value == b"1" && h[1].operation is .Delete
+            assert (try b.keys(c, "a b")) == .Err(.Invalid(.Name)) && (try b.history(c, "a.*")) == .Err(.Invalid(.Name))
+            c.flush(HALF)?
+            f.js.with { mut j => assert j.kv.made == 5 && j.kv.dropped == 5 && j.kv.watchers.is_empty() }
+            // The entries of the fake server are from 1970.
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.seconds(100))
+                assert b.sweep(c, std.time.seconds(1000))? == 0 && b.sweep(c, std.time.seconds(0))? == 1
+            }
+            f.js.with { mut j => for r in j.kv.kept { assert r.subject != "$$KV.box.a.2" } }
+        }?
+    }
+}
+
+test "sim: a bucket keeps the settings that other clients gave it" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let js = within(500)
+            let config = js.bucket(c, "box")?.status(c)?.config
+            assert config.history == 3
+            config.history = History.check(9) ?? 1
+            js.update_bucket(c, config)?
+            let sent = f.js.with { mut j => j.kv.config.clone() }
+            let v = std.json.Value.parse(sent) ?? .Null
+            assert num(v, "max_msgs_per_subject") == 9 && text(v.get("metadata") ?? .Null, "a") == "b" && (v.get("allow_direct") ?? .Null) == .Bool { value: false }
+            assert (try js.create_bucket(c, BucketConfig { name: "a.b" })) == .Err(.Invalid(.Name)) && (try js.delete_bucket(c, "")) == .Err(.Invalid(.Name))
+            f.js.with { mut j => j.kv.gone = true }
+            assert (try js.bucket(c, "box")) is .Err(.Api { code: 404, .. })
+        }?
+    }
+}
+
+test "sim: a watch begins where it is told to" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f =>
+            let b = boxed(500)
+            b.put(c, "a", b"1")?
+            b.put(c, "a", b"2")?
+            b.put(c, "b", b"3")?
+            let latest = b.watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move latest)
+            let all = b.watch(c, "a", WatchOptions { from: .History })?
+            defer c.end_watch(move all)
+            let now = b.watch(c, ">", WatchOptions { from: .Now, headers_only: true })?
+            defer c.end_watch(move now)
+            assert step(mut latest, c)? == "a=2@2" && step(mut latest, c)? == "b=3@3" && step(mut latest, c)? == "ready"
+            assert step(mut all, c)? == "a=1@1" && step(mut all, c)? == "a=2@2" && step(mut all, c)? == "ready"
+            assert step(mut now, c)? == "ready"
+            b.put(c, "a", b"4")?
+            b.delete(c, "b")?
+            assert step(mut latest, c)? == "a=4@4" && step(mut latest, c)? == "b=@5 deleted"
+            assert step(mut all, c)? == "a=4@4" && step(mut now, c)? == "a=@4"
+            assert (try now.next_within(c, std.time.millis(20))) is .Ok(_) && (try now.next_within(c, std.time.millis(20))) == .Err(.Conn(.Timeout))
+        }?
+    }
+}
+
+test "sim: a watch goes on after a break, even if its consumer is lost" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let b = boxed(500)
+            b.put(c, "a", b"1")?
+            let w = b.watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "a=1@1" && step(mut w, c)? == "ready"
+            f.js.with { mut j =>
+                j.kv.forgetful = true
+                j.kv.busy = 1
+            }
+            c.publish(QUIT, b"")?
+            b.put(c, "a", b"2")?
+            b.put(c, "a", b"3")?
+            assert step(mut w, c)? == "a=2@2" && step(mut w, c)? == "a=3@3" && c.reconnects() == 1
+        }?
+    }
+}
+
+test "sim: a watch that starts at now misses nothing during a break" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let b = boxed(500)
+            b.put(c, "a", b"1")?
+            let w = b.watch(c, ">", WatchOptions { from: .Now })?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "ready"
+            f.js.with { mut j => j.kv.forgetful = true }
+            c.publish(QUIT, b"")?
+            b.put(c, "a", b"2")?
+            assert step(mut w, c)? == "a=2@2" && c.reconnects() == 1
+        }?
+    }
+}
+
+test "sim: a watch notices a gap and closes it" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let b = boxed(500)
+            let w = b.watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "ready"
+            f.js.with { mut j => j.kv.lose = 1 }
+            b.put(c, "a", b"1")?
+            b.put(c, "b", b"2")?
+            assert step(mut w, c)? == "a=1@1" && step(mut w, c)? == "b=2@2"
+            c.flush(HALF)?
+            f.js.with { mut j => assert j.kv.made == 2 && j.kv.dropped == 1 }
+        }?
+    }
+}
+
+test "sim: a watch hears from a heartbeat that the last entry was lost" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let b = boxed(500)
+            let w = b.watch(c, ">", WatchOptions { heartbeat: std.time.millis(500) })?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "ready"
+            c.flush(HALF)?
+            f.js.with { mut j => j.kv.lose = 1 }
+            b.put(c, "a", b"1")?
+            assert step(mut w, c)? == "a=1@1" && w.last == 1
+            f.js.with { mut j => assert j.kv.made == 2 }
+        }?
+    }
+}
+
+test "sim: a watch doesn't trust silence, and sees that its bucket is gone" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            let b = boxed(300)
+            let w = b.watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "ready"
+            // The shortest heartbeat is half a second. That is long for a test, so change it here.
+            w.flow.heartbeat = 40_000_000
+            c.flush(HALF)?
+            f.js.with { mut j =>
+                j.kv.lose = 1
+                j.kv.deaf = true
+            }
+            b.put(c, "a", b"1")?
+            f.js.with { mut j => j.kv.deaf = false }
+            assert step(mut w, c)? == "a=1@1"
+            f.js.with { mut j =>
+                j.kv.gone = true
+                j.kv.watchers = []
+            }
+            assert (try step(mut w, c)) is .Err(.Api { err_code: 10059, .. })
+        }?
+    }
+}
+
+test "sim: a watch starts over when a new bucket has taken the place of the old one" {
+    provide { Sim } {
+        with_js<Error>(QUICK) { c, f =>
+            let b = boxed(500)
+            for i in 0u64..3 { b.put(c, "a", std.bytes.of_str("$i"))? }
+            let w = b.watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "a=2@3" && step(mut w, c)? == "ready"
+            f.js.with { mut j => j.kv = FakeBucket {} }
+            c.publish(QUIT, b"")?
+            b.put(c, "b", b"new")?
+            assert step(mut w, c)? == "b=new@1"
+        }?
+    }
+}
+
+test "sim: a watch ignores what still comes from a consumer it has given up" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, _f =>
+            let w = boxed(500).watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move w)
+            assert step(mut w, c)? == "ready"
+            let late = Message { subject: "$$KV.box.a", reply: .Some("$$JS.ACK.KV_box.gone.1.7.1.1000.0"), headers: Headers.new(), status: .None, payload: [] }
+            assert w.accept(late)? is .None && w.last == 0 && w.place == 0 && !w.stale
+            let over = Message { subject: "${w.flow.inbox}.0", reply: .None, headers: Headers.new(), status: .Some(409), payload: [], reason: "Consumer Deleted" }
+            assert w.heed(over, 409)? is .None && !w.stale
+        }?
+    }
+}

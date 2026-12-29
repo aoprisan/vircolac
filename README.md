@@ -5,7 +5,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | Package | What it is | State |
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
-| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream |
+| `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream. Key-value store, which is not in v0.5.1 yet |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
@@ -101,6 +101,35 @@ while orders.next(client)? is .Some(order) {
 - **Messages can come more than once**: when an acknowledgement is lost, or takes longer than the consumer's `ack_wait`. `ack_confirmed` waits until the server has it. `retry` gives a message back, `working` asks for more time, and `reject` means never again.
 - Streams and consumers are created, changed, listed and deleted with the same `js`. Settings without a field of their own are in `other`, under the server's names, and survive a change.
 - Only consumers that are asked for messages (pull) are supported, not those that push.
+- If somebody else was faster (`Error.is_conflict`), nothing was stored. If the connection broke meanwhile and that can't be told for sure, the error is `.Conn(.Closed)` instead.
+
+### Key-value store
+
+It keeps values by key, on top of JetStream, in buckets that other NATS clients can use too:
+
+```blood
+let js = vircolac.nats.JetStream {}
+let settings = js.create_bucket(client, vircolac.nats.BucketConfig { name: "settings", history: 5 })?
+let first = settings.put(client, "lamp.color", b"red")?
+settings.update(client, "lamp.color", b"blue", first)?
+
+let changes = settings.watch(client, "lamp.*", vircolac.nats.WatchOptions {})?
+defer client.end_watch(move changes)
+while changes.next(client)? is .Some(change) {
+    match change {
+        .Entry(e) => std.sys.Stdio.eprintln("${e.key} is ${std.text.from_utf8_lossy(e.value)}"),
+        .Ready => std.sys.Stdio.eprintln("that was all so far"),
+    }
+}
+```
+
+- Every change gets a revision. `update` and `delete_revision` only work if the key still has the revision you give, and `create` only if it has no value. Otherwise they fail with an error that `Error.is_conflict` knows: read the key again and decide anew.
+- **After a `.Conn` a change may be stored or not.** For a counter, that means it may have counted.
+- `get` brings the latest value, `get_revision` and `history` older ones as far as `BucketConfig.history` keeps them, and `keys` the keys that match a filter.
+- A `watch` begins with the latest values, the whole history, or only what changes from now on. It goes on after a break without missing the latest value of a key.
+- `delete` leaves a mark, so that watches hear of it, and `purge` removes the history as well. `sweep` cleans up old marks.
+- Reads go to the server that takes the writes. Many other clients read from any server of a cluster, which is faster but can bring an old value.
+- Not supported: a lifetime for single keys, mirrors, and limits for the marks that the server leaves when values expire. A bucket that has them can be read.
 
 ### TLS
 
@@ -370,6 +399,7 @@ just          # check, test, lint; needs no server. The first run takes about tw
 just sim      # only the tests in virtual time
 just selfcheck  # needs nats-server on localhost:4222
 just jetstream-selfcheck  # needs nats-server -js on localhost:4222
+just kv-selfcheck  # the same
 just mqtt-selfcheck  # needs an MQTT broker on localhost:1883
 just amqp-selfcheck  # needs RabbitMQ on localhost:5672
 just kafka-selfcheck  # needs Kafka 4.0 or later on localhost:9092
@@ -380,7 +410,7 @@ just iothub-selfcheck  # needs an Azure IoT Hub and IOTHUB_DEVICE_CONNECTION_STR
 
 ## Roadmap
 
-The key-value store on top of JetStream may come next. Not planned for now: object stores, push consumers, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
+Next may be a check of JetStream on a cluster. Not planned for now: object stores, push consumers, NKEY and JWT logins, NATS over WebSocket, leaf nodes.
 
 ## Licence
 

@@ -38,6 +38,10 @@ selfcheck:
 jetstream-selfcheck *args:
     blood run vircolac.examples.jetstream_selfcheck.main -- {{args}}
 
+# The same for the key-value store
+kv-selfcheck *args:
+    blood run vircolac.examples.kv_selfcheck.main -- {{args}}
+
 # The rest needs an MQTT broker, such as Mosquitto, on localhost:1883
 
 example-mqtt-publish topic text:

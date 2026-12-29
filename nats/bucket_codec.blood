@@ -1,0 +1,143 @@
+/// How the key-value store looks in JetStream: a bucket is a stream, a key is a subject in it. The
+/// same as in the other NATS clients, so they can share buckets. Pure: no I/O.
+namespace vircolac.nats
+
+/// How many values of a key a bucket keeps.
+pub type History = u64 where self >= 1 && self <= 64
+
+@derive(Eq, Show)
+pub struct BucketConfig {
+    /// Letters, digits, `-` and `_`.
+    pub name: str
+    pub description: str = ""
+    pub history: History = 1
+    /// Values disappear after this time. Watches aren't told.
+    pub max_age: Option<std.time.Duration> = .None
+    /// For the whole bucket. When it is full, writing fails.
+    pub max_bytes: Option<u64> = .None
+    pub max_value_size: Option<u64> = .None
+    pub storage: Storage = .File
+    /// How many servers of a cluster keep a copy.
+    pub replicas: u64 = 1
+}
+
+@derive(Eq, Show)
+pub struct BucketStatus {
+    pub config: BucketConfig
+    /// How many values there are, old ones and marks of deleted keys included.
+    pub values: u64
+    pub bytes: u64
+    pub last_revision: u64
+}
+
+/// What an entry says about its key.
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    Put
+    Delete
+    /// Deleted together with its history.
+    Purge
+}
+
+/// One value of a key.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str
+    /// Empty if the key was deleted.
+    pub value: Vec<u8>
+    /// Goes up with every change in the bucket, so newer entries have a higher one.
+    pub revision: u64
+    pub operation: Operation
+    /// When it was stored, in nanoseconds since 1970.
+    pub time: u64
+}
+
+/// True for a key: letters, digits and `-/_=.`, with no dot at the ends or beside another.
+pub fn is_key(s: str) -> bool { is_subject(s) && key_bytes(s, false) }
+
+/// True for a pattern of keys: `*` may stand for one part between dots and `>` for the rest.
+pub fn is_key_filter(s: str) -> bool {
+    if !is_filter(s) || !key_bytes(s, true) { return false }
+    // The server would take `a*` for a key of that name.
+    for part in s.split(".") { if part.len() > 1 && (part.contains("*") || part.contains(">")) { return false } }
+    true
+}
+
+priv fn key_bytes(s: str, wildcards: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let fine = is_word(b) || b == '/' || b == '=' || b == '.' || wildcards && (b == '*' || b == '>')
+        if !fine { return false }
+    }
+    true
+}
+
+priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' }
+
+priv fn check_bucket(name: str) fails { Error } {
+    let ok = !name.is_empty() && name.len() <= 200
+    for i in 0..name.len() { if !is_word(name.byte(i)) { ok = false } }
+    if !ok { fail .Invalid(.Name) }
+}
+
+/// The settings of the stream behind a bucket. `old` are settings to keep.
+priv fn bucket_stream(b: BucketConfig, old: Vec<Setting>) -> StreamConfig {
+    let other: Vec<Setting> = []
+    for s in old { if s.name != "allow_rollup_hdrs" && s.name != "deny_delete" { other.push(s.clone()) } }
+    if old.is_empty() { other.push(Setting { name: "allow_direct", value: .Bool { value: true } }) }
+    other.push(Setting { name: "allow_rollup_hdrs", value: .Bool { value: true } })
+    other.push(Setting { name: "deny_delete", value: .Bool { value: true } })
+    StreamConfig {
+        name: "KV_${b.name}"
+        subjects: ["$$KV.${b.name}.>"]
+        description: b.description.clone()
+        storage: b.storage
+        discard: .New
+        max_per_subject: .Some(b.history)
+        max_bytes: b.max_bytes
+        max_message_size: b.max_value_size
+        max_age: b.max_age
+        replicas: b.replicas
+        other
+    }
+}
+
+priv fn read_bucket(info: StreamInfo) -> BucketStatus fails { Error } {
+    let s = info.config
+    if !s.name.starts_with("KV_") { fail .BadReply }
+    BucketStatus {
+        config: BucketConfig {
+            name: s.name[3..].clone()
+            description: s.description.clone()
+            history: History.check(s.max_per_subject ?? 1) ?? 64
+            max_age: s.max_age
+            max_bytes: s.max_bytes
+            max_value_size: s.max_message_size
+            storage: s.storage
+            replicas: s.replicas
+        }
+        values: info.messages
+        bytes: info.bytes
+        last_revision: info.last_sequence
+    }
+}
+
+/// Clients mark deleted keys with one header, and servers that clean up by themselves with another.
+priv fn read_operation(h: Headers) -> Operation {
+    if h.first("KV-Operation") is .Some(o) { return if o == "DEL" { .Delete } else if o == "PURGE" { .Purge } else { .Put } }
+    match h.first("Nats-Marker-Reason") {
+        .None => .Put,
+        .Some(why) => if why == "Remove" { .Delete } else { .Purge },
+    }
+}
+
+priv fn read_entry(bucket: str, subject: str, headers: Headers, value: Vec<u8>, revision: u64, time: u64) -> Entry fails { Error } {
+    let start = "$$KV.$bucket."
+    if !subject.starts_with(start) || subject.len() == start.len() { fail .BadReply }
+    Entry { key: subject[start.len()..].clone(), value: value.clone(), revision, operation: read_operation(headers), time }
+}
+
+priv fn read_time(s: str) -> u64 fails { Error } {
+    let t = std.time.parse_rfc3339(s) catch { _ => fail .BadReply }
+    std.num.max(t.ns, 0).to_u64()
+}

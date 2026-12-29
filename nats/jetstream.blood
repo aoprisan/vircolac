@@ -27,7 +27,8 @@ pub struct NewMessage {
     /// one, the client makes one up, so that its own repetitions don't count twice. Set your own
     /// if your program may publish the same thing again, for example after a crash.
     pub id: Option<str> = .None
-    /// Store it only if this is the last sequence of the stream. `0` for an empty one.
+    /// Store it only if this is the last sequence of the stream. `0` for an empty one. If it isn't,
+    /// publishing fails with an error that `Error.is_conflict` knows.
     pub expect_last: Option<u64> = .None
     /// Store it only if this is the last sequence with the same subject. `0` if there is none.
     pub expect_last_on_subject: Option<u64> = .None
@@ -288,7 +289,11 @@ priv fn settle_stored(c: Client, m: Message, work: std.sync.Mutex<Posting>) -> b
             if !w.nobody.contains(i) { w.nobody.push(i) }
             return false
         }
-        w.fates[i] = .Some(try read_stored(m.payload))
+        let fate = try read_stored(m.payload)
+        // Another copy was never answered. Maybe that one was stored, and the server has forgotten
+        // its id because somebody replaced the message since. So this refusal proves nothing.
+        if fate is .Err(e) && e.is_conflict() && w.unheard[i] > 0 { fate = .Err(.Conn(.Closed)) }
+        w.fates[i] = .Some(fate)
         true
     }
 }

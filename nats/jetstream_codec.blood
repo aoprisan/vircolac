@@ -368,6 +368,8 @@ pub struct Delivery {
     pub pending: u64
     /// When it was stored, in nanoseconds since 1970.
     pub time: u64
+    /// Counts what the consumer has sent. A gap means that something got lost.
+    priv place: u64
 }
 
 /// Everything about a delivery stands in the subject for its acknowledgement:
@@ -384,6 +386,7 @@ priv fn read_delivery(m: Message) -> Delivery fails { Error } {
         consumer: parts[at + 1].clone()
         attempt: digits(parts[at + 2])?
         sequence: digits(parts[at + 3])?
+        place: digits(parts[at + 4])?
         time: digits(parts[at + 5])?
         pending: digits(parts[at + 6])?
     }
