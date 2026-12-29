@@ -1,0 +1,77 @@
+/// How many messages a flow has asked for, and what became of them. Pure: no I/O.
+///
+/// A flow asks for messages in batches, each called a pull. Messages don't say which pull they
+/// belong to, only the server's notices do, so all pulls share one count.
+namespace vircolac.nats
+
+/// Not public. It has no `priv` because Blood would then refuse its methods in other files.
+@derive(Copy)
+struct Pull {
+    /// How many messages to keep on the way or unread.
+    priv ahead: u64
+    /// How many were asked for and not read yet.
+    priv coming: u64
+    priv last: u64
+    /// Notices about pulls before this one don't count any more.
+    priv floor: u64
+    /// Goes up with everything that arrives.
+    priv heard: u64
+    /// The connection the pulls were sent on. The server forgets them with it.
+    priv era: u64
+    /// The server refused, so somebody waits a little before the next pull.
+    priv resting: bool
+}
+
+/// What a notice of the server means.
+@derive(Copy, Eq, Show)
+priv enum Notice {
+    Fine
+    /// Ask again after a pause.
+    Rest
+    /// Nobody answers for this consumer. It may be gone, or the server is just starting.
+    Nobody
+    /// Asking again won't help.
+    Hopeless
+}
+
+fn Pull.new(ahead: u64, era: u64) -> Pull { Pull { ahead: std.num.max(ahead, 1), coming: 0, last: 0, floor: 1, heard: 0, era, resting: false } }
+
+/// The number and size of the next pull, if it is time for one. Not for every single message: at
+/// half of what is wanted.
+fn Pull.ask(mut p: Pull, era: u64) -> Option<(u64, u64)> {
+    if era != p.era {
+        p.era = era
+        p.forget()
+    }
+    if p.resting || p.coming > p.ahead / 2 { return .None }
+    let batch = p.ahead - p.coming
+    p.last += 1
+    p.coming = p.ahead
+    .Some((p.last, batch))
+}
+
+/// Nothing that was asked for will come. If it still does, that only makes a few too many.
+fn Pull.forget(mut p: Pull) {
+    p.coming = 0
+    p.floor = p.last + 1
+}
+
+fn Pull.message(mut p: Pull) {
+    p.heard += 1
+    if p.coming > 0 { p.coming -= 1 }
+}
+
+/// `left` is how many messages of the pull won't come any more, if the server says so.
+fn Pull.notice(mut p: Pull, number: u64, status: u64, reason: str, left: Option<u64>) -> Notice {
+    p.heard += 1
+    if status == 100 { return .Fine }
+    let hopeless = status == 400 || status == 409 && (reason.starts_with("Consumer ") || reason.starts_with("Exceeded MaxRequest"))
+    if hopeless { return .Hopeless }
+    if number < p.floor { return .Fine }
+    if left is .Some(n) {
+        p.coming = if n < p.coming { p.coming - n } else { 0 }
+        return .Fine
+    }
+    p.forget()
+    if status == 503 { .Nobody } else { .Rest }
+}

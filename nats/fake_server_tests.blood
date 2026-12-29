@@ -64,7 +64,7 @@ priv fn serve(f: Fake, script: Script) needs { std.sys.Net, std.tasks.Tasks } {
         }
         if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
     }
-    let _done: Option<()> = try serve_one(fd, script, f.log)
+    let _done: Option<()> = try serve_one(fd, script, f.log, f.js)
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -72,6 +72,7 @@ priv fn serve_one(
     fd: std.os.Fd,
     script: Script,
     log: std.sync.Mutex<Log>,
+    js: std.sync.Mutex<FakeStream>,
 ) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
     let hello = "INFO {\"server_id\":\"fake\",\"max_payload\":${script.max_payload},\"headers\":${script.headers},\"tls_required\":${script.tls_required}}\r\n"
     if script.ping_first { hello.push("PING\r\n") }
@@ -80,11 +81,14 @@ priv fn serve_one(
     let subs: Vec<FakeSub> = []
     let greeted = false
     let hushed = script.mute
+    // It forgets pulls with the connection.
+    js.with { mut j => j.pulls = [] }
     loop {
         let raw = std.bytes.Bytes.new()
         let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
                 std.tasks.sleep(std.time.millis(1))?
+                if !hushed { say(fd, script, route(subs, js.with { mut j => j.tick() }))? }
                 continue
             }
             e => fail e
@@ -125,6 +129,12 @@ priv fn serve_one(
                     if subject == HUSH { hushed = true }
                     if subject == DUCK {
                         out.push_str("INFO {\"max_payload\":1024,\"headers\":true,\"ldm\":true,\"connect_urls\":[\"127.0.0.1:4223\"]}\r\n")
+                    }
+                    if is_stored(subject) {
+                        let (answers, hang_up) = js.with { mut j => j.take(subject, reply, headers, payload) }
+                        say(fd, script, route(subs, answers))?
+                        if hang_up { return }
+                        continue
                     }
                     let m = Message { subject: subject.clone(), reply: reply.clone(), headers: headers.clone(), status: .None, payload: payload.clone() }
                     for s in mut subs {
@@ -174,17 +184,19 @@ priv fn filter_matches(filter: str, subject: str) -> bool {
 priv struct Fake {
     listener: std.os.Fd
     log: std.sync.Mutex<Log>
+    js: std.sync.Mutex<FakeStream>
 }
 
 priv fn fake_open() -> Fake needs { std.sys.Net } fails { std.sys.IoError } { fake_open_at(4222)? }
 
 priv fn fake_open_at(port: vircolac.Port) -> Fake needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
-    Fake { listener, log: std.sync.Mutex.new(Log { ops: [] }) }
+    Fake { listener, log: std.sync.Mutex.new(Log { ops: [] }), js: std.sync.Mutex.new(FakeStream {}) }
 }
 
 priv fn fake_close(move f: Fake) needs { std.sys.Net } {
-    let Fake { listener, log } = move f
+    let Fake { listener, log, js } = move f
+    let _ = std.sync.Mutex.into_inner(move js)
     std.sys.Net.close_quiet(move listener)
     let _ = std.sync.Mutex.into_inner(move log)
 }

@@ -23,6 +23,9 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 13. **SignalR.** `signalr/`: `address.blood`, `http.blood`, `websocket.blood` and `hub.blood` are pure, and checked against the examples of RFC 6455 and of the specification in `dotnet/aspnetcore`. `connection.blood` negotiates and shakes hands, `client.blood` is the client. `examples/signalr-server` is a real server in C# for the self-check. Checked by hand against ASP.NET Core 10.0: plain and TLS, cut connections (58 in 15 seconds), and `kill -9` of the server, all under load and without a wrong answer. **Not checked: Azure SignalR Service.**
 
+14. **JetStream.** In `nats/`: `jetstream_codec.blood` (pure: settings, answers, where a delivery stands) is checked against what a real server says, `pull.blood` (pure) counts what a flow still expects, `jetstream.blood` manages and publishes, `flow.blood` reads. The simulated server has a small stream that outlives connections, and loses answers on cue. Checked by hand against nats-server 2.10.22 and 2.15.4: 38 cut connections in ten seconds, and `kill -9` of the server three times, all under load. Nothing confirmed was missing, nothing was stored twice, nothing stayed unread. **Not checked: a cluster**, so moving leaders only happen in the simulation.
+
 ## Next
 
-Try `iothub` on a real hub: `just iothub-selfcheck` is made for that. Nothing else is decided.
+- The key-value store on top of JetStream.
+- Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

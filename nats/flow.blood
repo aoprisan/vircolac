@@ -1,0 +1,221 @@
+/// Reading from a consumer: a steady flow, or a few messages at a time.
+namespace vircolac.nats
+
+@derive(Copy)
+pub struct FlowOptions {
+    /// How many messages to ask for before they are needed. The time to acknowledge one starts when
+    /// the server sends it, so all of these have to be done within the consumer's `ack_wait`.
+    pub ahead: u64 = 100
+    /// How often the server says that it is still there. After two silent spells the client asks again.
+    pub heartbeat: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+}
+
+/// A steady flow of messages from a consumer. It goes on after a reconnect. Several tasks can read
+/// from one, and several clients from one consumer: each message goes to one of them.
+///
+/// Give it back with `Client.end_flow`.
+pub struct Flow {
+    priv js: JetStream
+    priv stream: str
+    priv consumer: str
+    priv heartbeat: u64
+    /// The number of the pull follows after a dot.
+    priv inbox: str
+    priv sub: Subscription
+    priv pull: std.sync.Mutex<Pull>
+}
+
+/// How long to wait before asking again when the server refused.
+const REST: std.time.Duration = std.time.Duration { ns: 250_000_000 }
+
+/// Starts to read from a consumer, which has to exist.
+pub fn JetStream.flow(js: JetStream, c: Client, stream: str, consumer: str, options: FlowOptions) -> Flow needs { std.tasks.Tasks } fails { Error } {
+    let _ = js.consumer(c, stream, consumer)?
+    let inbox = private_inbox(c)
+    let ahead = std.num.max(options.ahead, 1)
+    // The server takes half a second at least.
+    let heartbeat = std.num.max(options.heartbeat.ns, 500_000_000).to_u64()
+    let sub = c.subscribe("$inbox.*", SubscribeOptions { capacity: ahead * 2 + 64 })?
+    let f = Flow { js: js.clone(), stream: stream.clone(), consumer: consumer.clone(), heartbeat, inbox, sub, pull: std.sync.Mutex.new(Pull.new(ahead, c.reconnects())) }
+    // Only fails if the client has stopped, which `next` reports too.
+    refill(f, c) ?? ()
+    f
+}
+
+/// Asks for more messages if it is time to.
+priv fn refill(f: Flow, c: Client) fails { Error } {
+    // The connection may have changed.
+    let era = c.reconnects()
+    let pull = f.pull.with { mut p => p.ask(era) }
+    if pull is .Some((number, batch)) {
+        let body = "{\"batch\":$batch,\"expires\":${f.heartbeat * 6},\"idle_heartbeat\":${f.heartbeat}}"
+        c.publish_with(next_subject(f.js, f.stream, f.consumer), std.bytes.of_str(body), PublishOptions { reply: .Some("${f.inbox}.$number") })?
+    }
+}
+
+/// The next message, waiting for one. `.None` once the client has stopped, or when the calling
+/// task is cancelled. Fails with `.Api` if the consumer or its stream is gone.
+pub fn Flow.next(f: Flow, c: Client) -> Option<Delivery> needs { std.tasks.Tasks } fails { Error } { wait(f, c, .None)? }
+
+/// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time.
+pub fn Flow.next_within(f: Flow, c: Client, limit: std.time.Duration) -> Option<Delivery> needs { std.tasks.Tasks } fails { Error } {
+    wait(f, c, .Some(std.num.max(limit.ns, 0).to_u64()))?
+}
+
+priv fn wait(f: Flow, c: Client, limit: Option<u64>) -> Option<Delivery> needs { std.tasks.Tasks } fails { Error } {
+    let slice = std.num.min(f.heartbeat / 4, LOOK * 5)
+    let quiet: u64 = 0
+    let waited: u64 = 0
+    let heard = f.pull.with { mut p => p.heard }
+    loop {
+        refill(f, c)?
+        let step = if limit is .Some(l) { std.num.min(slice, std.num.max(l - std.num.min(waited, l), 1)) } else { slice }
+        let got = try f.sub.next_within(std.time.Duration { ns: step.to_i64() })
+        if got is .Ok(.None) { return .None }
+        if got is .Ok(.Some(m)) {
+            let found = take(f, c, m)?
+            if found is .Some(d) { return .Some(d.clone()) }
+            continue
+        }
+        waited += step
+        if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
+        quiet += step
+        let now = f.pull.with { mut p => p.heard }
+        // Another task may have heard something.
+        if now != heard { quiet = 0 }
+        heard = now
+        if quiet >= f.heartbeat * 2 {
+            quiet = 0
+            f.pull.with { mut p => p.forget() }
+            still_there(f.js, c, f.stream, f.consumer)?
+        }
+    }
+}
+
+/// Sorts messages from notices.
+priv fn take(f: Flow, c: Client, m: Message) -> Option<Delivery> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(status) = m.status else {
+        f.pull.with { mut p => p.message() }
+        return .Some(read_delivery(m)?)
+    }
+    let number = if m.subject.starts_with(f.inbox) && m.subject.len() > f.inbox.len() { (try std.num.parse_u64(m.subject[f.inbox.len() + 1..])).ok() ?? 0 } else { 0 }
+    let left: Option<u64> = if m.headers.first("Nats-Pending-Messages") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None }
+    let meaning = f.pull.with { mut p =>
+        let n = p.notice(number, status.to_u64(), m.reason, left)
+        if n is .Rest || n is .Nobody { p.resting = true }
+        n
+    }
+    match meaning {
+        .Fine => return .None,
+        .Hopeless => fail .Api { code: status.to_u64(), err_code: 0, reason: m.reason.clone() },
+        _ => {}
+    }
+    defer f.pull.with { mut p => p.resting = false }
+    if meaning is .Nobody { still_there(f.js, c, f.stream, f.consumer)? }
+    std.tasks.sleep(REST) ?? ()
+    .None
+}
+
+/// Fails if the server says that the consumer or the stream is gone. It may also just not be ready,
+/// and it doesn't answer pulls for a consumer that it doesn't know.
+priv fn still_there(js: JetStream, c: Client, stream: str, consumer: str) needs { std.tasks.Tasks } fails { Error } {
+    if (try js.consumer(c, stream, consumer)) is .Err(e) && e is .Api { code: 404, .. } { fail e.clone() }
+}
+
+/// Ends a flow. Messages that nobody has read go back to the server, so that others get them soon.
+pub fn Client.end_flow(c: Client, move f: Flow) {
+    let Flow { sub, pull, js: _, stream: _, consumer: _, heartbeat: _, inbox: _ } = move f
+    while sub.inbox.try_recv() is .Ok(m) {
+        if m.status is .None && m.reply is .Some(to) { c.publish(to, b"-NAK") ?? () }
+    }
+    c.unsubscribe(move sub)
+    let _ = std.sync.Mutex.into_inner(move pull)
+}
+
+/// Asks for up to `count` messages and waits until all are there or `limit` is over. Returns what
+/// has come, which can be nothing. With a limit of zero, it only takes what is there already.
+pub fn JetStream.fetch(js: JetStream, c: Client, stream: str, consumer: str, count: u64, limit: std.time.Duration) -> Vec<Delivery> needs { std.tasks.Tasks } fails { Error } {
+    check_name(stream)?
+    check_name(consumer)?
+    let all: Vec<Delivery> = []
+    if count == 0 { return all }
+    let inbox = private_inbox(c)
+    let sub = c.subscribe(inbox, SubscribeOptions { capacity: count + 8 })?
+    defer c.unsubscribe(move sub)
+    let era = c.reconnects()
+    let time = std.num.max(limit.ns, 0).to_u64()
+    // Too short a time isn't worth a heartbeat.
+    let beat = if time < 400_000_000 { 0 } else { std.num.min(time / 4, 1_000_000_000) }
+    let body = if time == 0 { "{\"batch\":$count,\"no_wait\":true}" } else if beat == 0 { "{\"batch\":$count,\"expires\":$time}" } else { "{\"batch\":$count,\"expires\":$time,\"idle_heartbeat\":$beat}" }
+    c.publish_with(next_subject(js, stream, consumer), std.bytes.of_str(body), PublishOptions { reply: .Some(inbox.clone()) })?
+    // The server says when the time is up. This is for when it doesn't.
+    let most = if beat == 0 { time + 500_000_000 } else { beat * 3 }
+    let quiet: u64 = 0
+    while all.len() < count {
+        match (try sub.next_within(std.time.Duration { ns: LOOK.to_i64() })) {
+            .Ok(.Some(m)) => {
+                quiet = 0
+                let .Some(status) = m.status else {
+                    all.push(read_delivery(m)?)
+                    continue
+                }
+                if status == 100 { continue }
+                if status == 404 || status == 408 || !all.is_empty() { break }
+                if status == 503 {
+                    still_there(js, c, stream, consumer)?
+                    fail .NoResponders
+                }
+                fail .Api { code: status.to_u64(), err_code: 0, reason: m.reason.clone() }
+            }
+            .Ok(.None) => {
+                if all.is_empty() { fail c.stopped() ?? .Conn(.Cancelled) }
+                break
+            }
+            .Err(_) => {
+                quiet += LOOK
+                let broken = c.reconnects() != era
+                if !broken && quiet < most { continue }
+                if !all.is_empty() { break }
+                still_there(js, c, stream, consumer)?
+                fail .Conn(if broken { .Closed } else { .Timeout })
+            }
+        }
+    }
+    all
+}
+
+// Acknowledging.
+
+/// The work is done. This only queues the acknowledgement: if it gets lost, the message comes again.
+pub fn Delivery.ack(d: Delivery, c: Client) fails { Error } { c.respond(d.message, b"+ACK")? }
+
+/// The same, but waits until the server knows. After it, the message won't come again.
+pub fn Delivery.ack_confirmed(d: Delivery, c: Client, limit: std.time.Duration) needs { std.tasks.Tasks } fails { Error } {
+    let .Some(to) = d.message.reply else { fail .Invalid(.Reply) }
+    let _ = c.request(to, b"+ACK", limit)?
+}
+
+/// Gives the message back. It comes again after `delay`.
+pub fn Delivery.retry(d: Delivery, c: Client, delay: std.time.Duration) fails { Error } {
+    let ns = std.num.max(delay.ns, 0)
+    c.respond(d.message, std.bytes.of_str(if ns == 0 { "-NAK" } else { "-NAK {\"delay\":$ns}" }))?
+}
+
+/// Still at it: starts the time to acknowledge the message again.
+pub fn Delivery.working(d: Delivery, c: Client) fails { Error } { c.respond(d.message, b"+WPI")? }
+
+/// This message can't be handled, and must not come again. The server announces the reason.
+pub fn Delivery.reject(d: Delivery, c: Client, reason: str) fails { Error } {
+    c.respond(d.message, std.bytes.of_str(if reason.is_empty() { "+TERM" } else { "+TERM $reason" }))?
+}
+
+/// A reply subject for more than one answer. Nobody can guess it, and `Client.request` doesn't use it.
+priv fn private_inbox(c: Client) -> str {
+    let n = c.subs.with { mut r =>
+        r.last += 1
+        r.last
+    }
+    "${c.inbox}.more.$n"
+}
+
+priv fn next_subject(js: JetStream, stream: str, consumer: str) -> str { "${prefix(js)}.CONSUMER.MSG.NEXT.$stream.$consumer" }

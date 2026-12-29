@@ -80,22 +80,24 @@ priv fn deliver(
     let body_end = body_at + total
     if raw.len() < body_end + 2 { return .More }
     if raw[body_end] != '\r' || raw[body_end + 1] != '\n' { fail .BadLine }
-    let (status, headers) = parse_headers(raw[body_at..body_at + head])
+    let (status, reason, headers) = parse_headers(raw[body_at..body_at + head])
     let message = Message {
         subject: std.text.from_utf8_lossy(subject)
         reply
         headers
         status
         payload: raw[body_at + head..body_end].to_vec()
+        reason
     }
     .Frame { value: .Deliver { sid, message }, used: body_end + 2 }
 }
 
 /// Reads a header block. It came from another client, and the server doesn't check it, so lines
 /// that make no sense are skipped: a stranger's bad message must not cost us the connection.
-priv fn parse_headers(block: [u8]) -> (Option<u16>, Headers) {
+priv fn parse_headers(block: [u8]) -> (Option<u16>, str, Headers) {
     let headers = Headers.new()
     let status: Option<u16> = .None
+    let reason = ""
     let at: u64 = 0
     let first = true
     while at < block.len() {
@@ -104,8 +106,9 @@ priv fn parse_headers(block: [u8]) -> (Option<u16>, Headers) {
         let line = block[start..end]
         if first {
             first = false
-            if !line.starts_with(b"NATS/1.0") { return (.None, move headers) }
+            if !line.starts_with(b"NATS/1.0") { return (.None, "", move headers) }
             status = parse_status(line[8..])
+            if status is .Some(_) { reason = std.text.from_utf8_lossy(line[8..].trim_ascii()[3..].trim_ascii()) }
             continue
         }
         let colon = line.find_byte(0, line.len(), ':')
@@ -115,7 +118,7 @@ priv fn parse_headers(block: [u8]) -> (Option<u16>, Headers) {
             value: std.text.from_utf8_lossy(line[colon + 1..].trim_ascii())
         })
     }
-    (status, move headers)
+    (status, reason, move headers)
 }
 
 priv fn parse_status(rest: [u8]) -> Option<u16> {

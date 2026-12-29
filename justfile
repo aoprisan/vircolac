@@ -34,6 +34,10 @@ example-secure *args:
 selfcheck:
     blood run vircolac.examples.selfcheck.main
 
+# The same for JetStream. Needs `nats-server -js`
+jetstream-selfcheck *args:
+    blood run vircolac.examples.jetstream_selfcheck.main -- {{args}}
+
 # The rest needs an MQTT broker, such as Mosquitto, on localhost:1883
 
 example-mqtt-publish topic text:

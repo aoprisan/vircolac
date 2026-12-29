@@ -31,6 +31,10 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - `Channel.recv` fails at once in a cancelled scope while the channel is still open. A loop that waits on one must stop on failure, or it spins.
 - The VM stops a test after 64 MiB of allocations, and idle polling uses them up. Keep simulated waits under a second.
 - A closure as the last expression of a `loop` in a function that returns a value is refused as a type mismatch. Bind it: `let _ = m.with { .. }`.
+- When `with_timeout` runs out, a wait on a channel inside it fails with `.Closed` like one that is over, and the timeout itself isn't always raised. Decide by `c.stopped()`, not by `.Closed`.
+- A channel closes when its last `Sink` is released. If sinks come and go, keep one of your own (`keeper` in `nats/jetstream.blood`).
+- JetStream doesn't answer pulls for a consumer that it doesn't know: silence. Ask for the consumer's info to find out.
+- A filter with wildcards must not go into the subject of `CONSUMER.CREATE`; the body is enough.
 - Core NATS ignores a second `SUB` with a known number, checked on 2.10.22. Subscribing again relies on it.
 - One simulated TLS handshake takes much of a test's 64 MiB. Do one or two per test. A test that ends with "byte cap spent" may also be waiting for a fake server that never started.
 - `tls.cert_leaf_p256` refuses wildcard names.

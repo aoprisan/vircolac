@@ -39,9 +39,10 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/nats.tar.gz" "https://github.com/nats-io/nats-server/releases/download/v$NATS_VERSION/nats-server-v$NATS_VERSION-linux-amd64.tar.gz"
           echo "$NATS_SHA256  $RUNNER_TEMP/nats.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/nats.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -a 127.0.0.1 &
+          "$RUNNER_TEMP/nats-server-v$NATS_VERSION-linux-amd64/nats-server" -js -sd "$RUNNER_TEMP/jetstream" -a 127.0.0.1 &
           sleep 2
           blood run vircolac.examples.selfcheck.main -- nats://127.0.0.1:4222
+          blood run vircolac.examples.jetstream_selfcheck.main -- nats://127.0.0.1:4222
       - name: Against Mosquitto
         run: |
           sudo apt-get update

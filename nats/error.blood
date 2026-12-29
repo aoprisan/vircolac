@@ -18,6 +18,8 @@ pub enum Invalid {
     Reply
     Queue
     Header
+    /// The name of a stream or consumer, or of a message to keep apart from others.
+    Name
 }
 
 /// Everything a client call can fail with.
@@ -34,4 +36,8 @@ pub enum Error {
     NoResponders
     /// This server doesn't support headers. Nothing was sent.
     NoHeaders
+    /// JetStream refused a call. `err_code` says exactly why, and is listed in the server's `errors.json`.
+    Api { code: u64, err_code: u64, reason: str }
+    /// JetStream answered with something that makes no sense.
+    BadReply
 }
