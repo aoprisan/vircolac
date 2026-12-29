@@ -1,0 +1,88 @@
+/// The server's side of the protocol, for tests only: what the client writes is read back here,
+/// and what the client reads is written here. The fake server uses it too.
+namespace vircolac.nats
+
+@derive(Eq, Show)
+priv enum ClientOp {
+    Connect { json: str }
+    Publish { subject: str, reply: Option<str>, headers: Headers, payload: Vec<u8> }
+    Subscribe { filter: str, queue: Option<str>, sid: Sid }
+    Unsubscribe { sid: Sid, after: Option<u64> }
+    Ping
+    Pong
+}
+
+priv fn server_decode(raw: [u8]) -> vircolac.Step<ClientOp> fails { ProtocolError } {
+    let end = raw.find_byte(0, raw.len(), '\n')
+    if end == raw.len() { return .More }
+    if end == 0 || raw[end - 1] != '\r' { fail .BadLine }
+    let line = std.text.from_utf8_lossy(raw[0..end - 1])
+    let used = end + 1
+    let f = line.split(" ")
+    match f[0] {
+        "PING" => .Frame { value: .Ping, used },
+        "PONG" => .Frame { value: .Pong, used },
+        "CONNECT" => .Frame { value: .Connect { json: line[8..].clone() }, used },
+        "SUB" => {
+            let queue: Option<str> = if f.len() == 4 { .Some(f[2].clone()) } else { .None }
+            let sid = test_sid(f[f.len() - 1])?
+            .Frame { value: .Subscribe { filter: f[1].clone(), queue, sid }, used }
+        }
+        "UNSUB" => {
+            let after: Option<u64> = if f.len() == 3 { .Some(test_number(f[2])?) } else { .None }
+            .Frame { value: .Unsubscribe { sid: test_sid(f[1])?, after }, used }
+        }
+        "PUB" => server_decode_publish(raw, f, used, 1)?,
+        "HPUB" => server_decode_publish(raw, f, used, 2)?,
+        _ => fail .UnknownOp,
+    }
+}
+
+priv fn server_decode_publish(raw: [u8], f: Vec<str>, at: u64, sizes: u64) -> vircolac.Step<ClientOp> fails { ProtocolError } {
+    let reply: Option<str> = if f.len() == sizes + 3 { .Some(f[2].clone()) } else { .None }
+    let total = test_number(f[f.len() - 1])?
+    let head = if sizes == 2 { test_number(f[f.len() - 2])? } else { 0 }
+    let end = at + total
+    if raw.len() < end + 2 { return .More }
+    if raw[end] != '\r' || raw[end + 1] != '\n' { fail .BadLine }
+    let headers = Headers.new()
+    if head > 0 {
+        let block = std.text.from_utf8_lossy(raw[at..at + head])
+        if !block.starts_with("NATS/1.0\r\n") || !block.ends_with("\r\n\r\n") { fail .BadLine }
+        let rows = block[10..block.len() - 4].clone()
+        for row in rows.split("\r\n") {
+            let colon = row.find(": ") catch { std.NotFound { .. } => fail .BadLine }
+            headers.add(row[..colon].clone(), row[colon + 2..].clone())
+        }
+    }
+    let payload = raw[at + head..end].to_vec()
+    .Frame { value: .Publish { subject: f[1].clone(), reply, headers, payload }, used: end + 2 }
+}
+
+priv fn test_number(s: str) -> u64 fails { ProtocolError } {
+    std.num.parse_u64(s) catch { _ => fail .BadLine }
+}
+
+priv fn test_sid(s: str) -> Sid fails { ProtocolError } { Sid.check(test_number(s)?) ?? { fail .BadLine } }
+
+priv fn server_write_message(mut out: std.bytes.Bytes, sid: Sid, m: Message) {
+    let head = std.bytes.Bytes.new()
+    if m.status is .Some(code) { head.push_str("NATS/1.0 ${code.to_u64()}\r\n") }
+    if m.status is .None && !m.headers.is_empty() { head.push_str("NATS/1.0\r\n") }
+    for h in m.headers.pairs { head.push_str("${h.name}: ${h.value}\r\n") }
+    if !head.is_empty() { head.push_str("\r\n") }
+    out.push_str(if head.is_empty() { "MSG " } else { "HMSG " })
+    out.push_str("${m.subject} ")
+    out.push_u64(sid)
+    out.push_byte(' ')
+    if m.reply is .Some(r) { out.push_str("$r ") }
+    if !head.is_empty() {
+        out.push_u64(head.len())
+        out.push_byte(' ')
+    }
+    out.push_u64(head.len() + m.payload.len())
+    out.push_str("\r\n")
+    out.push_bytes(head)
+    out.push_bytes(m.payload)
+    out.push_str("\r\n")
+}

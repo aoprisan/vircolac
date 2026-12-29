@@ -1,0 +1,21 @@
+namespace vircolac.nats
+
+/// The server sent something that isn't the NATS protocol. The connection can't be used after it.
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    UnknownOp
+    /// A control line with missing, extra or malformed fields.
+    BadLine
+    BadInfo
+    LineTooLong
+    PayloadTooLarge
+}
+
+/// An argument the protocol can't carry. Nothing was sent.
+@derive(Copy, Eq, Show)
+pub enum Invalid {
+    Subject
+    Reply
+    Queue
+    Header
+}

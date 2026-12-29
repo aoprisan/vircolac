@@ -1,0 +1,266 @@
+namespace vircolac.nats
+
+priv fn one(raw: [u8]) -> Result<ServerOp, ProtocolError> {
+    match move (try decode(raw, Limits {})) {
+        .Ok(.Frame { value, used }) => {
+            assert used == raw.len()
+            .Ok(value)
+        }
+        .Ok(.More) => .Err(.BadLine),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn refused(raw: [u8]) -> Option<ProtocolError> { (try decode(raw, Limits {})).err() }
+
+priv fn is_more(raw: [u8]) -> bool { (try decode(raw, Limits {})) is .Ok(.More) }
+
+priv fn plain(subject: str, reply: Option<str>, payload: str) -> Message {
+    Message { subject: subject.clone(), reply: reply.clone(), headers: Headers.new(), status: .None, payload: std.bytes.of_str(payload) }
+}
+
+// The examples in the protocol reference.
+
+test "reads the INFO example" {
+    let raw = "INFO {\"server_id\":\"Zk0\",\"version\":\"1.2.0\",\"proto\":1,\"go\":\"go1.10.3\",\"host\":\"0.0.0.0\",\"port\":4222,\"max_payload\":1048576,\"client_id\":2392}\r\n"
+    let got = one(std.bytes.of_str(raw))
+    assert got is .Ok(.Info(_))
+    if got is .Ok(.Info(info)) {
+        assert info.server_id == "Zk0"
+        assert info.max_payload == 1048576
+        assert info.proto == 1
+        assert !info.headers && !info.tls_required && !info.lame_duck
+        assert info.connect_urls.is_empty()
+    }
+}
+
+test "reads cluster and shutdown news from INFO" {
+    let info = Info.parse(b"{\"max_payload\":10,\"connect_urls\":[\"10.0.0.184:4333\",\"a:1\"],\"ldm\":true,\"headers\":true}")?
+    assert info.connect_urls == ["10.0.0.184:4333", "a:1"]
+    assert info.lame_duck && info.headers
+}
+
+test "reads the MSG examples" {
+    assert one(b"MSG FOO.BAR 9 11\r\nHello World\r\n") == .Ok(.Deliver { sid: 9, message: plain("FOO.BAR", .None, "Hello World") })
+    assert one(b"MSG FOO.BAR 9 GREETING.34 11\r\nHello World\r\n") ==
+        .Ok(.Deliver { sid: 9, message: plain("FOO.BAR", .Some("GREETING.34"), "Hello World") })
+    assert one(b"msg \t a  1 0\r\n\r\n") == .Ok(.Deliver { sid: 1, message: plain("a", .None, "") })
+}
+
+test "reads the HMSG example" {
+    let m = plain("FOO.BAR", .Some("BAZ.69"), "Hello World")
+    m.headers.add("FoodGroup", "vegetable")
+    assert one(b"HMSG FOO.BAR 9 BAZ.69 34 45\r\nNATS/1.0\r\nFoodGroup: vegetable\r\n\r\nHello World\r\n") ==
+        .Ok(.Deliver { sid: 9, message: m })
+}
+
+test "reads a no-responders status" {
+    let got = one(b"HMSG _INBOX.x 1 16 16\r\nNATS/1.0 503\r\n\r\n\r\n")
+    assert got is .Ok(.Deliver { .. })
+    if got is .Ok(.Deliver { sid: _, message }) {
+        assert message.status == .Some(503)
+        assert message.headers.is_empty() && message.payload.is_empty()
+    }
+}
+
+test "reads the one-line operations in any case" {
+    assert one(b"PING\r\n") == .Ok(.Ping)
+    assert one(b"pong\r\n") == .Ok(.Pong)
+    assert one(b"+OK\r\n") == .Ok(.Ok)
+    assert one(b"-ERR 'Unknown Protocol Operation'\r\n") == .Ok(.Err("Unknown Protocol Operation"))
+}
+
+test "refuses malformed input" {
+    assert refused(b"\r\n") == .Some(.UnknownOp)
+    assert refused(b"\n") == .Some(.BadLine)
+    assert refused(b"PING\n") == .Some(.BadLine)
+    assert refused(b"HELLO\r\n") == .Some(.UnknownOp)
+    assert refused(b"MSG a 1\r\n") == .Some(.BadLine)
+    assert refused(b"MSG a 0 1\r\nx\r\n") == .Some(.BadLine)
+    assert refused(b"MSG a 1 r x 1\r\nx\r\n") == .Some(.BadLine)
+    assert refused(b"MSG a 1 -1\r\n") == .Some(.BadLine)
+    assert refused(b"MSG a 1 99999999999999999999999\r\n") == .Some(.BadLine)
+    assert refused(b"MSG a 1 99999999999\r\n") == .Some(.PayloadTooLarge)
+    assert refused(b"MSG a 1 1\r\nxyz\r\n") == .Some(.BadLine)
+    assert refused(b"HMSG a 1 5 4\r\nabcd\r\n") == .Some(.BadLine)
+    assert refused(b"INFO {\r\n") == .Some(.BadInfo)
+    assert refused(b"INFO {}\r\n") == .Some(.BadInfo)
+}
+
+test "gives up on an endless line" {
+    let limits = Limits { max_line: 8 }
+    assert (try decode(b"MSG aaa", limits)) is .Ok(.More)
+    assert (try decode(b"MSG aaaa", limits)) is .Err(.LineTooLong)
+    assert (try decode(b"MSG aaaaaaaa 1 1\r\n", limits)) is .Err(.LineTooLong)
+}
+
+test "a stranger's bad headers don't break the connection" {
+    let got = one(b"HMSG a 1 26 26\r\nNATS/1.0\r\nnocolon\r\nA:b\r\n\r\n\r\n")
+    assert got is .Ok(.Deliver { .. })
+    if got is .Ok(.Deliver { sid: _, message }) {
+        assert message.headers.len() == 1
+        assert message.headers.first("A") == .Some("b")
+    }
+    assert one(b"HMSG a 1 4 4\r\nxxxx\r\n") is .Ok(.Deliver { .. })
+    assert one(b"MSG \xff\xfe 1 1\r\nx\r\n") is .Ok(.Deliver { .. })
+}
+
+test "writes the examples byte for byte" {
+    let out = std.bytes.Bytes.new()
+    let none = Headers.new()
+    write_publish(mut out, "FOO", .None, none, b"Hello NATS!")?
+    write_publish(mut out, "FRONT.DOOR", .Some("JOKE.22"), none, b"Knock Knock")?
+    write_publish(mut out, "NOTIFY", .None, none, b"")?
+    let h = Headers.new()
+    h.add("BREAKFAST", "donut")
+    h.add("BREAKFAST", "eggs")
+    write_publish(mut out, "MORNING.MENU", .None, h, b"Yum!")?
+    write_subscribe(mut out, "FOO", .None, 1)?
+    write_subscribe(mut out, "BAR", .Some("G1"), 44)?
+    write_unsubscribe(mut out, 1, .None)
+    write_unsubscribe(mut out, 1, .Some(5))
+    write_ping(mut out)
+    write_pong(mut out)
+    assert out.to_str()? == "PUB FOO 11\r\nHello NATS!\r\nPUB FRONT.DOOR JOKE.22 11\r\nKnock Knock\r\nPUB NOTIFY 0\r\n\r\nHPUB MORNING.MENU 47 51\r\nNATS/1.0\r\nBREAKFAST: donut\r\nBREAKFAST: eggs\r\n\r\nYum!\r\nSUB FOO 1\r\nSUB BAR G1 44\r\nUNSUB 1\r\nUNSUB 1 5\r\nPING\r\nPONG\r\n"
+}
+
+test "CONNECT is JSON the server can read" {
+    let out = std.bytes.Bytes.new()
+    write_connect(mut out, Hello { name: "a \"b\"\r\n", auth: .UserPassword { user: "u", password: "p" } })
+    let got = server_decode(out)?
+    assert got is .Frame { value: .Connect { .. }, .. }
+    if got is .Frame { value: .Connect { json }, used: _ } {
+        let c = std.json.Cursor.new(std.bytes.of_str(json))
+        assert c.field("name")?.as_str()? == "a \"b\"\r\n"
+        assert c.field("user")?.as_str()? == "u"
+        assert c.field("pass")?.as_str()? == "p"
+        assert !c.field("verbose")?.as_bool()?
+        assert c.field("headers")?.as_bool()? && c.field("no_responders")?.as_bool()?
+        assert c.field("protocol")?.as_u64()? == 1
+    }
+}
+
+test "arguments can't smuggle in a second command" {
+    let out = std.bytes.Bytes.new()
+    let none = Headers.new()
+    for bad in ["", "a b", "a\r\nPING", "a..b", ".a", "a.", "a.*", ">"] {
+        assert (try write_publish(mut out, bad, .None, none, b"")) is .Err(.Subject)
+        assert (try write_publish(mut out, "ok", .Some(bad.clone()), none, b"")) is .Err(.Reply)
+    }
+    for bad in ["a b", "a.>.b", "a\n"] { assert (try write_subscribe(mut out, bad, .None, 1)) is .Err(.Subject) }
+    assert (try write_subscribe(mut out, "a", .Some("q 7\r\nSUB b"), 1)) is .Err(.Queue)
+    for bad in [("a:b", "v"), ("", "v"), ("a b", "v"), ("a", "v\r\nX: y")] {
+        let h = Headers.new()
+        h.add(bad.0, bad.1)
+        assert (try write_publish(mut out, "ok", .None, h, b"")) is .Err(.Header)
+    }
+    assert out.is_empty()
+    assert is_filter("foo.*.baz") && is_filter("foo.>") && is_filter(">") && is_subject("foo*.bar")
+}
+
+// Properties.
+
+priv fn draw_word(mut t: std.Tape, alphabet: str, min: u64, max: u64) -> str {
+    let s = ""
+    for _i in 0..t.uint_span(min, max) {
+        let at = t.pick(alphabet.len())
+        s.push(alphabet[at..at + 1])
+    }
+    s
+}
+
+priv fn draw_subject(mut t: std.Tape) -> str {
+    let s = draw_word(mut t, "abcXYZ019_-$", 1, 6)
+    for _i in 0..t.pick(3) { s.push(".${draw_word(mut t, "abcXYZ019_-$", 1, 6)}") }
+    s
+}
+
+priv fn draw_message(mut t: std.Tape) -> Message {
+    let subject = draw_subject(mut t)
+    let reply: Option<str> = if t.pick(2) == 0 { .None } else { .Some(draw_subject(mut t)) }
+    let headers = Headers.new()
+    for _i in 0..t.pick(4) {
+        let name = draw_word(mut t, "abAB-_1", 1, 5)
+        let value = draw_word(mut t, "xy:z/,", 0, 8)
+        headers.add(name, value)
+    }
+    let status: Option<u16> = if t.pick(4) == 0 { .Some(503) } else { .None }
+    let payload: Vec<u8> = []
+    for _i in 0..t.pick(20) { payload.push(t.draw<u8>()) }
+    Message { subject, reply, headers, status, payload }
+}
+
+test "deliveries survive a round trip and any cut" {
+    verify.property(seed: 11, trials: 300) { mut t =>
+        let m = draw_message(mut t)
+        let sid = Sid.check(t.uint_span(1, 100000)) ?? { return true }
+        let out = std.bytes.Bytes.new()
+        server_write_message(mut out, sid, m)
+        let cut = t.pick(out.len())
+        let first = is_more(out.view_range(0, cut))
+        first && one(out) == .Ok(.Deliver { sid, message: m })
+    }
+}
+
+test "publishes survive a round trip through the server's decoder" {
+    verify.property(seed: 12, trials: 300) { mut t =>
+        let m = draw_message(mut t)
+        let out = std.bytes.Bytes.new()
+        if (try write_publish(mut out, m.subject, m.reply, m.headers, m.payload)) is .Err(_) { return false }
+        let len = out.len()
+        match move (try server_decode(out)) {
+            .Ok(.Frame { value, used }) => {
+                used == len && value == .Publish { subject: m.subject.clone(), reply: m.reply.clone(), headers: m.headers.clone(), payload: m.payload.clone() }
+            }
+            _ => false,
+        }
+    }
+}
+
+test "frames arriving in any pieces decode in order" {
+    verify.property(seed: 13, trials: 200) { mut t =>
+        let sent: Vec<Message> = []
+        let wire = std.bytes.Bytes.new()
+        for i in 0..t.uint_span(1, 5) {
+            let m = draw_message(mut t)
+            server_write_message(mut wire, 1, m)
+            if i % 2 == 0 { wire.push_str("PING\r\n") }
+            sent.push(m)
+        }
+        let got: Vec<Message> = []
+        let frames = vircolac.FrameBuffer.new()
+        let at: u64 = 0
+        while at < wire.len() {
+            let n = std.num.min(t.uint_span(1, 40), wire.len() - at)
+            frames.push(wire.view_range(at, at + n))
+            at += n
+            loop {
+                let next: Option<ServerOp> = frames.next<ServerOp, ProtocolError>({ raw => decode(raw, Limits {})? }) catch { ProtocolError.UnknownOp | ProtocolError.BadLine | ProtocolError.BadInfo | ProtocolError.LineTooLong | ProtocolError.PayloadTooLarge => return false }
+                match move next {
+                    .Some(.Deliver { sid: _, message }) => got.push(message),
+                    .Some(_) => {}
+                    .None => break,
+                }
+            }
+        }
+        got == sent && frames.pending() == 0
+    }
+}
+
+test "arbitrary bytes never trap" {
+    verify.property(seed: 14, trials: 2000) { mut t =>
+        let raw: Vec<u8> = []
+        let ops = ["", "MSG ", "HMSG ", "INFO ", "-ERR ", "+OK", "HMSG a 1 12 14\r\nNATS/1.0"]
+        raw.append_copy(std.bytes.of_str(ops[t.pick(ops.len())]))
+        let likely = " \r\n\t0123456789a.:{}\"'"
+        for _i in 0..t.pick(40) {
+            let b = if t.pick(3) == 0 { t.draw<u8>() } else { likely.byte(t.pick(likely.len())) }
+            raw.push(b)
+        }
+        match (try decode(raw, Limits {})) {
+            .Ok(.Frame { value: _, used }) => used > 0 && used <= raw.len(),
+            .Ok(.More) => true,
+            .Err(_) => true,
+        }
+    }
+}

@@ -1,0 +1,49 @@
+namespace vircolac
+
+pub type Port = u16 where self >= 1
+
+/// The URL schemes and default port of one protocol, such as `nats` and `tls` on 4222.
+pub struct Scheme {
+    pub plain: str
+    pub tls: str
+    pub port: Port
+}
+
+/// Where to connect, and the credentials the URL carried.
+@derive(Eq)
+pub struct Endpoint {
+    pub host: str
+    pub port: Port
+    pub tls: bool
+    /// Everything before `@` in the URL, still percent-encoded. It can hold a password: don't log it.
+    pub userinfo: str
+}
+
+/// Parses `scheme://[userinfo@]host[:port]`, or a bare `host[:port]`, which means the plain scheme.
+pub fn Endpoint.parse(url: str, scheme: Scheme) -> Endpoint fails { ConnError } {
+    let full: str = if url.contains("://") { url.clone() } else { "${scheme.plain}://$url" }
+    let u = std.url.parse(full) catch { std.Malformed { .. } => fail bad_url(url) }
+    let tls = if u.scheme == scheme.tls { true } else if u.scheme == scheme.plain { false } else { fail bad_url(url) }
+    let host = bare_host(u.host)
+    if host.is_empty() { fail bad_url(url) }
+    let port = match u.port {
+        .Some(p) => Port.check(p) ?? { fail bad_url(url) },
+        .None => scheme.port,
+    }
+    Endpoint { host, port, tls, userinfo: u.userinfo.clone() }
+}
+
+/// Leaves out the userinfo, so it is safe to log.
+pub fn Endpoint.text(e: Endpoint) -> str {
+    if e.host.contains(":") { "[${e.host}]:${e.port.to_u64()}" } else { "${e.host}:${e.port.to_u64()}" }
+}
+
+/// Reports the URL without its userinfo: errors end up in logs.
+priv fn bad_url(url: str) -> ConnError {
+    let from = url.find("@") catch { std.NotFound { .. } => return ConnError.BadUrl { url: url.clone() } }
+    ConnError.BadUrl { url: "***${url[from..]}" }
+}
+
+priv fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}

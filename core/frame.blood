@@ -1,0 +1,50 @@
+namespace vircolac
+
+/// What a protocol decoder made of the bytes received so far.
+pub enum Step<T> {
+    /// Not a whole frame yet.
+    More
+    /// One frame, which took the first `used` bytes.
+    Frame { value: T, used: u64 }
+}
+
+/// Collects bytes as they arrive and hands whole frames to a protocol decoder.
+pub struct FrameBuffer {
+    priv bytes: std.bytes.Bytes
+    priv at: u64
+}
+
+pub fn FrameBuffer.new() -> FrameBuffer {
+    FrameBuffer { bytes: std.bytes.Bytes.new(), at: 0 }
+}
+
+/// Bytes received but not yet decoded.
+pub fn FrameBuffer.pending(b: FrameBuffer) -> u64 { b.bytes.len() - b.at }
+
+pub fn FrameBuffer.push(mut b: FrameBuffer, raw: [u8]) {
+    compact(mut b)
+    b.bytes.push_bytes(raw)
+}
+
+/// The next whole frame, or `.None` until more bytes arrive.
+///
+/// `decode` sees every undecoded byte, so it can be called with a frame cut at any point.
+pub fn FrameBuffer.next<T, E>(mut b: FrameBuffer, decode: [u8] -> Step<T> fails E) -> Option<T> fails E {
+    if b.at == b.bytes.len() { return .None }
+    let step = decode(b.bytes.view_range(b.at, b.bytes.len()))?
+    match move step {
+        .More => .None,
+        .Frame { value, used } => {
+            b.at += used
+            .Some(value)
+        }
+    }
+}
+
+/// Drops decoded bytes once per read instead of once per frame, so many small frames stay cheap.
+priv fn compact(mut b: FrameBuffer) {
+    if b.at > 0 {
+        b.bytes.consume(b.at)
+        b.at = 0
+    }
+}

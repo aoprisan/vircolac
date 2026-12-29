@@ -1,0 +1,27 @@
+namespace vircolac
+
+/// Connection-level failures every protocol shares. Protocols add their own error types on top.
+@derive(Eq, Show)
+pub enum ConnError {
+    /// The server URL is malformed or uses an unknown scheme.
+    BadUrl { url: str }
+    /// The host name did not resolve to an address.
+    Unresolved { host: str }
+    /// The peer closed the connection.
+    Closed
+    /// The operation did not finish in time.
+    Timeout
+    /// TLS was asked for, but the provided transport has none.
+    TlsUnavailable
+    /// The operating system reported a failure during `op`.
+    Io { op: str, reason: str }
+}
+
+pub fn ConnError.from_io(e: std.sys.IoError, op: str) -> ConnError {
+    match e.kind {
+        .TimedOut => .Timeout,
+        .BrokenPipe => .Closed,
+        .UnexpectedEof => .Closed,
+        _ => .Io { op: op.clone(), reason: e.kind.message() },
+    }
+}

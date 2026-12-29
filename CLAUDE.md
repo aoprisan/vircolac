@@ -1,0 +1,27 @@
+# vircolac
+
+Message-broker clients for the Blood language: one repository, one package per protocol. `core` holds shared plumbing, `nats` the NATS client. MQTT, AMQP and Kafka come later.
+
+## Ground rules for Blood
+
+- Blood is pre-alpha and changes every release. Don't write it from memory. The pin is in `workspace.blood`; the docs that match it are in `~/.blood/toolchains/v0.0.25/share/skill/` (`SKILL.md`, `references/`).
+- Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
+- After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
+- Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).
+
+## Design rules
+
+- **Pure codec in the middle.** No `needs`. Untrusted input fails and never traps: check lengths before indexing. Encoders check their arguments, so a subject can't smuggle in a second command.
+- **I/O behind services.** Libraries declare `needs` and never provide a host layer. Only `examples` may.
+- **No generic broker API.** Share plumbing, keep each protocol's API native. `Message` lives in `nats` until a second protocol needs the same shape.
+- **Core may grow, but not break `nats`.** Add to it only what a second protocol will need too.
+- **Refinement types** for ranges the protocol fixes. A limit the server announces at run time, such as `max_payload`, needs a run-time check.
+- **Long-lived work is a loop**, run by a task inside a `scope`. Stored closures can't capture.
+- **TLS is an upgrade of an open connection.** NATS sends `INFO` in plain text first. TLS gets its own package, because it needs `.Fs`.
+
+## Traps found so far
+
+- A workspace member depends on another by name only: `Dep { name: "vircolac", caps: [...] }`. A `.Path` source works locally and is refused once the package is fetched.
+- `std.sim.NetEnv` has its own clock, which `with_timeout` and `std.tasks.sleep` don't move. In tests provide `std.tasks.SimClock` with `std.sim.SimNet` instead.
+- Reading a quiet simulated socket fails with `WouldBlock` at once; it doesn't wait. Every read loop has to handle `Read.Idle`.
+- `std.sys.Host` has no task runner. Programs also provide `std.tasks.PoolTasks`.

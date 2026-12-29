@@ -1,0 +1,82 @@
+namespace vircolac
+
+/// What one read brought.
+@derive(Copy, Eq, Show)
+pub enum Read {
+    /// This many bytes were appended.
+    Got { bytes: u64 }
+    /// Nothing yet. Simulated and non-blocking sockets answer this instead of waiting.
+    Idle
+    /// The peer closed the connection.
+    End
+}
+
+/// A byte stream to a server.
+///
+/// TLS is a step on an open connection, not a kind of connection: NATS and AMQP both speak
+/// plain text before they upgrade.
+pub shareable service Transport {
+    fn connect(to: Endpoint, timeout: std.time.Duration) -> std.os.Fd fails { ConnError }
+    fn upgrade_tls(fd: std.os.Fd, host: str) fails { ConnError }
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Read fails { ConnError }
+    /// Sends from `at` on and returns how many bytes went out, `0` when the socket is full.
+    fn write(fd: std.os.Fd, bytes: std.bytes.Bytes, at: u64) -> u64 fails { ConnError }
+    fn close(move fd: std.os.Fd)
+}
+
+/// Plain TCP. `upgrade_tls` fails: a TLS layer belongs in a package of its own, because
+/// `tls` needs `.Fs` and every user of core would have to grant it.
+pub layer Transport.Tcp: Transport needs { std.sys.Dns, std.sys.Net } {
+    fn connect(to: Endpoint, timeout: std.time.Duration) -> std.os.Fd fails { ConnError } {
+        dial(to, timeout)?
+    }
+
+    fn upgrade_tls(_fd: std.os.Fd, _host: str) fails { ConnError } { fail .TlsUnavailable }
+
+    fn read(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Read fails { ConnError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .Idle
+            e => fail ConnError.from_io(e, "read")
+        }
+        if n == 0 { .End } else { .Got(n) }
+    }
+
+    fn write(fd: std.os.Fd, bytes: std.bytes.Bytes, at: u64) -> u64 fails { ConnError } {
+        std.sys.Net.send_from(fd, bytes, at) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            e => fail ConnError.from_io(e, "write")
+        }
+    }
+
+    fn close(move fd: std.os.Fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Tries each address of the host in turn and reports the last failure.
+priv fn dial(to: Endpoint, timeout: std.time.Duration) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { ConnError } {
+    let limit: Option<std.os.Timespec> = .Some(timespec(timeout))
+    if parse_ip(to.host) is .Some(ip) {
+        return std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, to.port), limit) catch {
+            e => fail ConnError.from_io(e, "connect")
+        }
+    }
+    let names = std.sys.Dns.resolve(to.host) catch { _ => fail .Unresolved { host: to.host.clone() } }
+    let last = ConnError.Unresolved { host: to.host.clone() }
+    for name in names {
+        let .Some(ip) = parse_ip(name) else { continue }
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, to.port), limit)) {
+            .Ok(fd) => return fd,
+            .Err(e) => { last = ConnError.from_io(e, "connect") }
+        }
+    }
+    fail last
+}
+
+priv fn parse_ip(s: str) -> Option<std.sys.IpAddr> {
+    if (try std.sys.Ipv4Addr.parse(s)) is .Ok(v4) { return .Some(.V4(v4)) }
+    if (try std.sys.Ipv6Addr.parse(s)) is .Ok(v6) { return .Some(.V6(v6)) }
+    .None
+}
+
+priv fn timespec(d: std.time.Duration) -> std.os.Timespec {
+    std.os.Timespec { sec: d.ns / 1_000_000_000, nsec: d.ns % 1_000_000_000 }
+}

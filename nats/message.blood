@@ -1,0 +1,40 @@
+namespace vircolac.nats
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Header pairs in the order they were sent. Names are case-sensitive and may repeat.
+@derive(Eq, Show)
+pub struct Headers { pub pairs: Vec<Header> }
+
+pub fn Headers.new() -> Headers { Headers { pairs: [] } }
+
+pub fn Headers.add(mut h: Headers, name: str, value: str) {
+    h.pairs.push(Header { name: name.clone(), value: value.clone() })
+}
+
+/// The first value under `name`.
+pub fn Headers.first(h: Headers, name: str) -> Option<str> {
+    for p in h.pairs {
+        if p.name == name { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+pub fn Headers.is_empty(h: Headers) -> bool { h.pairs.is_empty() }
+
+pub fn Headers.len(h: Headers) -> u64 { h.pairs.len() }
+
+/// A message delivered to a subscription.
+@derive(Eq, Show)
+pub struct Message {
+    pub subject: str
+    pub reply: Option<str>
+    pub headers: Headers
+    /// Set by the server on its own replies, such as 503 when a request has no responders.
+    pub status: Option<u16>
+    pub payload: Vec<u8>
+}

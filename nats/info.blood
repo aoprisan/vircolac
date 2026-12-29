@@ -1,0 +1,45 @@
+namespace vircolac.nats
+
+/// What the server says about itself, on connect and again whenever it changes.
+@derive(Eq, Show)
+pub struct Info {
+    pub server_id: str
+    pub server_name: str
+    pub version: str
+    pub proto: u64
+    pub headers: bool
+    pub max_payload: u64
+    pub auth_required: bool
+    pub tls_required: bool
+    pub tls_available: bool
+    /// Other servers of the cluster, as `host:port`.
+    pub connect_urls: Vec<str>
+    /// The server is shutting down: move to another one.
+    pub lame_duck: bool
+}
+
+pub fn Info.parse(json: [u8]) -> Info fails { ProtocolError } {
+    read_info(json) catch { std.json.Bad { .. } => fail .BadInfo }
+}
+
+priv fn read_info(json: [u8]) -> Info fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let urls: Vec<str> = []
+    if c.opt_field("connect_urls")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(url) { urls.push(url.as_str()?) }
+    }
+    Info {
+        server_id: c.str_or("server_id", "")?
+        server_name: c.str_or("server_name", "")?
+        version: c.str_or("version", "")?
+        proto: c.u64_or("proto", 0)?
+        headers: c.bool_or("headers", false)?
+        max_payload: c.field("max_payload")?.as_u64()?
+        auth_required: c.bool_or("auth_required", false)?
+        tls_required: c.bool_or("tls_required", false)?
+        tls_available: c.bool_or("tls_available", false)?
+        connect_urls: urls
+        lame_duck: c.bool_or("ldm", false)?
+    }
+}

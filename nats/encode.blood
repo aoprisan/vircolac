@@ -1,0 +1,125 @@
+/// The client's half of the wire protocol. Every writer checks its arguments first, so a subject
+/// or header with a line break in it can't smuggle a second command onto the connection.
+namespace vircolac.nats
+
+pub type MaxMessages = u64 where self >= 1
+
+@derive(Eq)
+pub enum Auth {
+    None
+    UserPassword { user: str, password: str }
+    Token(str)
+}
+
+/// The fields of `CONNECT` that callers choose. The rest are fixed by what this client supports.
+@derive(Eq)
+pub struct Hello {
+    pub name: str = ""
+    pub auth: Auth = Auth.None
+    pub echo: bool = true
+    pub tls: bool = false
+}
+
+pub fn write_connect(mut out: std.bytes.Bytes, hello: Hello) {
+    out.push_str("CONNECT {\"verbose\":false,\"pedantic\":false,\"tls_required\":${hello.tls}")
+    out.push_str(",\"lang\":\"blood\",\"version\":\"0.1.0\",\"protocol\":1,\"echo\":${hello.echo}")
+    out.push_str(",\"headers\":true,\"no_responders\":true")
+    if !hello.name.is_empty() { push_member(mut out, "name", hello.name) }
+    match hello.auth {
+        .None => {}
+        .UserPassword { user, password } => {
+            push_member(mut out, "user", user)
+            push_member(mut out, "pass", password)
+        }
+        .Token(token) => push_member(mut out, "auth_token", token),
+    }
+    out.push_str("}\r\n")
+}
+
+/// Writes `PUB`, or `HPUB` when there are headers.
+pub fn write_publish(
+    mut out: std.bytes.Bytes,
+    subject: str,
+    reply: Option<str>,
+    headers: Headers,
+    payload: [u8],
+) fails { Invalid } {
+    if !is_subject(subject) { fail .Subject }
+    if reply is .Some(r) && !is_subject(r) { fail .Reply }
+    for h in headers.pairs {
+        if !is_header_name(h.name) || has_line_break(h.value) { fail .Header }
+    }
+    out.push_str(if headers.is_empty() { "PUB " } else { "HPUB " })
+    out.push_str(subject)
+    out.push_byte(' ')
+    if reply is .Some(r) {
+        out.push_str(r)
+        out.push_byte(' ')
+    }
+    let head = header_len(headers)
+    if head > 0 {
+        out.push_u64(head)
+        out.push_byte(' ')
+    }
+    out.push_u64(head + payload.len())
+    out.push_str("\r\n")
+    push_headers(mut out, headers)
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+pub fn write_subscribe(mut out: std.bytes.Bytes, filter: str, queue: Option<str>, sid: Sid) fails { Invalid } {
+    if !is_filter(filter) { fail .Subject }
+    if queue is .Some(q) && !is_queue(q) { fail .Queue }
+    out.push_str("SUB $filter ")
+    if queue is .Some(q) { out.push_str("$q ") }
+    out.push_u64(sid)
+    out.push_str("\r\n")
+}
+
+/// With `after`, the server ends the subscription once it has delivered that many messages in all.
+pub fn write_unsubscribe(mut out: std.bytes.Bytes, sid: Sid, after: Option<MaxMessages>) {
+    out.push_str("UNSUB ")
+    out.push_u64(sid)
+    if after is .Some(n) {
+        out.push_byte(' ')
+        out.push_u64(n)
+    }
+    out.push_str("\r\n")
+}
+
+pub fn write_ping(mut out: std.bytes.Bytes) { out.push_str("PING\r\n") }
+
+pub fn write_pong(mut out: std.bytes.Bytes) { out.push_str("PONG\r\n") }
+
+/// The size of the header block on the wire, `0` without headers. It counts against `max_payload`.
+pub fn header_len(headers: Headers) -> u64 {
+    if headers.is_empty() { return 0 }
+    // "NATS/1.0\r\n", then "name: value\r\n" for each pair, then "\r\n".
+    let n: u64 = 12
+    for h in headers.pairs { n += h.name.len() + h.value.len() + 4 }
+    n
+}
+
+priv fn push_headers(mut out: std.bytes.Bytes, headers: Headers) {
+    if headers.is_empty() { return }
+    out.push_str("NATS/1.0\r\n")
+    for h in headers.pairs { out.push_str("${h.name}: ${h.value}\r\n") }
+    out.push_str("\r\n")
+}
+
+priv fn push_member(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_str(",\"$key\":")
+    std.json.push_str(mut out, value)
+}
+
+/// Printable ASCII without a colon, as in ADR-4.
+priv fn is_header_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b >= 127 || b == ':' { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn has_line_break(s: str) -> bool { s.contains("\r") || s.contains("\n") }

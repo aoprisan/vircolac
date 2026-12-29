@@ -1,0 +1,51 @@
+namespace vircolac
+
+priv fn test_scheme() -> Scheme { Scheme { plain: "nats", tls: "tls", port: 4222 } }
+
+test "parses endpoints" {
+    let s = test_scheme()
+    assert Endpoint.parse("nats://demo.nats.io", s)? == Endpoint { host: "demo.nats.io", port: 4222, tls: false, userinfo: "" }
+    assert Endpoint.parse("tls://u:p@h:9", s)? == Endpoint { host: "h", port: 9, tls: true, userinfo: "u:p" }
+    assert Endpoint.parse("10.0.0.184:4333", s)?.text() == "10.0.0.184:4333"
+    let v6 = Endpoint.parse("nats://[::1]:4223", s)?
+    assert v6.host == "::1"
+    assert v6.text() == "[::1]:4223"
+}
+
+test "refuses bad endpoints without leaking the password" {
+    let s = test_scheme()
+    for bad in ["http://h", "nats://", "nats://h:0", "nats://h:99999", ""] {
+        assert (try Endpoint.parse(bad, s)) is .Err(.BadUrl { .. })
+    }
+    let e = (try Endpoint.parse("nats://me:secret@h:0", s)).err()
+    assert e is .Some(_)
+    if e is .Some(err) { assert !"$err".contains("secret") }
+}
+
+/// One length byte, then that many bytes.
+priv fn decode_short(raw: [u8]) -> Step<Vec<u8>> fails { ConnError } {
+    if raw[0] == 255 { fail .Closed }
+    let end = raw[0].to_u64() + 1
+    if raw.len() < end { return .More }
+    .Frame { value: raw[1..end].to_vec(), used: end }
+}
+
+priv fn next_short(mut b: FrameBuffer) -> Option<Vec<u8>> fails { ConnError } {
+    b.next<Vec<u8>, ConnError>(decode_short)?
+}
+
+test "frames come out whole and in order" {
+    let b = FrameBuffer.new()
+    assert next_short(mut b)? == .None
+    b.push([2, 7])
+    assert next_short(mut b)? == .None
+    b.push([8, 1, 9, 0, 3])
+    assert next_short(mut b)? == .Some([7, 8])
+    assert next_short(mut b)? == .Some([9])
+    assert next_short(mut b)? == .Some([])
+    assert next_short(mut b)? == .None
+    assert b.pending() == 1
+    b.push([1, 2, 3, 255])
+    assert next_short(mut b)? == .Some([1, 2, 3])
+    assert (try next_short(mut b)) is .Err(.Closed)
+}

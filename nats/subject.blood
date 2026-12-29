@@ -1,0 +1,31 @@
+namespace vircolac.nats
+
+/// True for a subject you can publish to: dot-separated, non-empty tokens with no whitespace and
+/// no wildcard tokens.
+pub fn is_subject(s: str) -> bool { tokens_ok(s, false) }
+
+/// True for a subject you can subscribe to: `*` may stand for one token and `>` for the rest.
+pub fn is_filter(s: str) -> bool { tokens_ok(s, true) }
+
+/// True for a queue group name: the protocol only asks that it is one word.
+pub fn is_queue(s: str) -> bool { !s.is_empty() && !has_space(s) }
+
+priv fn tokens_ok(s: str, wildcards: bool) -> bool {
+    if s.is_empty() || has_space(s) { return false }
+    let parts = s.split(".")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { return false }
+        if part == "*" && !wildcards { return false }
+        if part == ">" && (!wildcards || i + 1 != parts.len()) { return false }
+    }
+    true
+}
+
+/// Whitespace and control bytes would end the field, so they could smuggle in a second command.
+priv fn has_space(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) <= ' ' || s.byte(i) == 127 { return true }
+    }
+    false
+}
