@@ -1,0 +1,159 @@
+/// A small NATS server on the simulated network, for one client at a time.
+namespace vircolac.nats
+
+/// Virtual time on the VM. `std.sim.NetEnv` isn't used: its clock doesn't follow `with_timeout`.
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Dns.Memory,
+    std.tasks.Tasks.Deterministic,
+    std.tasks.SimClock,
+    vircolac.Transport.Tcp,
+}
+
+const URL: str = "nats://127.0.0.1"
+
+/// How the fake server behaves. The defaults are a healthy server.
+priv struct Script {
+    max_payload: u64 = 1024
+    headers: bool = true
+    /// Sent at once in the same write as INFO and answered before CONNECT is accepted.
+    ping_first: bool = false
+    /// Answers CONNECT with this error, then hangs up.
+    reject: str = ""
+    /// Accepts the connection, then never says a word.
+    mute: bool = false
+    /// Writes one byte at a time.
+    drip: bool = false
+    /// Hangs up in the middle of the first delivery.
+    cut: bool = false
+    /// Sent right after the first PONG.
+    after_connect: str = ""
+    tls_required: bool = false
+}
+
+/// What the client sent, in order.
+priv struct Log { ops: Vec<ClientOp> }
+
+priv struct FakeSub {
+    sid: Sid
+    filter: str
+    left: Option<u64>
+}
+
+priv fn serve(f: Fake, script: Script) needs { std.sys.Net, std.tasks.Tasks } {
+    let fd = loop {
+        match move (try std.sys.Net.accept_nonblocking(f.listener)) {
+            .Ok(found) => break found,
+            .Err(_) => {}
+        }
+        if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+    }
+    let _done: Option<()> = try serve_one(fd, script, f.log)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve_one(
+    fd: std.os.Fd,
+    script: Script,
+    log: std.sync.Mutex<Log>,
+) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
+    let hello = "INFO {\"server_id\":\"fake\",\"max_payload\":${script.max_payload},\"headers\":${script.headers},\"tls_required\":${script.tls_required}}\r\n"
+    if script.ping_first { hello.push("PING\r\n") }
+    if !script.mute { say(fd, script, std.bytes.of_str(hello))? }
+    let frames = vircolac.FrameBuffer.new()
+    let subs: Vec<FakeSub> = []
+    let greeted = false
+    loop {
+        let raw = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.tasks.sleep(std.time.millis(1))?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { return }
+        frames.push(raw)
+        while frames.next<ClientOp, ProtocolError>({ b => server_decode(b)? })? is .Some(op) {
+            log.with { mut l => l.ops.push(op.clone()) }
+            let out = std.bytes.Bytes.new()
+            match op {
+                .Connect { .. } => {
+                    if !script.reject.is_empty() {
+                        say(fd, script, std.bytes.of_str("-ERR '${script.reject}'\r\n"))?
+                        return
+                    }
+                }
+                .Ping => {
+                    if script.mute { continue }
+                    out.push_str("PONG\r\n")
+                    if !greeted { out.push_str(script.after_connect) }
+                    greeted = true
+                }
+                .Pong => {}
+                .Subscribe { filter, queue: _, sid } => subs.push(FakeSub { sid, filter: filter.clone(), left: .None }),
+                .Unsubscribe { sid, after } => {
+                    for s in mut subs {
+                        if s.sid == sid { s.left = .Some(after ?? 0) }
+                    }
+                }
+                .Publish { subject, reply, headers, payload } => {
+                    let m = Message { subject: subject.clone(), reply: reply.clone(), headers: headers.clone(), status: .None, payload: payload.clone() }
+                    for s in mut subs {
+                        if s.left == .Some(0) || !filter_matches(s.filter, m.subject) { continue }
+                        if s.left is .Some(k) { s.left = .Some(k - 1) }
+                        server_write_message(mut out, s.sid, m)
+                    }
+                    if script.cut && !out.is_empty() {
+                        say(fd, script, out.view_range(0, out.len() - 4))?
+                        return
+                    }
+                }
+            }
+            say(fd, script, out)?
+        }
+    }
+}
+
+priv fn say(fd: std.os.Fd, script: Script, bytes: [u8]) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    if !script.drip {
+        if bytes.len() > 0 { std.sys.Net.send(fd, bytes)? }
+        return
+    }
+    for i in 0..bytes.len() {
+        std.sys.Net.send(fd, bytes[i..i + 1])?
+        std.tasks.sleep(std.time.millis(1))?
+    }
+}
+
+priv fn filter_matches(filter: str, subject: str) -> bool {
+    let f = filter.split(".")
+    let s = subject.split(".")
+    for i in 0..f.len() {
+        if f[i] == ">" { return i < s.len() }
+        if i >= s.len() || (f[i] != "*" && f[i] != s[i]) { return false }
+    }
+    f.len() == s.len()
+}
+
+/// A listener on the default port, and what its client sent.
+priv struct Fake {
+    listener: std.os.Fd
+    log: std.sync.Mutex<Log>
+}
+
+priv fn fake_open() -> Fake needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(4222), std.sys.ListenOptions {})?
+    Fake { listener, log: std.sync.Mutex.new(Log { ops: [] }) }
+}
+
+priv fn fake_close(move f: Fake) needs { std.sys.Net } {
+    let Fake { listener, log } = move f
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move log)
+}
+
+priv fn heard(f: Fake) -> Vec<ClientOp> { f.log.with { mut l => l.ops.clone() } }

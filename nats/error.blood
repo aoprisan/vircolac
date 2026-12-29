@@ -19,3 +19,17 @@ pub enum Invalid {
     Queue
     Header
 }
+
+/// Everything a client call can fail with.
+@derive(Eq, Show)
+pub enum Error {
+    Conn(vircolac.ConnError)
+    Protocol(ProtocolError)
+    Invalid(Invalid)
+    /// The server refused the connection or closed it, and said why.
+    Rejected(str)
+    /// Headers and payload together are over the limit the server announced. Nothing was sent.
+    TooLarge { size: u64, max: u64 }
+    /// This server doesn't support headers. Nothing was sent.
+    NoHeaders
+}

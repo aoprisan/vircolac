@@ -11,6 +11,8 @@ pub enum ConnError {
     Closed
     /// The operation did not finish in time.
     Timeout
+    /// The calling task was cancelled while it waited.
+    Cancelled
     /// TLS was asked for, but the provided transport has none.
     TlsUnavailable
     /// The operating system reported a failure during `op`.

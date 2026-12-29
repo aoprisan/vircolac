@@ -26,6 +26,12 @@ pub fn FrameBuffer.push(mut b: FrameBuffer, raw: [u8]) {
     b.bytes.push_bytes(raw)
 }
 
+/// Lets `read` append straight into the buffer, which saves a copy per read.
+pub fn FrameBuffer.fill<R>(mut b: FrameBuffer, read: (mut std.bytes.Bytes) -> R from { read } fails E) -> R fails E {
+    compact(mut b)
+    read(mut b.bytes)?
+}
+
 /// The next whole frame, or `.None` until more bytes arrive.
 ///
 /// `decode` sees every undecoded byte, so it can be called with a frame cut at any point.

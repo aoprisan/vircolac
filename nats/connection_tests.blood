@@ -1,0 +1,79 @@
+/// The handshake, over the simulated network.
+namespace vircolac.nats
+
+/// Tries to connect and reports how it failed.
+priv fn open_error(script: Script, url: str, options: Options) -> Option<Error> needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks } fails { std.sys.IoError } {
+    let f = fake_open()?
+    defer fake_close(move f)
+    scope {
+        let server = fork { serve(f, script) }
+        defer std.tasks.Task.cancel(move server)
+        match move (try Connection.open(url, options)) {
+            .Ok(c) => {
+                Connection.close(move c)
+                .None
+            }
+            .Err(e) => .Some(e),
+        }
+    }
+}
+
+test "sim: a refused login says why" {
+    provide { Sim } {
+        assert open_error(Script { reject: "Authorization Violation" }, URL, Options {})? == .Some(.Rejected("Authorization Violation"))
+    }
+}
+
+test "sim: a silent server times out" {
+    provide { Sim } {
+        assert open_error(Script { mute: true }, URL, Options { connect_timeout: std.time.millis(300) })? == .Some(.Conn(.Timeout))
+    }
+}
+
+test "sim: TLS is refused, not skipped, when the URL asks for it" {
+    provide { Sim } {
+        assert open_error(Script {}, "tls://127.0.0.1", Options {})? == .Some(.Conn(.TlsUnavailable))
+    }
+}
+
+test "sim: TLS is refused, not skipped, when the server asks for it" {
+    provide { Sim } {
+        assert open_error(Script { tls_required: true }, URL, Options {})? == .Some(.Conn(.TlsUnavailable))
+    }
+}
+
+test "sim: resolves names and takes credentials from the URL" {
+    provide { Sim } {
+        std.sys.DnsTable.set("broker.test", ["127.0.0.1"])
+        assert open_error(Script {}, "nats://nowhere.test", Options {})? is .Some(.Conn(.Unresolved { .. }))
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Connection.open("nats://me:p%40ss@broker.test", Options {})?
+            Connection.close(move c)
+        }
+        let ops = heard(f)
+        assert ops[0] is .Connect { .. }
+        if ops[0] is .Connect { json } { assert json.contains("\"user\":\"me\",\"pass\":\"p@ss\"") }
+    }
+}
+
+test "sim: the handshake sends CONNECT, checks it with PING, and answers PING" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { ping_first: true, drip: true }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Connection.open(URL, Options { name: "me" })?
+            let max = c.info.max_payload
+            Connection.close(move c)
+            assert max == 1024
+        }
+        let ops = heard(f)
+        assert ops[0] is .Connect { .. }
+        assert ops[1] == .Ping
+    }
+}
