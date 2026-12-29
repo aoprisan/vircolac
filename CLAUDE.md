@@ -25,3 +25,12 @@ Message-broker clients for the Blood language: one repository, one package per p
 - `std.sim.NetEnv` has its own clock, which `with_timeout` and `std.tasks.sleep` don't move. In tests provide `std.tasks.SimClock` with `std.sim.SimNet` instead.
 - Reading a quiet simulated socket fails with `WouldBlock` at once; it doesn't wait. Every read loop has to handle `Read.Idle`.
 - `std.sys.Host` has no task runner. Programs also provide `std.tasks.PoolTasks`.
+- A closure passed to a function that `needs { std.tasks.Tasks }` counts as parallel code and can't change its captures. That's why the client has `open`, `run` and `close` instead of a `with_client` callback.
+- A `linear struct` can't be shared with a `fork`, even when all its fields can. Leave `linear` off and let its linear fields enforce the clean-up.
+- `Channel.recv` fails at once in a cancelled scope while the channel is still open. A loop that waits on one must stop on failure, or it spins.
+- The VM stops a test after 64 MiB of allocations, and idle polling uses them up. Keep simulated waits under a second.
+- Don't run two `blood build`s of this workspace at the same time: one is refused as superseded.
+
+## Where things stand
+
+`docs/PLAN.md` has the remaining milestones. Commit per milestone.

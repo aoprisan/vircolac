@@ -1,0 +1,464 @@
+/// The running client against the fake server.
+namespace vircolac.nats
+
+/// Lets the other tasks run for a while.
+priv fn settle() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(100)) ?? () }
+
+test "sim: connects, says hello and leaves" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { name: "me" })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                assert c.info().max_payload == 1024
+                assert c.stopped() == .None
+            }
+            settle()
+        }
+        let ops = heard(f)
+        assert ops.len() == 2
+        assert ops[0] is .Connect { .. }
+        if ops[0] is .Connect { json } {
+            assert json.contains("\"name\":\"me\"") && json.contains("\"verbose\":false")
+        }
+        assert ops[1] == .Ping
+    }
+}
+
+test "sim: a published message comes back whole" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { drip: true }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("greet.*", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish("other", b"no")?
+                c.publish("greet.joe", b"hello")?
+                let headers = Headers.new()
+                headers.add("A", "1")
+                c.publish_with("greet.sue", b"", PublishOptions { reply: .Some("back"), headers })?
+                let first = s.next()
+                assert first is .Some(_)
+                if first is .Some(m) { assert m == plain("greet.joe", .None, "hello") }
+                let second = s.next()
+                assert second is .Some(_)
+                if second is .Some(m) {
+                    assert m.subject == "greet.sue" && m.reply == .Some("back")
+                    assert m.headers.first("A") == .Some("1") && m.payload.is_empty()
+                }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: subscribes with a queue group and unsubscribes" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a.>", SubscribeOptions { queue: .Some("workers") })?
+                c.unsubscribe(move s)
+            }
+            settle()
+        }
+        let ops = heard(f)
+        assert ops[2] == .Subscribe { filter: "a.>", queue: .Some("workers"), sid: 1 }
+        assert ops[3] == .Unsubscribe { sid: 1, after: .None }
+        assert ops.len() == 4
+    }
+}
+
+test "sim: a subscription ends after its last message" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.unsubscribe_after(s, 2)
+                for _i in 0u64..3 { c.publish("a", b"x")? }
+                assert s.next() is .Some(_)
+                assert s.next() is .Some(_)
+                assert s.next() is .None
+                assert c.stopped() == .None
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a subscription already past its count ends at once" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                for _i in 0u64..3 { c.publish("a", b"x")? }
+                settle()
+                c.unsubscribe_after(s, 2)
+                let n: u64 = 0
+                while s.next() is .Some(_) { n += 1 }
+                assert n == 3
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a slow reader loses the newest messages, and is told" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let slow = c.subscribe("a", SubscribeOptions { capacity: 2 })?
+                defer c.unsubscribe(move slow)
+                let quick = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move quick)
+                for i in 0u64..5 { c.publish("a", std.bytes.of_str("$i"))? }
+                for _i in 0u64..5 { assert quick.next() is .Some(_) }
+                assert c.dropped(slow) == 3 && c.dropped(quick) == 0
+                let first = slow.next()
+                assert first is .Some(_)
+                if first is .Some(m) { assert m.payload == b"0" }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: waiting for a message can time out" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("quiet", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                let from = std.sys.Clock.now()
+                assert (try s.next_within(std.time.millis(300))) is .Err(.Conn(.Timeout))
+                assert std.sys.Clock.now() - from >= 300_000_000
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: respects the server's max_payload" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { max_payload: 20 }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                c.publish("a", b"12345678901234567890")?
+                assert (try c.publish("a", b"123456789012345678901")) == .Err(.TooLarge { size: 21, max: 20 })
+                let headers = Headers.new()
+                headers.add("A", "1")
+                let with_headers = PublishOptions { headers }
+                assert (try c.publish_with("a", b"1234", with_headers)) == .Err(.TooLarge { size: 22, max: 20 })
+                c.publish_with("a", b"12", with_headers)?
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a new INFO changes the limit" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { after_connect: "INFO {\"max_payload\":5}\r\n" }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                settle()
+                assert c.info().max_payload == 5
+                assert (try c.publish("a", b"123456")) is .Err(.TooLarge { .. })
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: refuses headers the server cannot take" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { headers: false }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let headers = Headers.new()
+                headers.add("A", "1")
+                assert (try c.publish_with("a", b"", PublishOptions { headers })) == .Err(.NoHeaders)
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a bad argument sends nothing" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                assert (try c.publish("a b", b"")) == .Err(.Invalid(.Subject))
+                let s = try c.subscribe("a b", SubscribeOptions {})
+                match move s {
+                    .Ok(found) => {
+                        c.unsubscribe(move found)
+                        assert false
+                    }
+                    .Err(e) => { assert e == .Invalid(.Subject) }
+                }
+            }
+            settle()
+        }
+        assert heard(f).len() == 2
+    }
+}
+
+test "sim: answers PING during and after the handshake" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { ping_first: true, after_connect: "PING\r\n" }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                settle()
+            }
+            settle()
+        }
+        let pongs: u64 = 0
+        for op in heard(f) {
+            if op == .Pong { pongs += 1 }
+        }
+        assert pongs == 2
+    }
+}
+
+test "sim: a cut connection ends subscriptions and publishing" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { cut: true }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                c.publish("a", b"hello")?
+                assert s.next() is .None
+                assert c.stopped() == .Some(.Conn(.Closed))
+                assert (try c.publish("a", b"x")) == .Err(.Conn(.Closed))
+                let late = c.subscribe("b", SubscribeOptions {})?
+                defer c.unsubscribe(move late)
+                assert late.next() is .None
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: a permissions complaint keeps the connection" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { after_connect: "-ERR 'Permissions Violation for Publish to \"x\"'\r\n" }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                settle()
+                assert c.stopped() == .None
+                assert c.last_error() is .Some(_)
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: garbage from the server ends the connection" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script { after_connect: "WHAT\r\n" }) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                settle()
+                assert c.stopped() == .Some(.Protocol(.UnknownOp))
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: publishers wait for room and lose nothing" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options { max_pending: 64 })?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                let s = c.subscribe("a", SubscribeOptions {})?
+                defer c.unsubscribe(move s)
+                scope {
+                    let w0 = fork { send_many(c, 50) }
+                    let w1 = fork { send_many(c, 50) }
+                    let w2 = fork { send_many(c, 50) }
+                    let w3 = fork { send_many(c, 50) }
+                    std.tasks.Task.join_ok(move w0)
+                    std.tasks.Task.join_ok(move w1)
+                    std.tasks.Task.join_ok(move w2)
+                    std.tasks.Task.join_ok(move w3)
+                }
+                for _i in 0u64..200 { assert s.next() is .Some(_) }
+            }
+            settle()
+        }
+    }
+}
+
+test "sim: closing sends what was queued" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            let c = Client.open(URL, Options {})?
+            defer Client.release(move c)
+            scope {
+                let io = fork { c.run() }
+                defer c.close(move io)
+                for _i in 0u64..100 { c.publish("a", b"0123456789")? }
+            }
+            settle()
+        }
+        assert heard(f).len() == 102
+    }
+}
+
+priv fn send_many(c: Client, count: u64) {
+    for _i in 0..count { c.publish("a", b"0123456789") ?? () }
+}
+
+priv fn publish_until_full(c: Client) fails { Error } {
+    loop {
+        c.publish("a", b"0123456789")?
+        if c.stopped() is .Some(_) { return }
+    }
+}
+
+test "sim: a cancelled publisher stops waiting for room" {
+    provide { Sim } {
+        let f = fake_open()?
+        defer fake_close(move f)
+        scope {
+            let server = fork { serve(f, Script {}) }
+            defer std.tasks.Task.cancel(move server)
+            // `run` is never forked, so the outbox fills up and stays full.
+            let c = Client.open(URL, Options { max_pending: 64 })?
+            defer Client.release(move c)
+            let timed_out = try {
+                with_timeout(std.time.millis(100)) { publish_until_full(c)? }
+                false
+            } catch {
+                std.tasks.Timeout { .. } => true
+                Error.Conn(_) | Error.Protocol(_) | Error.Invalid(_) | Error.Rejected(_) | Error.TooLarge { .. } | Error.NoHeaders => false
+            }
+            assert timed_out
+        }
+    }
+}

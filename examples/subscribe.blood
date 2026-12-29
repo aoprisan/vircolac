@@ -1,0 +1,41 @@
+/// Manual: subscribe FILTER [URL]. Prints messages until the connection ends or you press Ctrl-C.
+namespace vircolac.examples.subscribe
+
+priv fn run(args: Vec<str>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Stdio } fails { vircolac.nats.Error, std.sys.IoError } {
+    let url = if args.len() > 1 { args[1].clone() } else { "nats://127.0.0.1:4222" }
+    let client = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac subscribe" })?
+    defer vircolac.nats.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        let messages = client.subscribe(args[0], vircolac.nats.SubscribeOptions {})?
+        defer client.unsubscribe(move messages)
+        while messages.next() is .Some(m) {
+            std.sys.Stdio.write_out("${m.subject}: ${std.text.from_utf8_lossy(m.payload)}\n")?
+        }
+        if client.stopped() is .Some(why) { fail why.clone() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: subscribe FILTER [URL]")
+            return 2
+        }
+        try {
+            run(args)?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("subscribe: ${kind.message()}")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("subscribe: $e")
+                1
+            }
+        }
+    }
+}

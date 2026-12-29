@@ -1,0 +1,97 @@
+/// Manual: selfcheck [URL]. Checks the client against a real server and prints what it measured.
+namespace vircolac.examples.selfcheck
+
+const COUNT: u64 = 100_000
+
+priv fn fill(client: vircolac.nats.Client) fails { vircolac.nats.Error } {
+    let payload: Vec<u8> = Vec.filled(128, 'x')
+    for _i in 0..COUNT { client.publish("check.load.one", payload)? }
+}
+
+priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.nats.Error } {
+    let client = vircolac.nats.Client.open(url, vircolac.nats.Options { name: "vircolac selfcheck" })?
+    defer vircolac.nats.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        let info = client.info()
+        std.sys.Stdio.eprintln("server ${info.version}, max_payload ${info.max_payload}")
+
+        let limit = std.time.seconds(5)
+        let echo = client.subscribe("check.echo.*", vircolac.nats.SubscribeOptions {})?
+        defer client.unsubscribe(move echo)
+        let headers = vircolac.nats.Headers.new()
+        headers.add("Trace", "a:b")
+        headers.add("Trace", "second")
+        client.publish_with("check.echo.x", b"\x00\xff\r\nPING\r\n", vircolac.nats.PublishOptions { reply: .Some("check.back"), headers: headers.clone() })?
+        let got = echo.next_within(limit)?
+        assert got is .Some(_)
+        if got is .Some(m) {
+            assert m.subject == "check.echo.x" && m.reply == .Some("check.back")
+            assert m.headers == headers && m.payload == b"\x00\xff\r\nPING\r\n"
+        }
+        std.sys.Stdio.eprintln("headers, reply and binary payload: ok")
+
+        let largest: Vec<u8> = Vec.filled(info.max_payload, 7)
+        client.publish("check.echo.big", largest)?
+        let big = echo.next_within(limit)?
+        assert big is .Some(_)
+        if big is .Some(m) { assert m.payload == largest }
+        std.sys.Stdio.eprintln("largest allowed payload: ok")
+
+        let two = client.subscribe("check.two", vircolac.nats.SubscribeOptions {})?
+        defer client.unsubscribe(move two)
+        client.unsubscribe_after(two, 2)
+        for _i in 0u64..5 { client.publish("check.two", b"")? }
+        assert two.next_within(limit)? is .Some(_)
+        assert two.next_within(limit)? is .Some(_)
+        assert two.next_within(limit)? is .None
+        std.sys.Stdio.eprintln("unsubscribe after a count: ok")
+
+        let red = client.subscribe("check.queue", vircolac.nats.SubscribeOptions { queue: .Some("q") })?
+        defer client.unsubscribe(move red)
+        let blue = client.subscribe("check.queue", vircolac.nats.SubscribeOptions { queue: .Some("q") })?
+        defer client.unsubscribe(move blue)
+        for _i in 0u64..100 { client.publish("check.queue", b"")? }
+        let shared: u64 = 0
+        for _i in 0u64..2 {
+            let one = if _i == 0 { drain(red) } else { drain(blue) }
+            shared += one
+        }
+        assert shared == 100
+        std.sys.Stdio.eprintln("queue group shares its messages: ok")
+
+        let load = client.subscribe("check.load.>", vircolac.nats.SubscribeOptions { capacity: COUNT })?
+        defer client.unsubscribe(move load)
+        let from = std.sys.Clock.now()
+        let sender = fork { fill(client)? }
+        let n: u64 = 0
+        while n < COUNT && load.next() is .Some(_) { n += 1 }
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        let _ = std.tasks.Task.join(move sender)
+        assert n == COUNT && client.dropped(load) == 0
+        std.sys.Stdio.eprintln("$n messages out and back in $ms ms, none lost: ok")
+    }
+}
+
+/// Counts messages until none has come for a moment.
+priv fn drain(s: vircolac.nats.Subscription) -> u64 {
+    let n: u64 = 0
+    while (try s.next_within(std.time.millis(300))) is .Ok(.Some(_)) { n += 1 }
+    n
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        try {
+            run(if args.is_empty() { "nats://127.0.0.1:4222" } else { args[0].clone() })?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("selfcheck: $e")
+                1
+            }
+        }
+    }
+}

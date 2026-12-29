@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "nats"]
+    members: ["core", "nats", "examples"]
     toolchain: "0.0.25"
 }
