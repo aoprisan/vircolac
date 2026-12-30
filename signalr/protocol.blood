@@ -1,0 +1,113 @@
+/// The two ways to write hub messages, behind one front for the client.
+namespace vircolac.signalr
+
+/// How messages are written. Both carry the same calls, and the client's methods work with both.
+@derive(Copy, Eq, Hash, Show)
+pub enum Protocol {
+    Json
+    /// Smaller, and with bytes and points in time of its own.
+    MessagePack
+}
+
+fn Protocol.handshake(p: Protocol) -> str {
+    match p {
+        .Json => "{\"protocol\":\"json\",\"version\":1}\u{1E}",
+        .MessagePack => "{\"protocol\":\"messagepack\",\"version\":1}\u{1E}",
+    }
+}
+
+/// What the negotiation calls the kind of its frames.
+fn Protocol.format(p: Protocol) -> str {
+    match p { .Json => "Text", .MessagePack => "Binary" }
+}
+
+fn Protocol.frame(p: Protocol) -> vircolac.WebKind {
+    match p { .Json => .Text, .MessagePack => .Binary }
+}
+
+/// The first message in `raw`, without what marks its end or length.
+fn Protocol.divide(p: Protocol, raw: [u8], max: u64) -> vircolac.Step<Vec<u8>> fails { ProtocolError } {
+    match p { .Json => decode_record(raw, max)?, .MessagePack => decode_packed(raw, max)? }
+}
+
+fn Protocol.read(p: Protocol, raw: [u8], max: u64) -> HubMessage fails { ProtocolError } {
+    match p { .Json => read_message(raw)?, .MessagePack => read_packed(raw, max)? }
+}
+
+// Values are encoded ahead, so that it needn't be done while others wait.
+
+fn Protocol.value(p: Protocol, v: std.json.Value) -> Vec<u8> fails { Error } {
+    match p { .Json => std.bytes.of_str(v.encode()), .MessagePack => pack([packed_from(v)], false)? }
+}
+
+fn Protocol.values(p: Protocol, list: Vec<std.json.Value>) -> Vec<u8> fails { Error } {
+    match p {
+        .Json => json_list(list),
+        .MessagePack => {
+            let all: Vec<msgpack.Value> = []
+            for v in list { all.push(packed_from(v)) }
+            pack(all, true)?
+        }
+    }
+}
+
+fn Protocol.packed_value(p: Protocol, v: msgpack.Value) -> Vec<u8> fails { Error } {
+    match p { .Json => std.bytes.of_str(json_from(v).encode()), .MessagePack => pack([v.clone()], false)? }
+}
+
+fn Protocol.packed_values(p: Protocol, list: Vec<msgpack.Value>) -> Vec<u8> fails { Error } {
+    match p { .Json => json_list(all_json(list)), .MessagePack => pack(list, true)? }
+}
+
+priv fn json_list(list: Vec<std.json.Value>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5B)
+    let first = true
+    for v in list {
+        if !first { out.push_byte(0x2C) }
+        first = false
+        out.push_str(v.encode())
+    }
+    out.push_byte(0x5D)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn all_json(list: Vec<msgpack.Value>) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    for v in list { all.push(json_from(v)) }
+    all
+}
+
+// Messages. What they carry was encoded before.
+
+fn Protocol.write_call(p: Protocol, mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], stream: bool) {
+    match p { .Json => write_call(mut out, id, target, arguments, stream), .MessagePack => pack_call(mut out, id, target, arguments, stream) }
+}
+
+fn Protocol.write_result(p: Protocol, mut out: std.bytes.Bytes, id: str, result: [u8]) {
+    match p { .Json => write_result(mut out, id, result), .MessagePack => pack_result(mut out, id, result) }
+}
+
+fn Protocol.write_failure(p: Protocol, mut out: std.bytes.Bytes, id: str, reason: str) {
+    match p { .Json => write_failure(mut out, id, reason), .MessagePack => pack_failure(mut out, id, reason) }
+}
+
+fn Protocol.write_cancel(p: Protocol, mut out: std.bytes.Bytes, id: str) {
+    match p { .Json => write_cancel(mut out, id), .MessagePack => pack_cancel(mut out, id) }
+}
+
+fn Protocol.write_ping(p: Protocol, mut out: std.bytes.Bytes) {
+    match p { .Json => write_hub_ping(mut out), .MessagePack => push_record(mut out, [0x91, 6]) }
+}
+
+fn Protocol.write_close(p: Protocol, mut out: std.bytes.Bytes) {
+    match p { .Json => write_hub_close(mut out), .MessagePack => push_record(mut out, [0x92, 7, 0xC0]) }
+}
+
+fn Content.json(c: Content) -> std.json.Value {
+    match c { .Json(v) => v.clone(), .Packed(v) => json_from(v) }
+}
+
+fn Content.packed(c: Content) -> msgpack.Value {
+    match c { .Json(v) => packed_from(v), .Packed(v) => v.clone() }
+}

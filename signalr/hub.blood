@@ -3,14 +3,21 @@ namespace vircolac.signalr
 
 /// Ends every message.
 const END: u8 = 0x1E
-const HANDSHAKE: str = "{\"protocol\":\"json\",\"version\":1}\u{1E}"
+
+/// A value the way it came. Internal, though not `priv`: its methods are called from other files.
+@derive(Eq, Show)
+enum Content {
+    Json(std.json.Value)
+    Packed(msgpack.Value)
+}
 
 @derive(Eq, Show)
 priv enum HubMessage {
-    /// With an `id`, whoever sent it waits for a `Completion`.
-    Call { id: Option<str>, target: str, arguments: Vec<std.json.Value>, stream: bool }
-    Item { id: str, item: std.json.Value }
-    Completion { id: str, result: std.json.Value, error: Option<str> }
+    /// With an `id`, whoever sent it waits for a `Completion`. `packed` has the arguments once more,
+    /// if they came as MessagePack.
+    Call { id: Option<str>, target: str, arguments: Vec<std.json.Value>, packed: Option<Vec<msgpack.Value>>, stream: bool }
+    Item { id: str, item: Content }
+    Completion { id: str, result: Content, error: Option<str> }
     Cancel { id: str }
     Ping
     Close { reason: str, again: bool }
@@ -31,12 +38,12 @@ priv fn read_message(raw: [u8]) -> HubMessage fails { ProtocolError } {
     let .Some(kind) = member(v, "type") else { fail .Message }
     match kind.as_u64() ?? { fail .Message } {
         1 => read_call(v, false)?,
-        2 => .Item { id: read_id(v)?, item: member(v, "item") ?? { fail .Message } },
+        2 => .Item { id: read_id(v)?, item: .Json(member(v, "item") ?? { fail .Message }) },
         3 => {
             let error = read_text(v, "error")?
             let result = member(v, "result")
             if !(error is .None) && !(result is .None) { fail .Message }
-            .Completion { id: read_id(v)?, result: result ?? .Null, error }
+            .Completion { id: read_id(v)?, result: .Json(result ?? .Null), error }
         }
         4 => read_call(v, true)?,
         5 => .Cancel { id: read_id(v)? },
@@ -56,7 +63,7 @@ priv fn read_call(v: std.json.Value, stream: bool) -> HubMessage fails { Protoco
     for i in 0..list.len() { if (try list.at(i)) is .Ok(a) { arguments.push(a.clone()) } }
     let id = read_text(v, "invocationId")?
     if stream && id is .None { fail .Message }
-    .Call { id, target: read_text(v, "target")? ?? { fail .Message }, arguments, stream }
+    .Call { id, target: read_text(v, "target")? ?? { fail .Message }, arguments, packed: .None, stream }
 }
 
 priv fn read_id(v: std.json.Value) -> str fails { ProtocolError } { read_text(v, "invocationId")? ?? { fail .Message } }
@@ -78,29 +85,21 @@ priv fn read_handshake(raw: [u8]) -> Option<str> fails { ProtocolError } {
     read_text(v, "error")?
 }
 
-/// Encoded ahead, so that it needn't be done while others wait.
-priv fn write_arguments(arguments: Vec<std.json.Value>) -> str {
-    let out = "["
-    let first = true
-    for a in arguments {
-        if !first { out.push(",") }
-        first = false
-        out.push(a.encode())
-    }
-    out.push("]")
-    out
-}
-
-/// Calls a method. `arguments` comes from `write_arguments`.
-priv fn write_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: str, stream: bool) {
+/// Calls a method. `arguments` is a list in JSON.
+priv fn write_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], stream: bool) {
     out.push_str(if stream { "{\"type\":4" } else { "{\"type\":1" })
     if id is .Some(i) { out.push_str(",\"invocationId\":${std.json.encode(i)}") }
-    out.push_str(",\"target\":${std.json.encode(target)},\"arguments\":$arguments}")
+    out.push_str(",\"target\":${std.json.encode(target)},\"arguments\":")
+    out.push_bytes(arguments)
+    out.push_byte(0x7D)
     out.push_byte(END)
 }
 
-priv fn write_result(mut out: std.bytes.Bytes, id: str, result: std.json.Value) {
-    out.push_str("{\"type\":3,\"invocationId\":${std.json.encode(id)},\"result\":${result.encode()}}")
+/// `result` is a value in JSON.
+priv fn write_result(mut out: std.bytes.Bytes, id: str, result: [u8]) {
+    out.push_str("{\"type\":3,\"invocationId\":${std.json.encode(id)},\"result\":")
+    out.push_bytes(result)
+    out.push_byte(0x7D)
     out.push_byte(END)
 }
 
@@ -133,26 +132,27 @@ priv enum Negotiated {
     Elsewhere { url: str, token: Option<str> }
 }
 
-priv fn read_negotiation(raw: [u8]) -> Negotiated fails { Error } {
+/// `format` is what the protocol needs: `Text` or `Binary`.
+priv fn read_negotiation(raw: [u8], format: str) -> Negotiated fails { Error } {
     let v = std.json.Value.parse_bytes(raw) catch { _ => fail .Protocol(.Negotiation) }
     if named(v, "error")? is .Some(reason) { fail .Rejected { reason: reason.clone() } }
     if named(v, "url")? is .Some(url) { return .Elsewhere { url: url.clone(), token: named(v, "accessToken")? } }
     let .Some(id) = named(v, "connectionId")? else { fail .Protocol(.Negotiation) }
     let .Some(all) = member(v, "availableTransports") else { fail .Protocol(.Negotiation) }
-    if !offers_text(all) { fail .NoWebSockets }
+    if !offers(all, format) { fail .NoWebSockets }
     // Servers before version 1 have only the one name.
     .Here { id: id.clone(), token: named(v, "connectionToken")? ?? id }
 }
 
 priv fn named(v: std.json.Value, name: str) -> Option<str> fails { Error } { read_text(v, name) catch { _ => fail .Protocol(.Negotiation) } }
 
-priv fn offers_text(transports: std.json.Value) -> bool {
+priv fn offers(transports: std.json.Value, format: str) -> bool {
     for i in 0..transports.len() {
         let .Ok(t) = try transports.at(i) else { continue }
-        let .Some(name) = member(t, "transport") else { continue }
+        let .Some(way) = member(t, "transport") else { continue }
         let .Some(formats) = member(t, "transferFormats") else { continue }
-        if name.as_str() != .Some("WebSockets") { continue }
-        for j in 0..formats.len() { if (try formats.at(j)) is .Ok(f) && f.as_str() == .Some("Text") { return true } }
+        if way.as_str() != .Some("WebSockets") { continue }
+        for j in 0..formats.len() { if (try formats.at(j)) is .Ok(f) && f.as_str() is .Some(name) && name == format { return true } }
     }
     false
 }

@@ -11,6 +11,8 @@ pub enum Invalid {
     Token
     /// The server doesn't wait for an answer to this call.
     Unasked
+    /// A value that MessagePack can't carry, such as lists nested more than 128 deep.
+    Value
 }
 
 /// The server sent something that makes no sense. The client drops the connection then.
@@ -39,7 +41,8 @@ pub enum Error {
     Refused { status: u16 }
     /// The server declined the connection and said why.
     Rejected { reason: str }
-    /// The server doesn't offer WebSockets with text, the only transport this client has.
+    /// The server doesn't offer WebSockets, the only transport this client has, or not with the
+    /// format of the protocol: text for JSON, binary for MessagePack.
     NoWebSockets
     /// The method failed. The reason is what the server cares to tell.
     Failed { reason: str }

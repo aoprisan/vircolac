@@ -1,11 +1,12 @@
 // The server that signalr_selfcheck talks to: `dotnet run --project examples/signalr-server`.
+// It speaks JSON and MessagePack.
 // Hubs: /check for everyone, /secret for the token "let-me-in", /away sends clients on to /secret.
 using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Logging.SetMinimumLevel(LogLevel.Error);
-builder.Services.AddSignalR(o => o.MaximumParallelInvocationsPerClient = 100);
+builder.Services.AddSignalR(o => o.MaximumParallelInvocationsPerClient = 100).AddMessagePackProtocol();
 var app = builder.Build();
 
 app.Use(async (context, next) =>
@@ -32,6 +33,18 @@ class CheckHub : Hub
 
     public int Add(int a, int b) => a + b;
     public string Echo(string text) => text;
+    // Values that JSON doesn't have, or that .NET is strict about.
+    public byte[] Reversed(byte[] bytes) => bytes.Reverse().ToArray();
+    public DateTime NextDay(DateTime day) => day.AddDays(1);
+    public DateTime FirstMoment() => DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+    public double Half(double x) => x / 2;
+    public float Tenth() => 0.1f;
+    public long[] Extremes() => [long.MinValue, -1, 0, long.MaxValue];
+    public ulong Largest() => ulong.MaxValue;
+    public Dictionary<int, string> Names() => new() { [1] = "one", [-2] = "minus two" };
+    public Place Move(Place p) => p with { X = p.X + 1 };
+    public Task SendBytes(int count) => Clients.Caller.SendAsync("Bytes", new byte[count], DateTime.UnixEpoch);
+
     public string Id() => Context.ConnectionId;
     public string? Query(string name) => Context.GetHttpContext()!.Request.Query[name];
     public string? Header(string name) => Context.GetHttpContext()!.Request.Headers[name];
@@ -66,3 +79,5 @@ class CheckHub : Hub
 
     public void HangUp() => Context.Abort();
 }
+
+public record Place(string Name, int X, double[] Marks);

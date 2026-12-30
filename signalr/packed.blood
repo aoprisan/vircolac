@@ -1,0 +1,261 @@
+/// The hub protocol in MessagePack, from the same specification as the one in JSON.
+namespace vircolac.signalr
+
+/// One message without its length, which comes first: 7 bits per byte, the lowest ones first.
+priv fn decode_packed(raw: [u8], max: u64) -> vircolac.Step<Vec<u8>> fails { ProtocolError } {
+    let size: u64 = 0
+    let factor: u64 = 1
+    for i in 0u64..5 {
+        if i == raw.len() { return .More }
+        let b = raw[i].to_u64()
+        size += (b & 0x7F) * factor
+        factor *= 128
+        if size > max { fail .TooLarge }
+        if b < 0x80 {
+            let from = i + 1
+            if raw.len() - from < size { return .More }
+            return .Frame { value: raw[from..from + size].to_vec(), used: from + size }
+        }
+    }
+    fail .Message
+}
+
+/// Puts the length before a message.
+priv fn push_record(mut out: std.bytes.Bytes, message: [u8]) {
+    let left = message.len()
+    while left >= 0x80 {
+        out.push_byte((left & 0x7F | 0x80).to_u8())
+        left = left / 128
+    }
+    out.push_byte(left.to_u8())
+    out.push_bytes(message)
+}
+
+priv fn read_packed(raw: [u8], max: u64) -> HubMessage fails { ProtocolError } {
+    read_fields(raw, max) catch { _ => fail .Message }
+}
+
+priv fn read_fields(raw: [u8], max: u64) -> HubMessage fails { ProtocolError, msgpack.Error } {
+    // No part can be larger than the whole.
+    let most = std.num.min(max, 0xFFFF_FFFF)
+    let part = most.to_u32()
+    let limits = msgpack.Options {
+        max_bytes: most
+        max_elements: part
+        max_array_len: part
+        max_map_len: part
+        max_string_bytes: part
+        max_binary_bytes: part
+        max_ext_bytes: part
+    }
+    let r = msgpack.Reader.with_options(raw, limits)?
+    let count = r.read_array_len()?.to_u64()
+    if count == 0 { fail ProtocolError.Message }
+    let kind = r.read_uint64()?
+    let used: u64 = 1
+    if kind >= 1 && kind <= 5 {
+        if count < 3 || r.peek_kind()? != .Map { fail ProtocolError.Message }
+        r.skip_value()?
+        used = 2
+    }
+    let m: HubMessage = match kind {
+        1 | 4 => {
+            // The ids of streams from the client come sixth. Older servers leave them out.
+            if count < 5 { fail ProtocolError.Message }
+            let id = text_or_nil(mut r)?
+            // Some write an id that isn't there as an empty text.
+            if id == .Some("") { id = .None }
+            let stream = kind == 4
+            if stream && id is .None { fail ProtocolError.Message }
+            let target = r.read_str()?
+            let packed: Vec<msgpack.Value> = []
+            for _i in 0..r.read_array_len()? { packed.push(r.read_value()?) }
+            used = 5
+            .Call { id, target, arguments: all_json(packed), packed: .Some(packed), stream }
+        }
+        2 => {
+            if count < 4 { fail ProtocolError.Message }
+            used = 4
+            .Item { id: r.read_str()?, item: .Packed(r.read_value()?) }
+        }
+        3 => {
+            if count < 4 { fail ProtocolError.Message }
+            let id = r.read_str()?
+            let outcome = r.read_uint64()?
+            used = 4
+            if outcome == 2 {
+                .Completion { id, result: .Packed(.Nil), error: .None }
+            } else {
+                if count < 5 || outcome != 1 && outcome != 3 { fail ProtocolError.Message }
+                used = 5
+                if outcome == 1 {
+                    .Completion { id, result: .Packed(.Nil), error: .Some(text_or_nil(mut r)? ?? "") }
+                } else {
+                    .Completion { id, result: .Packed(r.read_value()?), error: .None }
+                }
+            }
+        }
+        5 => {
+            used = 3
+            .Cancel { id: r.read_str()? }
+        }
+        6 => .Ping,
+        7 => {
+            if count < 2 { fail ProtocolError.Message }
+            let reason = text_or_nil(mut r)? ?? ""
+            let again = false
+            used = 2
+            if count > 2 {
+                again = r.read_bool()?
+                used = 3
+            }
+            .Close { reason, again }
+        }
+        _ => .Unknown,
+    }
+    // Later versions may add more.
+    for _i in used..count { r.skip_value()? }
+    r.expect_end()?
+    m
+}
+
+priv fn text_or_nil(mut r: msgpack.Reader) -> Option<str> fails { msgpack.Error } {
+    if r.peek_kind()? == .Nil {
+        r.read_nil()?
+        return .None
+    }
+    .Some(r.read_str()?)
+}
+
+/// Encodes values one after the other, with their number in front if they are a list.
+priv fn pack(values: Vec<msgpack.Value>, list: bool) -> Vec<u8> fails { Error } {
+    let w = msgpack.Writer.new()
+    if list { w.write_array_len(values.len().to_u32()) }
+    for v in values { w.write_value(v) catch { _ => fail .Invalid(.Value) } }
+    msgpack.Writer.finish(move w)
+}
+
+/// Starts a message that has headers, of which we never send any.
+priv fn start(count: u32, kind: u8, id: Option<str>) -> msgpack.Writer {
+    let w = msgpack.Writer.new()
+    w.write_array_len(count)
+    w.write_uint8(kind)
+    w.write_map_len(0)
+    if id is .Some(i) { put_text(mut w, i) } else { w.write_nil() }
+    w
+}
+
+/// Texts of 4 GiB don't fit into memory that is worth the name, nor into a message.
+priv fn put_text(mut w: msgpack.Writer, text: str) { w.write_str(text) ?? () }
+
+/// Calls a method. `arguments` is an encoded list.
+priv fn pack_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], stream: bool) {
+    let w = start(6, if stream { 4 } else { 1 }, id)
+    put_text(mut w, target)
+    w.write_raw_bytes(arguments)
+    w.write_array_len(0)
+    push_record(mut out, msgpack.Writer.finish(move w))
+}
+
+priv fn pack_result(mut out: std.bytes.Bytes, id: str, result: [u8]) {
+    let w = start(5, 3, .Some(id.clone()))
+    w.write_uint8(3)
+    w.write_raw_bytes(result)
+    push_record(mut out, msgpack.Writer.finish(move w))
+}
+
+priv fn pack_failure(mut out: std.bytes.Bytes, id: str, reason: str) {
+    let w = start(5, 3, .Some(id.clone()))
+    w.write_uint8(1)
+    put_text(mut w, reason)
+    push_record(mut out, msgpack.Writer.finish(move w))
+}
+
+priv fn pack_cancel(mut out: std.bytes.Bytes, id: str) {
+    let w = start(3, 5, .Some(id.clone()))
+    push_record(mut out, msgpack.Writer.finish(move w))
+}
+
+// From one kind of value to the other. This always finds something: a value that the other kind
+// doesn't have becomes what .NET would write for it, where there is such a thing.
+
+/// Bytes become text in base64, and a point in time becomes text as in `2026-12-30T10:00:00Z`.
+priv fn json_from(v: msgpack.Value) -> std.json.Value {
+    match v {
+        .Nil => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Int(n) => std.json.Value.from_i64(n),
+        .Uint(n) => std.json.Value.from_u64(n),
+        .F32(x) => if std.f32.is_finite(x) { .Number { value: std.json.Number { text: std.json.encode(x) } } } else { odd_number(x.to_f64()) },
+        .F64(x) => if std.f64.is_finite(x) { std.json.Value.from_f64(x) } else { odd_number(x) },
+        .Str(s) => .Str(s.clone()),
+        .Bin(b) => .Str(std.enc.base64_str(b, .Standard)),
+        .Array(list) => {
+            let items: buf<std.json.Value> = std.buf.new()
+            for i in list { items.push(json_from(i)) }
+            .List { items }
+        }
+        .Map(entries) => {
+            let keys: buf<str> = std.buf.new()
+            let values: buf<std.json.Value> = std.buf.new()
+            for e in entries {
+                // Names in JSON are always text.
+                keys.push(match json_from(e.key) { .Str { value } => value.clone(), other => other.encode() })
+                values.push(json_from(e.value))
+            }
+            .Object { keys, values }
+        }
+        .Ext(e) => {
+            let keys: buf<str> = std.buf.one("type")
+            keys.push("data")
+            let values: buf<std.json.Value> = std.buf.one(std.json.Value.from_i64(e.kind.to_i64()))
+            values.push(.Str(std.enc.base64_str(e.data, .Standard)))
+            .Object { keys, values }
+        }
+        .Timestamp(t) => .Str(time_text(t)),
+    }
+}
+
+priv fn odd_number(x: f64) -> std.json.Value { .Str(if std.f64.is_nan(x) { "NaN" } else if x > 0.0 { "Infinity" } else { "-Infinity" }) }
+
+/// `std.time.Timestamp` only reaches back to 1677, and .NET's first moment is in the year 1.
+priv fn time_text(t: msgpack.Timestamp) -> str {
+    let day = std.i64.div_floor(t.seconds(), 86_400)
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return "${t.seconds()}" }
+    let rest = t.seconds() - day * 86_400
+    std.time.format_datetime_utc(std.time.DateTime {
+        date: std.time.civil_from_days(day)
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour.check((rest / 3600).to_u8()) ?? 0
+            minute: std.time.Minute.check((rest / 60 % 60).to_u8()) ?? 0
+            second: std.time.Second.check((rest % 60).to_u8()) ?? 0
+            nano: std.time.Nano.check(t.nanoseconds()) ?? 0
+        }
+    })
+}
+
+/// Text stays text, whatever it stands for.
+priv fn packed_from(v: std.json.Value) -> msgpack.Value {
+    match v {
+        .Null => .Nil,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            if v.as_u64() is .Some(n) { return .Uint(n) }
+            if v.as_i64() is .Some(n) { return .Int(n) }
+            // Too large for any number that MessagePack has.
+            let .Some(x) = v.as_f64() else { return .Str(value.text.clone()) }
+            .F64(x)
+        }
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let all: Vec<msgpack.Value> = []
+            for i in 0..items.len() { all.push(packed_from(items.get(i))) }
+            .Array(all)
+        }
+        .Object { keys, values } => {
+            let all: Vec<msgpack.Entry> = []
+            for i in 0..keys.len() { all.push(msgpack.Entry { key: .Str(keys.get(i).clone()), value: packed_from(values.get(i)) }) }
+            .Map(all)
+        }
+    }
+}

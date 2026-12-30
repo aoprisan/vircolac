@@ -49,6 +49,7 @@ pub enum Event {
 pub struct Call {
     pub target: str
     pub arguments: Vec<std.json.Value>
+    priv packed: Option<Vec<msgpack.Value>>
     priv id: Option<str>
     /// Which connection it came from. Only that one waits for the answer.
     priv era: u64
@@ -57,17 +58,25 @@ pub struct Call {
 /// Whether the server waits for `Client.answer` or `Client.refuse`.
 pub fn Call.wants_answer(c: Call) -> bool { !(c.id is .None) }
 
+/// The arguments as MessagePack has them, with bytes and points in time as such.
+pub fn Call.packed(c: Call) -> Vec<msgpack.Value> {
+    if c.packed is .Some(all) { return all.clone() }
+    let all: Vec<msgpack.Value> = []
+    for v in c.arguments { all.push(packed_from(v)) }
+    all
+}
+
 /// The results of a method that has several, as they come. Give it back with `Client.end`.
 pub struct Stream {
     priv id: u64
-    priv items: std.sync.Channel<std.json.Value>
+    priv items: std.sync.Channel<Content>
     priv fate: std.sync.Channel<Reply>
     /// What `fate` brought, for those who ask again.
     priv over: std.sync.Mutex<Option<Reply>>
 }
 
 priv enum Reply {
-    Done(std.json.Value)
+    Done(Content)
     Failed(Error)
 }
 
@@ -98,7 +107,7 @@ priv linear struct State {
 /// Who waits for the end of a method.
 priv linear struct Wait {
     id: u64
-    items: Option<std.sync.Sink<std.json.Value>>
+    items: Option<std.sync.Sink<Content>>
     fate: std.sync.Sink<Reply>
 }
 
@@ -225,15 +234,27 @@ pub fn Client.login(c: Client, token: Option<str>) fails { Error } {
 }
 
 // Calling the server.
+//
+// Each method comes twice: for values as in JSON, and as `.._packed` for those of MessagePack, which
+// also has bytes and points in time. Both work with both protocols: what goes the other way is
+// translated.
 
 /// Calls a method and doesn't ask what became of it. Waits while `max_pending` bytes are queued.
 ///
 /// Success only means that the message was queued. If the method doesn't exist or fails, nobody
 /// says so: use `invoke` to know.
 pub fn Client.send(c: Client, target: str, arguments: Vec<std.json.Value>) fails { Error } {
+    post_call(c, target, c.options.protocol.values(arguments)?)?
+}
+
+pub fn Client.send_packed(c: Client, target: str, arguments: Vec<msgpack.Value>) fails { Error } {
+    post_call(c, target, c.options.protocol.packed_values(arguments)?)?
+}
+
+priv fn post_call(c: Client, target: str, arguments: Vec<u8>) fails { Error } {
     if target.is_empty() { fail .Invalid(.Target) }
     let line = std.bytes.Bytes.new()
-    write_call(mut line, .None, target, write_arguments(arguments), false)
+    c.options.protocol.write_call(mut line, .None, target, arguments, false)
     queue(c, .None) { mut s => s.out.push_bytes(line) }?
 }
 
@@ -242,16 +263,24 @@ pub fn Client.send(c: Client, target: str, arguments: Vec<std.json.Value>) fails
 /// Fails with `.Failed` if the method did. After `.Conn`, a timeout included, the method may have
 /// run or not.
 pub fn Client.invoke(c: Client, target: str, arguments: Vec<std.json.Value>, limit: std.time.Duration) -> std.json.Value fails { Error } {
+    ask(c, target, c.options.protocol.values(arguments)?, limit)?.json()
+}
+
+/// Like `invoke`. The result is `Nil` if the method has none.
+pub fn Client.invoke_packed(c: Client, target: str, arguments: Vec<msgpack.Value>, limit: std.time.Duration) -> msgpack.Value fails { Error } {
+    ask(c, target, c.options.protocol.packed_values(arguments)?, limit)?.packed()
+}
+
+priv fn ask(c: Client, target: str, arguments: Vec<u8>, limit: std.time.Duration) -> Content fails { Error } {
     if target.is_empty() { fail .Invalid(.Target) }
     let fate: std.sync.Channel<Reply> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move fate)
-    let text = write_arguments(arguments)
     let id: u64 = 0
     queue(c, .None) { mut s =>
         s.last_call += 1
         id = s.last_call
         s.waits.push(Wait { id, items: .None, fate: fate.sink() })
-        write_call(mut s.out, .Some("$id"), target, text, false)
+        c.options.protocol.write_call(mut s.out, .Some("$id"), target, arguments, false)
     }?
     match fate.recv_timeout(nanos(limit)) {
         .Ok(.Done(v)) => v.clone(),
@@ -269,16 +298,23 @@ pub fn Client.invoke(c: Client, target: str, arguments: Vec<std.json.Value>, lim
 /// `capacity` is how many unread results to hold. A stream whose reader falls behind further than
 /// that ends with `.Slow`: the protocol has no way to slow the server down.
 pub fn Client.stream(c: Client, target: str, arguments: Vec<std.json.Value>, capacity: u64) -> Stream fails { Error } {
+    open_stream(c, target, c.options.protocol.values(arguments)?, capacity)?
+}
+
+pub fn Client.stream_packed(c: Client, target: str, arguments: Vec<msgpack.Value>, capacity: u64) -> Stream fails { Error } {
+    open_stream(c, target, c.options.protocol.packed_values(arguments)?, capacity)?
+}
+
+priv fn open_stream(c: Client, target: str, arguments: Vec<u8>, capacity: u64) -> Stream fails { Error } {
     if target.is_empty() { fail .Invalid(.Target) }
-    let items: std.sync.Channel<std.json.Value> = std.sync.Channel.new(std.num.max(capacity, 1))
+    let items: std.sync.Channel<Content> = std.sync.Channel.new(std.num.max(capacity, 1))
     let fate: std.sync.Channel<Reply> = std.sync.Channel.new(1)
-    let text = write_arguments(arguments)
     let id: u64 = 0
     let queued = try queue(c, .None) { mut s =>
         s.last_call += 1
         id = s.last_call
         s.waits.push(Wait { id, items: .Some(items.sink()), fate: fate.sink() })
-        write_call(mut s.out, .Some("$id"), target, text, true)
+        c.options.protocol.write_call(mut s.out, .Some("$id"), target, arguments, true)
     }
     if queued is .Err(e) {
         std.sync.Channel.release(move items)
@@ -291,12 +327,28 @@ pub fn Client.stream(c: Client, target: str, arguments: Vec<std.json.Value>, cap
 /// The next result, waiting for one. `.None` once there are no more. If the method failed or the
 /// connection broke, this fails after the last result that arrived.
 pub fn Stream.next(s: Stream) -> Option<std.json.Value> fails { Error } {
-    if (try s.items.recv()) is .Ok(v) { return .Some(v.clone()) }
-    end_of(s)?
+    if following(s)? is .Some(found) { .Some(found.json()) } else { .None }
+}
+
+pub fn Stream.next_packed(s: Stream) -> Option<msgpack.Value> fails { Error } {
+    if following(s)? is .Some(found) { .Some(found.packed()) } else { .None }
 }
 
 /// Like `next`, but fails with `.Conn(.Timeout)` if nothing arrives in time. The stream goes on.
 pub fn Stream.next_within(s: Stream, limit: std.time.Duration) -> Option<std.json.Value> fails { Error } {
+    if following_within(s, limit)? is .Some(found) { .Some(found.json()) } else { .None }
+}
+
+pub fn Stream.next_packed_within(s: Stream, limit: std.time.Duration) -> Option<msgpack.Value> fails { Error } {
+    if following_within(s, limit)? is .Some(found) { .Some(found.packed()) } else { .None }
+}
+
+priv fn following(s: Stream) -> Option<Content> fails { Error } {
+    if (try s.items.recv()) is .Ok(v) { return .Some(v.clone()) }
+    end_of(s)?
+}
+
+priv fn following_within(s: Stream, limit: std.time.Duration) -> Option<Content> fails { Error } {
     match s.items.recv_timeout(nanos(limit)) {
         .Ok(v) => .Some(v.clone()),
         .Err(.Timeout) => fail .Conn(.Timeout),
@@ -304,7 +356,7 @@ pub fn Stream.next_within(s: Stream, limit: std.time.Duration) -> Option<std.jso
     }
 }
 
-priv fn end_of(s: Stream) -> Option<std.json.Value> fails { Error } {
+priv fn end_of(s: Stream) -> Option<Content> fails { Error } {
     // Whoever ends the items says why before that, but says it only once.
     let why = s.over.with { mut o =>
         if s.fate.try_recv() is .Ok(found) { o = .Some(found.clone()) }
@@ -362,9 +414,17 @@ priv fn take(c: Client) -> Option<Event> {
 
 /// Answers a call that wants it. Fails with `.Conn` if the connection it came from is gone.
 pub fn Client.answer(c: Client, call: Call, result: std.json.Value) fails { Error } {
+    respond_with(c, call, c.options.protocol.value(result)?)?
+}
+
+pub fn Client.answer_packed(c: Client, call: Call, result: msgpack.Value) fails { Error } {
+    respond_with(c, call, c.options.protocol.packed_value(result)?)?
+}
+
+priv fn respond_with(c: Client, call: Call, result: Vec<u8>) fails { Error } {
     let .Some(id) = call.id else { fail .Invalid(.Unasked) }
     let line = std.bytes.Bytes.new()
-    write_result(mut line, id, result)
+    c.options.protocol.write_result(mut line, id, result)
     queue(c, .Some(call.era)) { mut s => s.out.push_bytes(line) }?
 }
 
@@ -372,7 +432,7 @@ pub fn Client.answer(c: Client, call: Call, result: std.json.Value) fails { Erro
 pub fn Client.refuse(c: Client, call: Call, reason: str) fails { Error } {
     let .Some(id) = call.id else { fail .Invalid(.Unasked) }
     let line = std.bytes.Bytes.new()
-    write_failure(mut line, id, reason)
+    c.options.protocol.write_failure(mut line, id, reason)
     queue(c, .Some(call.era)) { mut s => s.out.push_bytes(line) }?
 }
 
@@ -459,7 +519,7 @@ priv fn read_loop(c: Client, fd: std.os.Fd, ahead: std.sync.Mutex<Feed>, over: s
             loop {
                 let next = feed.record(max) catch { e => fail Error.Protocol(e) }
                 let .Some(raw) = next else { break }
-                let m = read_message(raw) catch { e => fail Error.Protocol(e) }
+                let m = c.options.protocol.read(raw, max) catch { e => fail Error.Protocol(e) }
                 if m is .Close { reason, again } {
                     let ended = Error.Ended { reason: reason.clone() }
                     // Otherwise it wants us back, for example because it is about to restart.
@@ -494,16 +554,16 @@ priv fn arrived(c: Client, m: HubMessage) {
     c.state.with { mut s =>
         s.proved = true
         match m {
-            .Call { id, target, arguments, stream } => {
+            .Call { id, target, arguments, packed, stream } => {
                 let full = s.events.len() >= c.options.inbox
                 if full { s.dropped += 1 }
                 if id is .Some(i) && (full || stream) {
                     // Without an answer the server would wait for ever.
-                    write_failure(mut s.out, i, if stream { "clients can't stream" } else { "the client is busy" })
+                    c.options.protocol.write_failure(mut s.out, i, if stream { "clients can't stream" } else { "the client is busy" })
                     ring(c.work)
                 }
                 if !full && !stream {
-                    s.events.push_back(.Call(Call { target: target.clone(), arguments: arguments.clone(), id: id.clone(), era: s.era }))
+                    s.events.push_back(.Call(Call { target: target.clone(), arguments: arguments.clone(), packed: packed.clone(), id: id.clone(), era: s.era }))
                     ring(c.news)
                 }
             }
@@ -515,7 +575,7 @@ priv fn arrived(c: Client, m: HubMessage) {
                 }
                 if slow {
                     conclude(mut s, number, .Failed(.Slow))
-                    write_cancel(mut s.out, id)
+                    c.options.protocol.write_cancel(mut s.out, id)
                     ring(c.work)
                 }
             }
@@ -573,12 +633,12 @@ priv fn next_batch(c: Client, last: bool) -> Vec<(vircolac.WebKind, Vec<u8>)> {
         if std.mem.replace(mut s.ping, .None) is .Some(payload) { frames.push((.Pong, payload)) }
         if std.mem.replace(mut s.poke, false) {
             // One for the hub, which wants to hear from us, and one that gets an answer.
-            write_hub_ping(mut s.out)
+            c.options.protocol.write_ping(mut s.out)
             frames.push((.Ping, []))
         }
-        if last { write_hub_close(mut s.out) }
+        if last { c.options.protocol.write_close(mut s.out) }
         if !s.out.is_empty() {
-            frames.push((.Text, std.bytes.Bytes.into_vec(std.mem.replace(mut s.out, std.bytes.Bytes.new()))))
+            frames.push((c.options.protocol.frame(), std.bytes.Bytes.into_vec(std.mem.replace(mut s.out, std.bytes.Bytes.new()))))
         }
         if s.waiting > 0 { ring(c.room) }
     }
@@ -654,7 +714,7 @@ priv fn give_up(c: Client, id: u64) {
         if move take_wait(mut s, id) is .Some(w) {
             settle(move w, .None)
             if s.stopped is .None && s.down is .None {
-                write_cancel(mut s.out, "$id")
+                c.options.protocol.write_cancel(mut s.out, "$id")
                 ring(c.work)
             }
         }

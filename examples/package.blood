@@ -12,5 +12,6 @@ Package {
         Dep { name: "vircolac.signalr", caps: [.Clock, .Net, .Random, .Scheduler] }
         Dep { name: "vircolac.tls", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "msgpack", source: .Blood }
     ]
 }

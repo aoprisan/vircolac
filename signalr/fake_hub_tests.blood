@@ -30,6 +30,8 @@ const HUSH: str = "Hush"
 const JUNK: str = "Junk"
 /// It calls the client three times, twice without waiting for an answer.
 const CALL: str = "Call"
+/// It calls the client with bytes.
+const BYTES: str = "Bytes"
 /// It pings over the WebSocket.
 const PING: str = "Ping"
 
@@ -120,7 +122,7 @@ priv fn serve_one(fd: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.N
     if lines[0].starts_with("POST ") {
         let number = world.with { mut w => w.connections }
         let body: str = if w.negotiation.is_empty() {
-            "{\"negotiateVersion\":1,\"connectionId\":\"id$number\",\"connectionToken\":\"to/ken\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
+            "{\"negotiateVersion\":1,\"connectionId\":\"id$number\",\"connectionToken\":\"to/ken\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
         } else {
             w.negotiation.clone()
         }
@@ -147,6 +149,7 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
     let frames = vircolac.FrameBuffer.new()
     let records = vircolac.FrameBuffer.new()
     let greeted = false
+    let protocol: Protocol = .Json
     let hushed = false
     loop {
         let raw = std.bytes.Bytes.new()
@@ -156,7 +159,10 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
             let next = frames.next<vircolac.WebFrame, vircolac.WebFault>({ b => vircolac.decode_web_frame(b, 100_000, true)? }) catch { e => fail told(e) }
             let .Some(f) = next else { break }
             match f.kind {
-                .Text => records.push(f.payload),
+                .Text | .Binary => {
+                    if greeted && f.kind != protocol.frame() { fault(world, "kind of frame") }
+                    records.push(f.payload)
+                }
                 .Pong => world.with { mut w => if f.payload == b"are you there" { w.pongs += 1 } },
                 .Ping => {
                     let back = std.bytes.Bytes.new()
@@ -172,10 +178,11 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                 }
                 _ => fault(world, "frame"),
             }
-            while records.next<Vec<u8>, ProtocolError>({ b => decode_record(b, 32_768)? })? is .Some(record) {
+            while records.next<Vec<u8>, ProtocolError>({ b => if greeted { protocol.divide(b, 32_768)? } else { decode_record(b, 32_768)? } })? is .Some(record) {
                 let out = std.bytes.Bytes.new()
                 if !greeted {
-                    if std.text.from_utf8_lossy(record) != "{\"protocol\":\"json\",\"version\":1}" { fault(world, "handshake") }
+                    if f.kind == .Binary { protocol = .MessagePack }
+                    if "${std.text.from_utf8_lossy(record)}\u{1E}" != protocol.handshake() { fault(world, "handshake") }
                     greeted = true
                     out.push_str(w.handshake)
                     out.push_byte(END)
@@ -183,10 +190,10 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                     if w.handshake != "{}" { return }
                     continue
                 }
-                let m = read_message(record)?
+                let m = protocol.read(record, 32_768)?
                 world.with { mut w => w.messages.push(m.clone()) }
                 if hushed { continue }
-                if m is .Call { id, target, arguments, stream } {
+                if m is .Call { id, target, arguments, packed, stream } {
                     if target == QUIT { return }
                     if target == HUSH { hushed = true }
                     if target == PING {
@@ -194,7 +201,7 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                         vircolac.write_web_frame(mut ping, .Ping, b"are you there", [])
                         say(fd, w, ping)?
                     }
-                    respond(mut out, id, target, arguments, stream)
+                    respond(protocol, mut out, id, target, arguments, packed, stream)
                 }
                 speak(fd, w, out)?
             }
@@ -202,25 +209,36 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
     }
 }
 
-priv fn respond(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: Vec<std.json.Value>, stream: bool) {
-    if target == RESTART { out.push_str("{\"type\":7,\"error\":\"restarting\",\"allowReconnect\":true}\u{1E}") }
-    if target == EXPEL { out.push_str("{\"type\":7,\"error\":\"out\"}\u{1E}") }
-    if target == JUNK { out.push_str("{\"type\":3}\u{1E}") }
+priv fn respond(p: Protocol, mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: Vec<std.json.Value>, packed: Option<Vec<msgpack.Value>>, stream: bool) {
+    let json = p == .Json
+    if target == RESTART { if json { out.push_str("{\"type\":7,\"error\":\"restarting\",\"allowReconnect\":true}\u{1E}") } else { push_record(mut out, b"\x93\x07\xAArestarting\xC3") } }
+    if target == EXPEL { if json { out.push_str("{\"type\":7,\"error\":\"out\"}\u{1E}") } else { push_record(mut out, b"\x92\x07\xA3out") } }
+    if target == JUNK { if json { out.push_str("{\"type\":3}\u{1E}") } else { push_record(mut out, [0x91, 3]) } }
     if target == CALL {
-        for i in 0u64..3 { write_call(mut out, if i == 1 { .Some("srv") } else { .None }, "Hear", "[$i]", false) }
+        for i in 0u64..3 { p.write_call(mut out, if i == 1 { .Some("srv") } else { .None }, "Hear", p.values([num(i)]) ?? [], false) }
     }
-    if target == "BadAsk" { write_call(mut out, .Some("st"), "Flow", "[]", true) }
+    if target == BYTES { p.write_call(mut out, .None, "Hear", p.packed_values([.Bin([0, 255])]) ?? [], false) }
+    if target == "BadAsk" { p.write_call(mut out, .Some("st"), "Flow", p.values([]) ?? [], true) }
     let .Some(i) = id else { return }
     if stream {
         // As many items as asked for.
         let count = arguments[0].as_u64() ?? 0
-        for n in 0..count { out.push_str("{\"type\":2,\"invocationId\":\"$i\",\"item\":$n}\u{1E}") }
-        if target == "Broken" { write_failure(mut out, i, "broken") } else if target != "Endless" { write_result(mut out, i, .Null) }
+        for n in 0..count {
+            if json { out.push_str("{\"type\":2,\"invocationId\":\"$i\",\"item\":$n}\u{1E}") } else { pack_item(mut out, i, n) }
+        }
+        if target == "Broken" { p.write_failure(mut out, i, "broken") } else if target != "Endless" { p.write_result(mut out, i, p.value(.Null) ?? []) }
     } else if target == "Echo" {
-        write_result(mut out, i, arguments[0])
+        // The same bytes again, not what we make of them.
+        p.write_result(mut out, i, if packed is .Some(all) { p.packed_value(all[0]) ?? [] } else { p.value(arguments[0]) ?? [] })
     } else if target == "Fail" {
-        write_failure(mut out, i, "on purpose")
+        p.write_failure(mut out, i, "on purpose")
     }
+}
+
+priv fn pack_item(mut out: std.bytes.Bytes, id: str, n: u64) {
+    let w = start(4, 2, .Some(id.clone()))
+    w.write_uint64(n)
+    push_record(mut out, msgpack.Writer.finish(move w))
 }
 
 priv fn fault(world: std.sync.Mutex<World>, what: str) { world.with { mut w => w.faults.push(what.clone()) } }

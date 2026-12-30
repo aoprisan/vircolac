@@ -1,0 +1,262 @@
+/// MessagePack: the messages, the values, and the client against the fake hub.
+namespace vircolac.signalr
+
+const PACKED: Options = Options { protocol: .MessagePack, reconnect: SOON }
+
+priv fn packed_message(raw: [u8]) -> HubMessage fails { ProtocolError } { read_packed(raw, 1000)? }
+
+test "reads the examples of the specification in MessagePack" {
+    let call: HubMessage = .Call { id: .Some("xyz"), target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), stream: false }
+    assert packed_message(b"\x96\x01\x80\xA3xyz\xA6method\x91\x2A\x90")? == call
+    assert packed_message(b"\x96\x01\x80\xC0\xA6method\x91\x2A\x90")? == .Call { id: .None, target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), stream: false }
+    assert packed_message(b"\x96\x04\x80\xA3xyz\xA6method\x91\x2A\x90")? == .Call { id: .Some("xyz"), target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), stream: true }
+    assert packed_message(b"\x94\x02\x80\xA3xyz\x2A")? == .Item { id: "xyz", item: .Packed(.Uint(42)) }
+    assert packed_message(b"\x95\x03\x80\xA3xyz\x01\xA5Error")? == .Completion { id: "xyz", result: .Packed(.Nil), error: .Some("Error") }
+    assert packed_message(b"\x94\x03\x80\xA3xyz\x02")? == .Completion { id: "xyz", result: .Packed(.Nil), error: .None }
+    assert packed_message(b"\x95\x03\x80\xA3xyz\x03\x2A")? == .Completion { id: "xyz", result: .Packed(.Uint(42)), error: .None }
+    assert packed_message(b"\x93\x05\x80\xA3xyz")? == .Cancel { id: "xyz" }
+    assert packed_message(b"\x91\x06")? == .Ping
+    assert packed_message(b"\x92\x07\xA3xyz")? == .Close { reason: "xyz", again: false }
+    assert packed_message(b"\x93\x07\xA3xyz\xC3")? == .Close { reason: "xyz", again: true }
+    assert packed_message(b"\x92\x07\xC0")? == .Close { reason: "", again: false }
+    // Headers, no list of streams, an empty id, a kind of message and a field from the future.
+    assert packed_message(b"\x95\x01\x81\xA1a\xA1b\xA3xyz\xA6method\x91\x2A")? == call
+    assert packed_message(b"\x95\x01\x80\xA0\xA1m\x90")? is .Call { id: .None, .. }
+    assert packed_message(b"\x92\x08\x05")? == .Unknown
+    assert packed_message(b"\x92\x06\x92\x01\x02")? == .Ping
+}
+
+test "refuses what MessagePack or the specification forbids" {
+    let whole = b"\x96\x01\x80\xA3xyz\xA6method\x91\x2A\x90"
+    // Cut off anywhere, and with something behind it.
+    for n in 0..whole.len() { assert (try packed_message(whole[..n])) is .Err(.Message) }
+    assert (try packed_message(b"\x91\x06\x00")) is .Err(.Message)
+    let bad: Vec<Vec<u8>> = [
+        // No list, an empty one, and kinds that are none.
+        b"\x06".to_vec(), b"\x80".to_vec(), b"\x90".to_vec(), b"\x91\xA16".to_vec(), b"\x91\xFF".to_vec(), b"\x91\xC1".to_vec()
+        // Too few fields.
+        b"\x91\x01".to_vec(), b"\x94\x01\x80\xC0\xA1m".to_vec(), b"\x93\x02\x80\xA1i".to_vec(), b"\x93\x03\x80\xA1i".to_vec()
+        b"\x94\x03\x80\xA1i\x03".to_vec(), b"\x94\x03\x80\xA1i\x01".to_vec(), b"\x92\x05\x80".to_vec(), b"\x91\x07".to_vec()
+        // Fields of the wrong kind.
+        b"\x95\x01\x90\xC0\xA1m\x90".to_vec(), b"\x95\x01\x80\x07\xA1m\x90".to_vec(), b"\x95\x01\x80\xC0\xC0\x90".to_vec()
+        b"\x95\x01\x80\xC0\xA1m\x80".to_vec(), b"\x95\x04\x80\xC0\xA1m\x90".to_vec(), b"\x94\x02\x80\xC0\x01".to_vec()
+        b"\x95\x03\x80\xA1i\x04\x01".to_vec(), b"\x95\x03\x80\xA1i\x01\x01".to_vec(), b"\x93\x07\xC0\x01".to_vec()
+        // Text that isn't UTF-8.
+        b"\x92\x07\xA1\xFF".to_vec()
+        // Sizes that nothing backs up.
+        b"\xDD\xFF\xFF\xFF\xFF\x01".to_vec(), b"\x95\x01\x80\xC0\xA1m\xDD\xFF\xFF\xFF\xFF".to_vec(), b"\x95\x03\x80\xA1i\x03\xC6\xFF\xFF\xFF\xFF".to_vec()
+    ]
+    for b in bad { assert (try packed_message(b)) is .Err(.Message) }
+    // Nested deeper than anyone needs.
+    let deep = b"\x95\x03\x80\xA1i\x03".to_vec()
+    for _i in 0..900 { deep.push(0x91) }
+    deep.push(0)
+    assert (try packed_message(deep)) is .Err(.Message)
+}
+
+test "lengths of every size come out whole, and only within the limit" {
+    for size in [0u64, 1, 127, 128, 129, 16_383, 16_384, 20_000] {
+        let message: Vec<u8> = []
+        for i in 0..size { message.push((i % 251).to_u8()) }
+        let out = std.bytes.Bytes.new()
+        push_record(mut out, message)
+        assert out.len() == size + (if size < 128 { 1 } else if size < 16_384 { 2 } else { 3 })
+        for n in [0u64, 1, out.len() - 1] { assert n == out.len() || decode_packed(out.view_range(0, n), 20_000)? is .More }
+        out.push_byte(9)
+        assert decode_packed(out, 20_000)? is .Frame { value, used } && value == message && used == out.len() - 1
+        assert size == 0 || (try decode_packed(out, size - 1)) is .Err(.TooLarge)
+    }
+    // The limit counts before the message is there, and a length has at most 5 bytes.
+    assert (try decode_packed([0xFF, 0xFF, 0xFF], 1000)) is .Err(.TooLarge)
+    assert (try decode_packed([0x80, 0x80, 0x80, 0x80, 0x80, 0x01], 1000)) is .Err(.Message)
+    assert (try decode_packed([0xFF, 0xFF, 0xFF, 0xFF, 0xFF], std.u64.MAX)) is .Err(.Message)
+}
+
+test "what we pack can be read, however it is cut" {
+    verify.property(seed: 11, trials: 150) { mut t =>
+        let odd = ["", "a", "\u{1E}", "ö", "\u{1F980}", "x".repeat(200)]
+        let target = "${odd[t.uint_span(0, 5)]}${odd[t.uint_span(0, 5)]}"
+        let arg: msgpack.Value = match t.uint_span(0, 4) {
+            0 => .Str(target.clone()),
+            1 => .Bin(std.bytes.of_str(target)),
+            2 => msgpack.Value.from_i64(t.draw<i64>()),
+            3 => .Array([.Nil, .Map([msgpack.Entry { key: .Uint(1), value: .Bool(true) }])]),
+            _ => .Timestamp(msgpack.Timestamp.from_secs(t.draw<i32>().to_i64())),
+        }
+        let p = Protocol.MessagePack
+        let stream = t.draw<bool>()
+        let out = std.bytes.Bytes.new()
+        p.write_call(mut out, .Some("7"), target, p.packed_values([arg.clone(), .Nil]) ?? { return false }, stream)
+        p.write_result(mut out, target, p.packed_value(arg) ?? { return false })
+        p.write_failure(mut out, target, target)
+        p.write_cancel(mut out, target)
+        p.write_ping(mut out)
+        p.write_close(mut out)
+        let feed = Feed.new()
+        feed.protocol = p
+        let got: Vec<HubMessage> = []
+        let at: u64 = 0
+        while at < out.len() {
+            let to = std.num.min(at + t.uint_span(1, 90), out.len())
+            feed.records.push(out.view_range(at, to))
+            at = to
+            while (try feed.record(5000)) is .Ok(.Some(raw)) { got.push((try p.read(raw, 5000)).ok() ?? { return false }) }
+        }
+        got == [
+            .Call { id: .Some("7"), target: target.clone(), arguments: [json_from(arg), .Null], packed: .Some([arg.clone(), .Nil]), stream }
+            .Completion { id: target.clone(), result: .Packed(arg.clone()), error: .None }
+            .Completion { id: target.clone(), result: .Packed(.Nil), error: .Some(target.clone()) }
+            .Cancel { id: target.clone() }
+            .Ping
+            .Close { reason: "", again: false }
+        ]
+    }
+}
+
+test "nothing packed from outside makes the decoders trap" {
+    verify.property(seed: 13, trials: 600) { mut t =>
+        let raw: Vec<u8> = []
+        let common = b"\x91\x92\x93\x94\x95\x96\x01\x02\x03\x04\x05\x07\x80\x81\xA1a\xC0\xC3\xC4\xC7\xCA\xCB\xCF\xD3\xD6\xFF\xD9\xDD\xDF"
+        for _i in 0..t.uint_span(0, 40) { raw.push(if t.uint_span(0, 3) == 0 { t.draw<u8>() } else { common[t.uint_span(0, common.len() - 1)] }) }
+        let _ = try read_packed(raw, 1000)
+        let _ = try decode_packed(raw, t.draw<u64>())
+        // As a result, so that values of every kind get through more often.
+        let more = b"\x95\x03\x80\xA1i\x03".to_vec()
+        for b in raw { more.push(b) }
+        if (try read_packed(more, 1000)) is .Ok(.Completion { result, .. }) { let _ = result.json().encode() }
+        true
+    }
+}
+
+priv fn text_of(v: msgpack.Value) -> str { json_from(v).encode() }
+
+priv fn moment(seconds: i64, nanos: u32) -> msgpack.Value fails { msgpack.Error } { .Timestamp(msgpack.Timestamp.new(seconds, nanos)?) }
+
+test "every value has a counterpart in JSON" {
+    assert text_of(.Array([.Nil, .Bool(true), .Int(-3), .Uint(std.u64.MAX), .Str("a\"b")])) == "[null,true,-3,18446744073709551615,\"a\\\"b\"]"
+    assert text_of(.F64(0.5)) == "0.5" && text_of(.F32(0.1)) == "0.1"
+    assert text_of(.F64(std.f64.NAN)) == "\"NaN\"" && text_of(.F64(std.f64.INFINITY)) == "\"Infinity\"" && text_of(.F32(-std.f32.INFINITY)) == "\"-Infinity\""
+    assert text_of(.Bin([0, 1, 255])) == "\"AAH/\""
+    assert text_of(.Ext(msgpack.Ext.new(5, [1]))) == "{\"type\":5,\"data\":\"AQ==\"}"
+    assert text_of(.Map([msgpack.Entry { key: .Str("a"), value: .Uint(1) }, msgpack.Entry { key: .Uint(2), value: .Nil }])) == "{\"a\":1,\"2\":null}"
+    assert text_of(moment(0, 0)?) == "\"1970-01-01T00:00:00Z\"" && text_of(moment(-1, 500_000_000)?) == "\"1969-12-31T23:59:59.5Z\""
+    // The first moment that .NET knows, and those that no calendar does.
+    assert text_of(moment(-62_135_596_800, 0)?) == "\"0001-01-01T00:00:00Z\""
+    assert text_of(moment(std.i64.MIN, 0)?) == "\"-9223372036854775808\"" && text_of(moment(std.i64.MAX, 0)?) == "\"9223372036854775807\""
+}
+
+test "every value in JSON has a counterpart in MessagePack" {
+    let v = std.json.Value.parse("{\"a\":[null,true,-3,3,0.5,1e3],\"b\":\"x\"}")?
+    let list: Vec<msgpack.Value> = [.Nil, .Bool(true), .Int(-3), .Uint(3), .F64(0.5), .F64(1000.0)]
+    assert packed_from(v) == .Map([msgpack.Entry { key: .Str("a"), value: .Array(list) }, msgpack.Entry { key: .Str("b"), value: .Str("x") }])
+    assert packed_from(std.json.Value.parse("1e999")?) == .Str("1e999")
+    assert packed_from(std.json.Value.parse("18446744073709551616")?) == .F64(18446744073709551616.0)
+    let deep: msgpack.Value = .Nil
+    for _i in 0..200 { deep = .Array([deep.clone()]) }
+    assert (try Protocol.MessagePack.packed_values([deep])) == .Err(.Invalid(.Value))
+}
+
+test "sim: connects, calls and leaves properly in MessagePack" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, PACKED) { c =>
+            assert echo(c, 1) && echo(c, 200)
+            let data: msgpack.Value = .Array([.Bin([0, 30, 255]), msgpack.Value.Timestamp(msgpack.Timestamp.from_secs(1)), .F32(1.5)])
+            assert c.invoke_packed("Echo", [data.clone()], HALF)? == data
+            assert c.invoke("Echo", [.Str("AB4=")], HALF)? == .Str("AB4=")
+            assert (try c.invoke("Fail", [], HALF)) == .Err(.Failed { reason: "on purpose" })
+            c.send_packed("Note", [.Bin([7])])?
+            assert (try c.send_packed("", [])) == .Err(.Invalid(.Target))
+            c.send("Last", [])?
+        }?
+        assert w.goodbye && calls(w, "Note") == 1 && calls(w, "Last") == 1
+        assert w.messages[w.messages.len() - 1] == .Close { reason: "", again: false }
+    }
+}
+
+test "sim: values of MessagePack also travel as JSON" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options {}) { c =>
+            assert c.invoke_packed("Echo", [.Bin([0, 1, 255])], HALF)? == .Str("AAH/")
+            c.send_packed(CALL, [])?
+            assert c.next_within(HALF)? is .Some(.Call(call)) && call.packed() == [.Uint(0)]
+        }?
+        assert calls(w, CALL) == 1
+    }
+}
+
+test "sim: packed bytes may come one at a time" {
+    provide { Sim } {
+        let _ = with_client<Error>(World { drip: true }, PACKED) { c => assert echo(c, 7) }?
+    }
+}
+
+test "sim: says why MessagePack isn't possible" {
+    provide { Sim } {
+        let text_only = "{\"connectionId\":\"a\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
+        assert refusal(World { negotiation: text_only }, PACKED)?.0 == .Some(.NoWebSockets)
+        let unknown = "The protocol 'messagepack' is not supported."
+        assert refusal(World { handshake: "{\"error\":\"$unknown\"}" }, PACKED)?.0 == .Some(.Rejected { reason: unknown })
+    }
+}
+
+test "sim: packed streams end, break, fall behind and are given up" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, PACKED) { c =>
+            read_streams(c)?
+            read_packed_stream(c)?
+            assert echo(c, 1)
+        }?
+        assert cancels(w) == 3
+    }
+}
+
+priv fn read_packed_stream(c: Client) fails { Error } {
+    let s = c.stream_packed("Endless", [.Uint(2)], 5)?
+    defer c.end(move s)
+    assert s.next_packed()? == .Some(.Uint(0)) && s.next_packed_within(HALF)? == .Some(.Uint(1))
+    assert (try s.next_packed_within(std.time.millis(10))) == .Err(.Conn(.Timeout))
+}
+
+test "sim: the server ends packed connections, and nonsense does" {
+    provide { Sim } {
+        let _ = with_client<Error>(World {}, PACKED) { c =>
+            assert (try c.invoke(RESTART, [], HALF)) == .Err(.Ended { reason: "restarting" })
+            assert c.next_within(HALF)? is .Some(.Back { .. }) && echo(c, 1)
+            assert (try c.invoke(JUNK, [], HALF)) == .Err(.Protocol(.Message))
+            assert c.next_within(HALF)? is .Some(.Back { .. }) && echo(c, 1)
+            assert (try c.invoke(EXPEL, [], HALF)) == .Err(.Ended { reason: "out" })
+            assert c.next() is .None && c.reconnects() == 2
+        }?
+    }
+}
+
+test "sim: answers packed calls" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, PACKED) { c =>
+            c.send(CALL, [])?
+            let got: Vec<Call> = []
+            for i in 0u64..3 {
+                if c.next_within(HALF)? is .Some(.Call(call)) {
+                    assert call.arguments == [num(i)] && call.packed() == [.Uint(i)] && call.wants_answer() == (i == 1)
+                    got.push(call.clone())
+                }
+            }
+            c.send(BYTES, [])?
+            assert c.next_within(HALF)? is .Some(.Call(call)) && call.packed() == [.Bin([0, 255])] && call.arguments == [.Str("AP8=")]
+            c.answer(got[1], num(9))?
+            c.answer_packed(got[1], .Bin([1]))?
+            c.refuse(got[1], "no")?
+            assert (try c.answer_packed(got[0], .Nil)) == .Err(.Invalid(.Unasked))
+            c.send("BadAsk", [])?
+            assert echo(c, 1)
+        }?
+        let answers: Vec<HubMessage> = []
+        for m in w.messages { if m is .Completion { .. } { answers.push(m.clone()) } }
+        assert answers == [
+            .Completion { id: "srv", result: .Packed(.Uint(9)), error: .None }
+            .Completion { id: "srv", result: .Packed(.Bin([1])), error: .None }
+            .Completion { id: "srv", result: .Packed(.Nil), error: .Some("no") }
+            .Completion { id: "st", result: .Packed(.Nil), error: .Some("clients can't stream") }
+        ]
+    }
+}

@@ -2,6 +2,8 @@
 namespace vircolac.signalr
 
 pub struct Options {
+    /// How messages are written. The server has to know MessagePack: `AddMessagePackProtocol()`.
+    pub protocol: Protocol = .Json
     /// Sent as `Authorization: Bearer`. `Client.login` changes it for later connections.
     pub token: Option<str> = .None
     /// Sent along with every request to the server of the URL, but not to one it sends us on to.
@@ -42,6 +44,8 @@ struct Feed {
     priv records: vircolac.FrameBuffer
     /// A message of the WebSocket is still going on.
     priv open: bool
+    /// How messages are divided. The handshake is always as with JSON.
+    protocol: Protocol
 }
 
 /// What one frame brought, apart from hub messages.
@@ -52,13 +56,14 @@ priv enum Turn {
     Closed
 }
 
-fn Feed.new() -> Feed { Feed { frames: vircolac.FrameBuffer.new(), records: vircolac.FrameBuffer.new(), open: false } }
+fn Feed.new() -> Feed { Feed { frames: vircolac.FrameBuffer.new(), records: vircolac.FrameBuffer.new(), open: false, protocol: .Json } }
 
 /// The next hub message that has arrived whole.
 ///
-/// This doesn't care how messages are spread over frames: only the end marks count.
+/// This doesn't care how messages are spread over frames: only their end marks or lengths count.
 fn Feed.record(mut f: Feed, max: u64) -> Option<Vec<u8>> fails { ProtocolError } {
-    f.records.next<Vec<u8>, ProtocolError>({ raw => decode_record(raw, max)? })?
+    let protocol = f.protocol
+    f.records.next<Vec<u8>, ProtocolError>({ raw => protocol.divide(raw, max)? })?
 }
 
 /// Handles the next whole frame. `.None` means that more bytes are needed.
@@ -173,7 +178,7 @@ priv fn negotiate(at: Address, token: Option<str>, headers: Vec<Header>, options
     }
     vircolac.Transport.close(move fd)
     match body {
-        .Ok(raw) => read_negotiation(raw)?,
+        .Ok(raw) => read_negotiation(raw, options.protocol.format())?,
         .Err(e) => fail e.clone(),
     }
 }
@@ -230,13 +235,14 @@ priv fn shake_hands(
     if head.status != 101 { fail .Refused { status: head.status } }
     if !head.upgrades(key) { fail .Protocol(.WebSocket) }
     let hello = std.bytes.Bytes.new()
-    vircolac.write_web_frame(mut hello, .Text, std.bytes.of_str(HANDSHAKE), random(4)?)
+    vircolac.write_web_frame(mut hello, options.protocol.frame(), std.bytes.of_str(options.protocol.handshake()), random(4)?)
     vircolac.write_all(fd, hello) catch { e => fail .Conn(e) }
     loop {
         let first = feed.record(options.max_message) catch { e => fail .Protocol(e) }
         if first is .Some(raw) {
             let refused = read_handshake(raw) catch { e => fail .Protocol(e) }
             if refused is .Some(reason) { fail .Rejected { reason: reason.clone() } }
+            feed.protocol = options.protocol
             return feed
         }
         let turn = feed.turn(options.max_message) catch { e => fail .Protocol(e) }

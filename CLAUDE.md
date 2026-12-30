@@ -74,6 +74,8 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - Microsoft's documentation is in the public repository `MicrosoftDocs/azure-docs`, under `articles/iot-hub`, when learn.microsoft.com is out of reach.
 - `Transport.read` can come back with nothing. That isn't a sign of life from the other side.
 - ASP.NET Core gives "Connection closed with an error." for every mistake of a client. To see what it does, send raw messages with Node's `WebSocket`.
+- .NET's MessagePack is silent about two mistakes: names in the wrong case are ignored, and a text for a `byte[]` gives the bytes of its letters. A date as text is refused.
+- `std.json.Value` holds its lists in a `buf`, not a `Vec`: build them with `std.buf.new()` and read them with `get`.
 - .NET 10 refuses a `CancellationToken` in hub methods that don't stream: the call just fails.
 - In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.

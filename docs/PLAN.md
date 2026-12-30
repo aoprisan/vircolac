@@ -41,6 +41,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 22. **IoT Hub over WebSocket.** `Options.web` connects to `wss://HUB/$iothub/websocket` on port 443, as Microsoft's Python and Node clients do. Checked by hand against the stand-in, with a strict WebSocket server in front of it that Microsoft's own client works with unchanged. Ours kept 29,100 messages through some 230 cut connections, with tokens of three seconds. `just iothub-selfcheck` now tries both ports. **Not checked: a real hub.**
 
+23. **MessagePack for SignalR.** `signalr/packed.blood` (pure) has the messages and translates values, on top of Blood's own `msgpack`; `protocol.blood` is the one place that knows both protocols. Checked against the examples of the specification, and with the self-check, which now runs once in each protocol against ASP.NET Core 10.0. Under load through some 300 cut connections and `kill -9` of the server no answer was wrong.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

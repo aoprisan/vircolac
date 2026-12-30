@@ -210,7 +210,7 @@ test "sim: answers calls, and only on the connection they came from" {
         assert w.pongs == 1
         let answers: Vec<HubMessage> = []
         for m in w.messages { if m is .Completion { .. } { answers.push(m.clone()) } }
-        assert answers == [.Completion { id: "srv", result: num(9), error: .None }, .Completion { id: "srv", result: .Null, error: .Some("no") }]
+        assert answers == [.Completion { id: "srv", result: .Json(num(9)), error: .None }, .Completion { id: "srv", result: .Json(.Null), error: .Some("no") }]
     }
 }
 
@@ -225,7 +225,7 @@ test "sim: calls beyond the inbox are dropped, but not left without an answer" {
         }?
         let answers: Vec<HubMessage> = []
         for m in w.messages { if m is .Completion { .. } { answers.push(m.clone()) } }
-        assert answers == [.Completion { id: "srv", result: .Null, error: .Some("the client is busy") }, .Completion { id: "st", result: .Null, error: .Some("clients can't stream") }]
+        assert answers == [.Completion { id: "srv", result: .Json(.Null), error: .Some("the client is busy") }, .Completion { id: "st", result: .Json(.Null), error: .Some("clients can't stream") }]
     }
 }
 

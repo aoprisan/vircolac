@@ -1,4 +1,5 @@
-/// Manual: signalr_selfcheck [URL [CA.pem]]. Checks the client against examples/signalr-server.
+/// Manual: signalr_selfcheck [URL [CA.pem]]. Checks the client against examples/signalr-server,
+/// in JSON and in MessagePack.
 namespace vircolac.examples.signalr_selfcheck
 
 const COUNT: u64 = 20_000
@@ -22,8 +23,8 @@ priv fn with_client<E>(url: str, options: vircolac.signalr.Options, use: vircola
 }
 
 /// Why the server doesn't let us in.
-priv fn why_not(url: str) -> Option<vircolac.signalr.Error> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
-    match move (try vircolac.signalr.Client.open(url, vircolac.signalr.Options {})) {
+priv fn why_not(url: str, protocol: vircolac.signalr.Protocol) -> Option<vircolac.signalr.Error> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    match move (try vircolac.signalr.Client.open(url, vircolac.signalr.Options { protocol })) {
         .Ok(c) => {
             vircolac.signalr.Client.release(move c)
             .None
@@ -70,9 +71,51 @@ priv fn asked(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { virc
     }
 }
 
-priv fn run(base: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.signalr.Error } {
+priv fn entry(key: str, value: msgpack.Value) -> msgpack.Entry { msgpack.Entry { key: .Str(key.clone()), value: value.clone() } }
+
+/// Values that only one of the protocols has as such, or that .NET is strict about.
+priv fn values(c: vircolac.signalr.Client, protocol: vircolac.signalr.Protocol) fails { vircolac.signalr.Error } {
+    let packed = protocol == .MessagePack
+    let bytes: Vec<u8> = []
+    for i in 0u64..20_000 { bytes.push((i % 251).to_u8()) }
+    let turned: Vec<u8> = []
+    for i in 0u64..20_000 { turned.push(bytes[19_999 - i]) }
+    let there = c.invoke_packed("Reversed", [.Bin(bytes)], limit())?
+    // In JSON they are text in base64.
+    assert there == (if packed { msgpack.Value.Bin(turned) } else { msgpack.Value.Str(std.enc.base64_str(turned, .Standard)) })
+    let day: msgpack.Value = .Timestamp(msgpack.Timestamp.from_secs(951_782_400))
+    let next = c.invoke_packed("NextDay", [day], limit())?
+    assert next == (if packed { msgpack.Value.Timestamp(msgpack.Timestamp.from_secs(951_868_800)) } else { msgpack.Value.Str("2000-03-01T00:00:00Z") })
+    assert c.invoke("FirstMoment", [], limit())? == s("0001-01-01T00:00:00Z")
+    assert c.invoke("Half", [n(3)], limit())?.as_f64() == .Some(1.5) && c.invoke("Half", [std.json.Value.from_f64(0.5)], limit())?.as_f64() == .Some(0.25)
+    assert c.invoke("Tenth", [], limit())?.encode() == "0.1"
+    assert c.invoke("Extremes", [], limit())?.encode() == "[-9223372036854775808,-1,0,9223372036854775807]"
+    assert c.invoke("Largest", [], limit())? == n(std.u64.MAX)
+    let names = c.invoke("Names", [], limit())?
+    assert (try names.get("1")) == .Ok(s("one")) && (try names.get("-2")) == .Ok(s("minus two"))
+    // MessagePack takes the names as they stand in C#, JSON makes the first letter small.
+    let place: msgpack.Value = .Map([entry("Name", .Str("here")), entry("X", .Int(-1)), entry("Marks", .Array([.F64(0.5), .Uint(2)]))])
+    let moved = c.invoke_packed("Move", [place], limit())?
+    assert moved.get_view(if packed { "X" } else { "x" }) is .Some(x) && x.as_u64() == .Some(0)
+    assert moved.get_view(if packed { "Name" } else { "name" }) is .Some(name) && name.as_str_view() is .Some(text) && text == "here"
+    if packed {
+        // What the README warns of.
+        let small = c.invoke_packed("Move", [.Map([entry("name", .Str("here"))])], limit())?
+        assert small.get_view("Name") is .Some(lost) && lost.is_nil()
+        assert c.invoke_packed("Reversed", [.Str("ab")], limit())? == .Bin([0x62, 0x61])
+        assert (try c.invoke("NextDay", [s("2000-02-29T00:00:00Z")], limit())) is .Err(.Failed { .. })
+    }
+    c.send("SendBytes", [n(100_000)])?
+    let zeros = std.enc.base64_str(std.Vec.filled(100_000, 0u8), .Standard)
+    let .Some(.Call(call)) = c.next_within(limit())? else { fail .Conn(.Closed) }
+    assert call.target == "Bytes"
+    assert call.arguments == [s(zeros), s("1970-01-01T00:00:00Z")]
+    if packed { assert call.packed() == [.Bin(std.Vec.filled(100_000, 0u8)), .Timestamp(msgpack.Timestamp.from_secs(0))] }
+}
+
+priv fn run(base: str, protocol: vircolac.signalr.Protocol) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.signalr.Error } {
     let hub = "$base/check"
-    with_client<vircolac.signalr.Error>(hub, vircolac.signalr.Options {}) { c =>
+    with_client<vircolac.signalr.Error>(hub, vircolac.signalr.Options { protocol }) { c =>
         assert !c.connection_id().is_empty() && c.invoke("Id", [], limit())? == s(c.connection_id())
         assert c.invoke("Add", [n(40), n(2)], limit())? == n(42)
         assert c.invoke("Nothing", [], limit())? == .Null
@@ -87,6 +130,9 @@ priv fn run(base: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rand
         assert (try c.invoke("NoSuchThing", [], limit())) is .Err(.Failed { .. })
         assert (try c.invoke("Slow", [], std.time.millis(50))) == .Err(.Conn(.Timeout))
         std.sys.Stdio.eprintln("calls, results and failures: ok")
+
+        values(c, protocol)?
+        std.sys.Stdio.eprintln("bytes, dates, numbers and records: ok")
 
         streams(c)?
         std.sys.Stdio.eprintln("streams, whole, broken, ended early and too slow: ok")
@@ -112,17 +158,17 @@ priv fn run(base: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rand
     }?
 
     let secret = "$base/secret"
-    assert why_not(secret) == .Some(.Refused { status: 401 })
-    assert why_not("$base/nowhere") == .Some(.Refused { status: 404 })
+    assert why_not(secret, protocol) == .Some(.Refused { status: 401 })
+    assert why_not("$base/nowhere", protocol) == .Some(.Refused { status: 404 })
     let extra: Vec<vircolac.signalr.Header> = [vircolac.signalr.Header { name: "X-Who", value: "me" }]
-    with_client<vircolac.signalr.Error>("$secret?room=a%20b", vircolac.signalr.Options { token: .Some("let-me-in"), headers: extra }) { c =>
+    with_client<vircolac.signalr.Error>("$secret?room=a%20b", vircolac.signalr.Options { protocol, token: .Some("let-me-in"), headers: extra }) { c =>
         assert c.invoke("Query", [s("room")], limit())? == s("a b")
         assert c.invoke("Header", [s("X-Who")], limit())? == s("me")
     }?
-    with_client<vircolac.signalr.Error>(secret, vircolac.signalr.Options { token: .Some("let-me-in"), skip_negotiation: true }) { c =>
+    with_client<vircolac.signalr.Error>(secret, vircolac.signalr.Options { protocol, token: .Some("let-me-in"), skip_negotiation: true }) { c =>
         assert c.invoke("Add", [n(1), n(2)], limit())? == n(3)
     }?
-    with_client<vircolac.signalr.Error>("$base/away", vircolac.signalr.Options {}) { c =>
+    with_client<vircolac.signalr.Error>("$base/away", vircolac.signalr.Options { protocol }) { c =>
         assert c.invoke("Query", [s("from")], limit())? == s("away")
     }?
     std.sys.Stdio.eprintln("tokens, headers and being sent on: ok")
@@ -140,7 +186,12 @@ pub fn main() -> u8 {
         let base: str = if args.is_empty() { "http://localhost:5000" } else { args[0].clone() }
         try {
             let roots = trust(args) catch { e => fail vircolac.signalr.Error.Conn(e) }
-            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots) } { run(base)? }
+            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(roots) } {
+                std.sys.Stdio.eprintln("-- in JSON")
+                run(base, .Json)?
+                std.sys.Stdio.eprintln("-- in MessagePack")
+                run(base, .MessagePack)?
+            }
             0
         } catch {
             e => {

@@ -113,12 +113,12 @@ priv fn message(text: str) -> HubMessage fails { ProtocolError } { read_message(
 
 test "reads the examples of the specification" {
     let args: Vec<std.json.Value> = [std.json.Value.from_u64(42), .Str("Test Message")]
-    assert message("{\"type\": 1, \"invocationId\": \"123\", \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .Some("123"), target: "Send", arguments: args.clone(), stream: false }
-    assert message("{\"type\": 1, \"headers\": {\"Foo\": \"Bar\"}, \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .None, target: "Send", arguments: args.clone(), stream: false }
-    assert message("{\"type\": 2, \"invocationId\": \"123\", \"item\": 42}")? == .Item { id: "123", item: std.json.Value.from_u64(42) }
-    assert message("{\"type\": 3, \"invocationId\": \"123\"}")? == .Completion { id: "123", result: .Null, error: .None }
-    assert message("{\"type\": 3, \"invocationId\": \"123\", \"result\": 42}")? == .Completion { id: "123", result: std.json.Value.from_u64(42), error: .None }
-    assert message("{\"type\": 3, \"invocationId\": \"123\", \"error\": \"It didn't work!\"}")? == .Completion { id: "123", result: .Null, error: .Some("It didn't work!") }
+    assert message("{\"type\": 1, \"invocationId\": \"123\", \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .Some("123"), target: "Send", arguments: args.clone(), packed: .None, stream: false }
+    assert message("{\"type\": 1, \"headers\": {\"Foo\": \"Bar\"}, \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .None, target: "Send", arguments: args.clone(), packed: .None, stream: false }
+    assert message("{\"type\": 2, \"invocationId\": \"123\", \"item\": 42}")? == .Item { id: "123", item: .Json(std.json.Value.from_u64(42)) }
+    assert message("{\"type\": 3, \"invocationId\": \"123\"}")? == .Completion { id: "123", result: .Json(.Null), error: .None }
+    assert message("{\"type\": 3, \"invocationId\": \"123\", \"result\": 42}")? == .Completion { id: "123", result: .Json(std.json.Value.from_u64(42)), error: .None }
+    assert message("{\"type\": 3, \"invocationId\": \"123\", \"error\": \"It didn't work!\"}")? == .Completion { id: "123", result: .Json(.Null), error: .Some("It didn't work!") }
     assert message("{\"type\": 5, \"invocationId\": \"123\"}")? == .Cancel { id: "123" }
     assert message("{\"type\": 6}")? == .Ping
     assert message("{\"type\": 7}")? == .Close { reason: "", again: false }
@@ -143,8 +143,8 @@ test "what we write can be read, whatever the text" {
         let arg = std.json.Value.Str("${odd[t.uint_span(0, 8)]}x${odd[t.uint_span(0, 8)]}")
         let stream = t.draw<bool>()
         let out = std.bytes.Bytes.new()
-        write_call(mut out, .Some("7"), target, write_arguments([arg.clone(), .Null, arg.clone()]), stream)
-        write_result(mut out, target, arg)
+        write_call(mut out, .Some("7"), target, json_list([arg.clone(), .Null, arg.clone()]), stream)
+        write_result(mut out, target, bytes(arg.encode()))
         write_failure(mut out, target, target)
         write_cancel(mut out, target)
         let feed = Feed.new()
@@ -152,9 +152,9 @@ test "what we write can be read, whatever the text" {
         let got: Vec<HubMessage> = []
         while (try feed.record(1000)) is .Ok(.Some(raw)) { got.push((try read_message(raw)).ok() ?? { return false }) }
         got == [
-            .Call { id: .Some("7"), target: target.clone(), arguments: [arg.clone(), .Null, arg.clone()], stream }
-            .Completion { id: target.clone(), result: arg.clone(), error: .None }
-            .Completion { id: target.clone(), result: .Null, error: .Some(target.clone()) }
+            .Call { id: .Some("7"), target: target.clone(), arguments: [arg.clone(), .Null, arg.clone()], packed: .None, stream }
+            .Completion { id: target.clone(), result: .Json(arg.clone()), error: .None }
+            .Completion { id: target.clone(), result: .Json(.Null), error: .Some(target.clone()) }
             .Cancel { id: target.clone() }
         ]
     }
@@ -167,7 +167,7 @@ test "nothing from outside makes the decoders trap" {
         for _i in 0..t.uint_span(0, 40) { raw.push(if t.draw<bool>() { t.draw<u8>() } else { common[t.uint_span(0, common.len() - 1)] }) }
         let _ = try read_message(raw)
         let _ = try read_handshake(raw)
-        let _ = try read_negotiation(raw)
+        let _ = try read_negotiation(raw, "Text")
         let _ = try whole_body(head("transfer-encoding", "chunked"), raw, t.draw<bool>())
         true
     }
@@ -175,13 +175,15 @@ test "nothing from outside makes the decoders trap" {
 
 test "reads the server's answers to the negotiation" {
     let ways = "\"availableTransports\":[{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\"]},{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]"
-    assert read_negotiation(bytes("{\"negotiateVersion\":1,\"connectionId\":\"me\",\"connectionToken\":\"tok\",$ways}"))? == .Here { id: "me", token: "tok" }
-    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"))? == .Here { id: "me", token: "me" }
-    assert read_negotiation(bytes("{\"url\":\"https://x/y\",\"accessToken\":\"t\"}"))? == .Elsewhere { url: "https://x/y", token: .Some("t") }
-    assert read_negotiation(bytes("{\"url\":\"https://x/y\"}"))? == .Elsewhere { url: "https://x/y", token: .None }
-    assert (try read_negotiation(bytes("{\"error\":\"go away\"}"))) == .Err(.Rejected { reason: "go away" })
-    assert (try read_negotiation(bytes("{\"connectionId\":\"me\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Binary\"]}]}"))) == .Err(.NoWebSockets)
-    for bad in ["", "[]", "{}", "{\"connectionId\":1}", "{\"connectionId\":\"a\"}", "<html>"] { assert (try read_negotiation(bytes(bad))) == .Err(.Protocol(.Negotiation)) }
+    assert read_negotiation(bytes("{\"negotiateVersion\":1,\"connectionId\":\"me\",\"connectionToken\":\"tok\",$ways}"), "Text")? == .Here { id: "me", token: "tok" }
+    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Text")? == .Here { id: "me", token: "me" }
+    assert read_negotiation(bytes("{\"url\":\"https://x/y\",\"accessToken\":\"t\"}"), "Text")? == .Elsewhere { url: "https://x/y", token: .Some("t") }
+    assert read_negotiation(bytes("{\"url\":\"https://x/y\"}"), "Text")? == .Elsewhere { url: "https://x/y", token: .None }
+    assert (try read_negotiation(bytes("{\"error\":\"go away\"}"), "Text")) == .Err(.Rejected { reason: "go away" })
+    assert (try read_negotiation(bytes("{\"connectionId\":\"me\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Binary\"]}]}"), "Text")) == .Err(.NoWebSockets)
+    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Binary")? is .Here { .. }
+    assert (try read_negotiation(bytes("{\"connectionId\":\"me\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"), "Binary")) == .Err(.NoWebSockets)
+    for bad in ["", "[]", "{}", "{\"connectionId\":1}", "{\"connectionId\":\"a\"}", "<html>"] { assert (try read_negotiation(bytes(bad), "Text")) == .Err(.Protocol(.Negotiation)) }
     assert read_handshake(b"{}")? is .None
     assert read_handshake(b"{\"error\":\"no\"}")? == .Some("no")
     assert (try read_handshake(b"{\"type\":6}")) is .Err(.Message)
