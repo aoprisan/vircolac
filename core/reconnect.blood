@@ -3,11 +3,13 @@ namespace vircolac
 /// When to try again after losing a server.
 @derive(Copy)
 pub struct Reconnect {
-    /// The first delay is random, from none up to this. The bound doubles with every failure.
+    /// The first delay is random, from none up to this. The bound doubles with every failure, and
+    /// with every connection that breaks within a second.
     pub first: std.time.Duration = std.time.Duration { ns: 100_000_000 }
     /// Delays never grow beyond this.
     pub most: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
-    /// Attempts in a row before giving up. `0` never reconnects.
+    /// Attempts in a row before giving up. A connection that was of use starts the count anew.
+    /// `0` never reconnects.
     pub attempts: u64 = 60
 }
 
@@ -16,22 +18,23 @@ pub struct Reconnect {
 pub struct Backoff {
     priv driver: schedule.Driver
     priv rng: std.rand.Rng
+    priv attempts: u64
+    priv left: u64
 }
 
 pub fn Backoff.new(policy: Reconnect, seed: u64) -> Backoff {
     let first = std.num.max(policy.first.ns, 0).to_u64()
     let most = std.num.max(policy.most.ns, 0).to_u64()
-    let plan = (try grow(first, most, policy.attempts)).ok() ?? schedule.never()
-    Backoff { driver: plan.start_at(0), rng: std.rand.seeded(seed) }
+    let plan = (try grow(first, most)).ok() ?? schedule.never()
+    Backoff { driver: plan.start_at(0), rng: std.rand.seeded(seed), attempts: policy.attempts, left: policy.attempts }
 }
 
-priv fn grow(first: u64, most: u64, attempts: u64) -> schedule.Schedule fails { schedule.Error } {
-    if attempts == 0 { return schedule.never() }
-    schedule.exponential(first).capped(most)?.jittered(.Full)?.with_recurs(attempts)?
-}
+priv fn grow(first: u64, most: u64) -> schedule.Schedule fails { schedule.Error } { schedule.exponential(first).capped(most)?.jittered(.Full)? }
 
 /// How long to wait before the next attempt, or `.None` once they are used up.
 pub fn Backoff.next(mut b: Backoff) -> Option<std.time.Duration> {
+    if b.left == 0 { return .None }
+    b.left -= 1
     match b.driver.step(0, b.rng.next(), .None) {
         .Continue { delay_ns, .. } => .Some(std.time.Duration { ns: std.num.min(delay_ns, std.i64.MAX.to_u64()).to_i64() }),
         .Done => .None,
@@ -40,7 +43,28 @@ pub fn Backoff.next(mut b: Backoff) -> Option<std.time.Duration> {
 
 /// Starts over. Call it once a connection has proved useful, not as soon as it opens: a server
 /// that accepts and then hangs up would otherwise be tried for ever.
-pub fn Backoff.reset(mut b: Backoff) { b.driver.reset_at(0) }
+pub fn Backoff.reset(mut b: Backoff) {
+    b.left = b.attempts
+    b.driver.reset_at(0)
+}
+
+/// A useful connection is over, so the attempts are counted anew. The delays only start over if it
+/// also lasted: a server that throws us out every time would otherwise see us come back many times a
+/// second, for ever.
+pub fn Backoff.ended(mut b: Backoff, lasted: bool) {
+    b.left = b.attempts
+    if lasted { b.driver.reset_at(0) }
+}
+
+/// How long a connection has to stay up to count as one that lasted.
+const LASTING: u64 = 1_000_000_000
+
+/// Waits for the first reason to end a connection, or `.None` if the calling task is cancelled. Also
+/// returns whether the connection lasted, for `Backoff.ended`.
+pub fn wait_for_end<E: std.Portable>(over: std.sync.Channel<E>) -> (Option<E>, bool) {
+    let first = over.recv_timeout(LASTING)
+    if first is .Err(.Timeout) { ((try over.recv()).ok(), true) } else { (std.Result.ok(move first), false) }
+}
 
 /// The servers to take turns with: those the user named, and those a server told us about.
 pub struct Servers {

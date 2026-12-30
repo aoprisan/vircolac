@@ -17,6 +17,8 @@ priv struct Shop {
     drip: bool = false
     /// Answers a poll with nothing after this many milliseconds.
     patience: u64 = 300
+    /// How many polls have come.
+    polls: u64 = 0
     /// Reads the next message, and hangs up instead of answering.
     drops: bool = false
     /// Answers messages with this status.
@@ -190,14 +192,19 @@ priv fn serve_requests(fd: std.os.Fd, shop: std.sync.Mutex<Shop>) needs { std.sy
             send_events(fd, shop, s)?
             return
         } else {
-            let was = shop.with { mut s => std.mem.replace(mut s.polled, true) }
+            let was = shop.with { mut s =>
+                s.polls += 1
+                std.mem.replace(mut s.polled, true)
+            }
             let left = s.patience
+            let mine = s.number
             let got: Vec<u8> = []
             let over = false
             while was && got.is_empty() && !over && left > 0 {
                 shop.with { mut s =>
-                    got = std.mem.replace(mut s.out, [])
-                    over = s.over && got.is_empty()
+                    // What is there for a newer connection isn't for this one.
+                    if s.number == mine { got = std.mem.replace(mut s.out, []) }
+                    over = (s.over || s.number != mine) && got.is_empty()
                 }
                 if got.is_empty() && !over { std.tasks.sleep(std.time.millis(1))? }
                 left -= 1
@@ -442,6 +449,13 @@ test "sim: polls that bring nothing are repeated, and pings go on" {
     }
 }
 
+test "sim: doesn't poll without a pause when the server answers at once" {
+    provide { Sim } {
+        let s = with_plain<Error>(Shop { patience: 1 }, plainly(.LongPolling)) { _c => std.tasks.sleep(HALF) ?? () }?
+        assert s.polls >= 5 && s.polls <= 10
+    }
+}
+
 test "sim: notices a server that takes pings but doesn't answer them" {
     provide { Sim } {
         for way in PLAIN {
@@ -482,7 +496,8 @@ test "sim: notices that nothing comes any more, though pings are answered" {
         for way in PLAIN {
             let options = Options { ways: [way], reconnect: vircolac.Reconnect { attempts: 0 }, keep_alive: vircolac.KeepAlive { every: std.time.millis(20), misses: 2 } }
             let _ = with_plain<Error>(Shop { patience: 10_000 }, options) { c =>
-                std.tasks.sleep(std.time.millis(100)) ?? ()
+                // Between two pings, or the next one comes before the answer.
+                std.tasks.sleep(std.time.millis(110)) ?? ()
                 assert c.stopped() is .None
                 // Almost there, but then something comes.
                 c.state.with { mut s => s.quiet = quiet_limit(way) - 1 }

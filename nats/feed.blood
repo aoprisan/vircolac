@@ -26,6 +26,8 @@ struct Feed {
     /// How many messages are missing until `Ready`.
     left: u64
     ready: bool
+    /// How long to wait before the next new consumer.
+    rest: u64
 }
 
 enum Fed {
@@ -43,12 +45,12 @@ priv fn new_feed(js: JetStream, c: Client, stream: str, subject: str, from: From
     let flow = new_flow(js, c, stream, name, FlowOptions { ahead, heartbeat })?
     // At once, or what is replaced before the first `next` would never come.
     refill(flow, c) ?? ()
-    Feed { js: js.clone(), stream: stream.clone(), subject: subject.clone(), from, headers_only, flow, place: 0, last, era, stale: false, quiet: 0, left: if from is .Now { 0 } else { left }, ready: false }
+    Feed { js: js.clone(), stream: stream.clone(), subject: subject.clone(), from, headers_only, flow, place: 0, last, era, stale: false, quiet: 0, left: if from is .Now { 0 } else { left }, ready: false, rest: LITTLE }
 }
 
 priv fn end_feed(c: Client, move f: Feed) {
     drop_consumer(f.js, c, f.stream, f.flow.consumer)
-    let Feed { flow, js: _, stream: _, subject: _, from: _, headers_only: _, place: _, last: _, era: _, stale: _, quiet: _, left: _, ready: _ } = move f
+    let Feed { flow, js: _, stream: _, subject: _, from: _, headers_only: _, place: _, last: _, era: _, stale: _, quiet: _, left: _, ready: _, rest: _ } = move f
     let Flow { sub, pull, js: _, stream: _, consumer: _, heartbeat: _, inbox: _ } = move flow
     c.unsubscribe(move sub)
     let _ = std.sync.Mutex.into_inner(move pull)
@@ -127,7 +129,7 @@ fn Feed.wait(mut w: Feed, c: Client, limit: Option<u64>) -> Option<Fed> needs { 
                 // Anything else may pass: the server is just starting, or it has no leader.
                 if e is .Api { code, .. } && code != 503 && code != 500 { fail e.clone() }
                 if (try std.tasks.sleep(REST)) is .Err(_) { return .None }
-                waited += REST.ns.to_u64()
+                waited += REST.ns.to_u64() + time_lost(w.js, e)
                 if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
                 continue
             }
@@ -147,7 +149,12 @@ fn Feed.wait(mut w: Feed, c: Client, limit: Option<u64>) -> Option<Fed> needs { 
             w.quiet = 0
             let found = if m.status is .Some(status) { w.heed(m, status.to_u64())? } else { w.accept(m)? }
             if found is .Some(d) { return .Some(.Message(d.clone())) }
-            if w.stale && (try std.tasks.sleep(LITTLE)) is .Err(_) { return .None }
+            if w.stale {
+                if (try std.tasks.sleep(std.time.Duration { ns: w.rest.to_i64() })) is .Err(_) { return .None }
+                waited += w.rest
+                w.rest = std.num.min(w.rest * 2, REST.ns.to_u64() * 4)
+            }
+            if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
             continue
         }
         waited += step
@@ -158,8 +165,9 @@ fn Feed.wait(mut w: Feed, c: Client, limit: Option<u64>) -> Option<Fed> needs { 
     }
 }
 
-/// Before making a new consumer, so that a server in trouble isn't flooded.
-const LITTLE: std.time.Duration = std.time.Duration { ns: 20_000_000 }
+/// Before making a new consumer, so that a server in trouble isn't flooded. It doubles as long as
+/// new ones bring nothing.
+const LITTLE: u64 = 20_000_000
 
 /// Takes a message.
 fn Feed.accept(mut w: Feed, m: Message) -> Option<Delivery> fails { Error } {
@@ -171,6 +179,7 @@ fn Feed.accept(mut w: Feed, m: Message) -> Option<Delivery> fails { Error } {
         w.stale = true
         return .None
     }
+    w.rest = LITTLE
     w.place = d.place
     w.last = d.sequence
     w.left = std.num.min(if w.left > 0 { w.left - 1 } else { 0 }, d.pending)

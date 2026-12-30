@@ -222,6 +222,9 @@ priv fn publish_loop(
     let open: u64 = 0
     let era = c.reconnects()
     let quiet: u64 = 0
+    // Refused ones go out again soon at first, then at a steady pace.
+    let since: u64 = 0
+    let rest = LOOK
     let patience = std.num.max(std.num.max(limit.ns, 0).to_u64() / 8, LOOK * 4)
     while left > 0 {
         while next < messages.len() && open < WINDOW {
@@ -241,6 +244,7 @@ priv fn publish_loop(
             .Err(.Timeout) => {
                 if c.stopped() is .Some(e) { fail e.clone() }
                 quiet += LOOK
+                since += LOOK
                 // What was on its way is lost with a connection. In a cluster it can also get lost
                 // without a break, when another server dies. So ask again, but less and less often.
                 let now = c.reconnects()
@@ -250,10 +254,15 @@ priv fn publish_loop(
                     quiet = 0
                     patience *= 2
                 }
+                let due = since >= rest
                 let again = work.with { mut w =>
                     let list: Vec<u64> = []
-                    for i in 0..next { if w.fates[i] is .None && (all || w.nobody.contains(i) || w.again.contains(i)) { list.push(i) } }
+                    for i in 0..next { if w.fates[i] is .None && (all || due && (w.nobody.contains(i) || w.again.contains(i))) { list.push(i) } }
                     list
+                }
+                if !again.is_empty() {
+                    since = 0
+                    rest = std.num.min(rest * 2, REST.ns.to_u64())
                 }
                 for i in again { let _ = submit(c, messages[i], first, i, inbox, work)? }
             }

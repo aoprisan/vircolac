@@ -39,6 +39,8 @@ struct FakeBucket {
     forgetful: bool = false
     /// Not a word to pulls.
     deaf: bool = false
+    /// Ends every pull because the server moves.
+    moves: bool = false
     gone: bool = false
     /// Answers this many calls about consumers with an error that passes.
     busy: u64 = 0
@@ -192,6 +194,7 @@ fn FakeBucket.take(mut b: FakeBucket, subject: str, to: str, headers: Headers, p
         return ([text_answer(to, "{\"stream_name\":\"${b.stream}\",\"name\":\"$name\",\"config\":{\"deliver_policy\":\"all\",\"ack_policy\":\"none\"},\"num_pending\":$pending}")], false)
     }
     if subject.starts_with("$$JS.API.CONSUMER.MSG.NEXT.") && !b.deaf {
+        if b.moves { return ([notice(to, 409, "Leadership Change", .None)], false) }
         for i in 0..b.watchers.len() {
             if b.watchers[i].name == name {
                 b.watchers[i].pulls.push(FakePull { reply: to.clone(), left: num(v, "batch"), time: num(v, "expires") / 1_000_000, beat: num(v, "idle_heartbeat") / 1_000_000, quiet: 0 })

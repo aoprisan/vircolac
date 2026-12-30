@@ -92,6 +92,8 @@ struct Feed {
     priv inside: bool
     /// How messages are divided. The handshake is always as with JSON.
     protocol: Protocol
+    /// How many polls have gone out since one brought something.
+    idle: u64
 }
 
 /// What one frame brought, apart from hub messages.
@@ -102,7 +104,7 @@ priv enum Turn {
     Closed
 }
 
-fn Feed.new() -> Feed { Feed { frames: vircolac.FrameBuffer.new(), records: vircolac.FrameBuffer.new(), open: false, body: Body { at: .Over, left: 0 }, lines: vircolac.FrameBuffer.new(), inside: false, protocol: .Json } }
+fn Feed.new() -> Feed { Feed { frames: vircolac.FrameBuffer.new(), records: vircolac.FrameBuffer.new(), open: false, body: Body { at: .Over, left: 0 }, lines: vircolac.FrameBuffer.new(), inside: false, protocol: .Json, idle: 0 } }
 
 /// The next hub message that has arrived whole.
 ///
@@ -135,7 +137,9 @@ fn Feed.pour(mut f: Feed, way: Way, max: u64) fails { ProtocolError } {
         f.body.take(mut f.frames, mut f.lines)?
         f.inside = take_events(mut f.lines, mut f.records, f.inside, max)?
     } else {
+        let before = f.records.pending()
         f.body.take(mut f.frames, mut f.records)?
+        if f.records.pending() > before { f.idle = 0 }
     }
 }
 

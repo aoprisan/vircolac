@@ -76,21 +76,31 @@ priv fn wait(f: Flow, c: Client, limit: Option<u64>) -> Option<Delivery> needs {
         let got = try f.sub.next_within(std.time.Duration { ns: step.to_i64() })
         if got is .Ok(.None) { return .None }
         if got is .Ok(.Some(m)) {
-            let found = take(f, c, m)?
-            if found is .Some(d) { return .Some(d.clone()) }
+            match take(f, c, m)? {
+                .Message(d) => return .Some(d.clone()),
+                .Lost(time) => { waited += time }
+            }
+            if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
             continue
         }
         waited += step
-        if f.pull.with({ mut p => p.silence(heard, quiet + step, f.heartbeat * 2) }) { still_there(f.js, c, f.stream, f.consumer)? }
+        if f.pull.with({ mut p => p.silence(heard, quiet + step, f.heartbeat * 2) }) { waited += still_there(f.js, c, f.stream, f.consumer)? }
         if limit is .Some(l) && waited >= l { fail .Conn(.Timeout) }
     }
 }
 
+/// What came of something that arrived.
+priv enum Taken {
+    Message(Delivery)
+    /// Only a notice, which took about this many nanoseconds to deal with.
+    Lost(u64)
+}
+
 /// Sorts messages from notices.
-priv fn take(f: Flow, c: Client, m: Message) -> Option<Delivery> needs { std.tasks.Tasks } fails { Error } {
+priv fn take(f: Flow, c: Client, m: Message) -> Taken needs { std.tasks.Tasks } fails { Error } {
     let .Some(status) = m.status else {
         f.pull.with { mut p => p.message() }
-        return .Some(read_delivery(m)?)
+        return .Message(read_delivery(m)?)
     }
     let meaning = f.pull.with { mut p =>
         let n = p.notice(pull_number(f, m), status.to_u64(), m.reason, unsent(m))
@@ -98,14 +108,14 @@ priv fn take(f: Flow, c: Client, m: Message) -> Option<Delivery> needs { std.tas
         n
     }
     match meaning {
-        .Fine => return .None,
+        .Fine => return .Lost(0),
         .Hopeless => fail .Api { code: status.to_u64(), err_code: 0, reason: m.reason.clone() },
         _ => {}
     }
     defer f.pull.with { mut p => p.resting = false }
-    if meaning is .Nobody { still_there(f.js, c, f.stream, f.consumer)? }
+    let time = if meaning is .Nobody { still_there(f.js, c, f.stream, f.consumer)? } else { 0 }
     std.tasks.sleep(REST) ?? ()
-    .None
+    .Lost(time + REST.ns.to_u64())
 }
 
 /// Which pull a notice is about.
@@ -121,10 +131,15 @@ priv fn unsent(m: Message) -> Option<u64> {
 }
 
 /// Fails if the server says that the consumer or the stream is gone. It may also just not be ready,
-/// and it doesn't answer pulls for a consumer that it doesn't know.
-priv fn still_there(js: JetStream, c: Client, stream: str, consumer: str) needs { std.tasks.Tasks } fails { Error } {
-    if (try js.consumer(c, stream, consumer)) is .Err(e) && e is .Api { code: 404, .. } { fail e.clone() }
+/// and it doesn't answer pulls for a consumer that it doesn't know. Returns how long this took in vain.
+priv fn still_there(js: JetStream, c: Client, stream: str, consumer: str) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let .Err(e) = (try js.consumer(c, stream, consumer)) else { return 0 }
+    if e is .Api { code: 404, .. } { fail e }
+    time_lost(js, e)
 }
+
+/// Roughly how long a call took that failed like this.
+priv fn time_lost(js: JetStream, e: Error) -> u64 { if e is .Conn(.Timeout) { std.num.max(js.limit.ns, 0).to_u64() } else { 0 } }
 
 /// Ends a flow. Messages that nobody has read go back to the server, so that others get them soon.
 pub fn Client.end_flow(c: Client, move f: Flow) {
@@ -166,7 +181,7 @@ pub fn JetStream.fetch(js: JetStream, c: Client, stream: str, consumer: str, cou
                 if status == 100 { continue }
                 if status == 404 || status == 408 || !all.is_empty() { break }
                 if status == 503 {
-                    still_there(js, c, stream, consumer)?
+                    let _ = still_there(js, c, stream, consumer)?
                     fail .NoResponders
                 }
                 fail .Api { code: status.to_u64(), err_code: 0, reason: m.reason.clone() }
@@ -180,7 +195,7 @@ pub fn JetStream.fetch(js: JetStream, c: Client, stream: str, consumer: str, cou
                 let broken = c.reconnects() != era
                 if !broken && quiet < most { continue }
                 if !all.is_empty() { break }
-                still_there(js, c, stream, consumer)?
+                let _ = still_there(js, c, stream, consumer)?
                 fail .Conn(if broken { .Closed } else { .Timeout })
             }
         }

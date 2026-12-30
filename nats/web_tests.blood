@@ -96,7 +96,8 @@ priv fn over_the_web() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rand
         c.publish("a", b"one")?
         std.test.assert_eq_str("before", text_of(s.next_within(HALF)?), "one")
         c.publish(QUIT, b"")?
-        blink()
+        // Until the client has noticed.
+        std.tasks.sleep(std.time.millis(20)) ?? ()
         c.publish("a", b"two")?
         std.test.assert_eq_str("after", text_of(s.next_within(HALF)?), "two")
         assert c.reconnects() == 1

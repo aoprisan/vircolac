@@ -184,6 +184,35 @@ test "sim: a client that was pushed out doesn't push back" {
     }
 }
 
+/// How often a client connects within half a second to a broker that says this and hangs up.
+priv fn visits(greeting: Vec<u8>) -> (u64, bool) needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error, std.sys.IoError } {
+    let scripts: Vec<Script> = Vec.filled(40, Script { greeting: greeting.clone() })
+    let o = Options { reconnect: vircolac.Reconnect { first: std.time.millis(2), most: std.time.millis(200), attempts: 3 } }
+    let gave_up = false
+    let log = with_client<Error>(scripts, o) { c =>
+        std.tasks.sleep(HALF) ?? ()
+        gave_up = c.stopped() is .Some(_)
+    }?
+    let n: u64 = 0
+    for p in log { if p is .Connect { .. } { n += 1 } }
+    (n, gave_up)
+}
+
+test "sim: comes back less and less often if the broker always throws us out" {
+    provide { Sim } {
+        // "Server shutting down" each time, and nothing else.
+        let (n, gave_up) = visits([0xE0, 0x01, 0x8B])?
+        assert n == 4 && gave_up
+    }
+}
+
+test "sim: a broker that is of use for a moment is worth more attempts, but not without pauses" {
+    provide { Sim } {
+        let (n, gave_up) = visits([0x30, 0x05, 0x00, 0x01, 0x61, 0x00, 0x78, 0xE0, 0x01, 0x8B])?
+        assert n > 4 && n < 20 && !gave_up
+    }
+}
+
 test "sim: gives up when no broker is left" {
     provide { Sim } {
         let o = Options { reconnect: vircolac.Reconnect { attempts: 0 } }

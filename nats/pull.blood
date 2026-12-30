@@ -87,7 +87,8 @@ fn Pull.notice(mut p: Pull, number: u64, status: u64, reason: str, left: Option<
     if number < p.floor { return .Fine }
     if left is .Some(n) {
         p.coming = if n < p.coming { p.coming - n } else { 0 }
-        return .Fine
+        // This pull ran its course. After anything else, asking again at once would get the same answer.
+        return if status == 408 || reason.starts_with("Batch Completed") { .Fine } else { .Rest }
     }
     p.forget()
     if status == 503 { .Nobody } else { .Rest }

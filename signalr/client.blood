@@ -229,13 +229,13 @@ pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sy
         match move next {
             .Some(conn) => {
                 let ticket: Option<Ticket> = if conn.resumes { .Some(conn.ticket.clone()) } else { .None }
-                let why = if conn.way == .WebSockets { session(c, move conn) } else { plain_session(c, move conn) }
+                let (why, lasted) = if conn.way == .WebSockets { session(c, move conn) } else { plain_session(c, move conn) }
                 let useful = c.state.with { mut s => std.mem.replace(mut s.proved, false) }
                 if useful {
-                    delays.reset()
-                    again.reset()
+                    delays.ended(lasted)
+                    again.ended(lasted)
                 }
-                next = after_break(c, ticket, why, useful, mut again, mut delays)
+                next = after_break(c, ticket, why, useful && lasted, mut again, mut delays)
             }
             .None => break,
         }
@@ -623,33 +623,33 @@ pub fn Client.refuse(c: Client, call: Call, reason: str) fails { Error } {
 // The tasks.
 
 /// Uses one connection until it ends, and says why it did.
-priv fn session(c: Client, move conn: Connection) -> Error needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+priv fn session(c: Client, move conn: Connection) -> (Error, bool) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
     let Connection { fd, feed, resumes, .. } = move conn
     let ahead = std.sync.Mutex.new(feed)
     // Room for all, so that none of them ever waits to report.
     let over: std.sync.Channel<Error> = std.sync.Channel.new(3)
-    let why = scope {
+    let end = scope {
         let reader = fork { read_loop(c, fd, ahead, over) }
         let writer = fork { write_loop(c, fd, over) }
         let pulse = fork { ping_loop(c, over) }
         let clerk = fork { if resumes { confirm_loop(c) } }
-        let first: Error = (try over.recv()).ok() ?? .Conn(.Cancelled)
+        let (first, lasted) = vircolac.wait_for_end<Error>(over)
         std.tasks.Task.cancel(move reader)
         std.tasks.Task.cancel(move writer)
         std.tasks.Task.cancel(move pulse)
         std.tasks.Task.cancel(move clerk)
-        first
+        (first ?? .Conn(.Cancelled), lasted)
     }
     let _ = std.sync.Mutex.into_inner(move ahead)
     std.sync.Channel.release(move over)
     vircolac.Transport.close(move fd)
-    why
+    end
 }
 
 /// The next connection, which is the same one if possible.
-priv fn after_break(c: Client, ticket: Option<Ticket>, why: Error, useful: bool, mut again: vircolac.Backoff, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+priv fn after_break(c: Client, ticket: Option<Ticket>, why: Error, at_once: bool, mut again: vircolac.Backoff, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
     if ticket is .Some(t) && pause(c, why) {
-        match move resume(c, t, why, useful, mut again) {
+        match move resume(c, t, why, at_once, mut again) {
             .Some(conn) => return .Some(move conn),
             .None => {}
         }
@@ -693,12 +693,12 @@ priv fn pause(c: Client, why: Error) -> bool {
 }
 
 /// Goes on with a connection that broke, or gives it up: `.None`.
-priv fn resume(c: Client, t: Ticket, why: Error, useful: bool, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+priv fn resume(c: Client, t: Ticket, why: Error, at_once: bool, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
     let limit = c.options.resume ?? std.time.Duration { ns: 0 }
     scope {
         // On time, even if an attempt takes longer.
         let timer = fork { if (try std.tasks.sleep(limit)) is .Ok(_) { expire(c, why) } }
-        let back = try_to_resume(c, t, useful, mut delays)
+        let back = try_to_resume(c, t, at_once, mut delays)
         std.tasks.Task.cancel(move timer)
         back
     }
@@ -706,9 +706,9 @@ priv fn resume(c: Client, t: Ticket, why: Error, useful: bool, mut delays: virco
 
 priv fn expire(c: Client, why: Error) { c.state.with { mut s => if s.broken is .Some(_) { clear(c, mut s, why) } } }
 
-priv fn try_to_resume(c: Client, t: Ticket, useful: bool, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
-    // At once, unless the last connection broke before it was good for anything.
-    let now = useful
+priv fn try_to_resume(c: Client, t: Ticket, at_once: bool, mut delays: vircolac.Backoff) -> Option<Connection> needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    // Without a pause, unless the last connection broke soon or before it was good for anything.
+    let now = at_once
     loop {
         if !now {
             let wait = delays.next()?
@@ -990,6 +990,8 @@ const QUIET_POLL: u64 = 150_000_000_000
 /// How long to keep a connection for sending that isn't in use. Servers close them at some point,
 /// and a request that meets this may be lost.
 const IDLE: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+/// Before the next poll, when the last ones brought nothing.
+const REST: std.time.Duration = std.time.Duration { ns: 100_000_000 }
 /// Proxies often refuse more than 1 MiB.
 const MOST_POST: u64 = 262_144
 
@@ -999,26 +1001,26 @@ priv fn quiet_limit(w: Way) -> u64 {
 }
 
 /// Like `session`, with a connection for each direction.
-priv fn plain_session(c: Client, move conn: Connection) -> Error needs { vircolac.Transport, std.tasks.Tasks } {
+priv fn plain_session(c: Client, move conn: Connection) -> (Error, bool) needs { vircolac.Transport, std.tasks.Tasks } {
     let Connection { fd, feed, ticket, way, .. } = move conn
     let ahead = std.sync.Mutex.new(feed)
     // The reader takes it out, because it may need another one.
     let line: std.sync.Mutex<Option<std.os.Fd>> = std.sync.Mutex.new(.Some(move fd))
     let over: std.sync.Channel<Error> = std.sync.Channel.new(3)
-    let why = scope {
+    let end = scope {
         let reader = fork { answers_loop(c, ticket, way, line, ahead, over) }
         let writer = fork { post_loop(c, ticket, over) }
         let pulse = fork { ping_loop(c, over) }
-        let first: Error = (try over.recv()).ok() ?? .Conn(.Cancelled)
+        let (first, lasted) = vircolac.wait_for_end<Error>(over)
         std.tasks.Task.cancel(move reader)
         std.tasks.Task.cancel(move writer)
         std.tasks.Task.cancel(move pulse)
-        first
+        (first ?? .Conn(.Cancelled), lasted)
     }
     let _ = std.sync.Mutex.into_inner(move ahead)
     if move std.sync.Mutex.into_inner(move line) is .Some(left) { vircolac.Transport.close(move left) }
     std.sync.Channel.release(move over)
-    why
+    end
 }
 
 /// Reads events, or polls.
@@ -1057,6 +1059,10 @@ priv fn take_answers(c: Client, fd: std.os.Fd, t: Ticket, way: Way, mut feed: Fe
         if feed.body.at == .Over {
             if way == .ServerSentEvents { fail .Conn(.Closed) }
             if !stays { return }
+            // A server may answer the first poll at once with nothing. If it goes on like that, asking
+            // without a pause would keep both of us busy.
+            if feed.idle >= 2 { std.tasks.sleep(REST) catch { _ => fail .Conn(.Cancelled) } }
+            feed.idle += 1
             vircolac.write_all(fd, t.poll(t.shown(token_of(c)), false)) catch { e => fail .Conn(e) }
             let head = read_answer_head(fd, mut feed.frames)?
             heard(c)

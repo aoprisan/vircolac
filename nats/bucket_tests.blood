@@ -274,6 +274,25 @@ test "sim: a watch notices silence, however short the limit of each call is" {
     }
 }
 
+test "sim: a watch makes new consumers less and less often, and keeps to its limit" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            f.js.with { mut j => j.kv.moves = true }
+            let b = boxed(500)
+            let w = b.watch(c, ">", WatchOptions {})?
+            defer c.end_watch(move w)
+            // An empty bucket is up to date at once.
+            assert step(mut w, c)? == "ready"
+            assert (try w.next_within(c, HALF)) == .Err(.Conn(.Timeout))
+            let n = f.js.with { mut j => j.kv.made }
+            assert n >= 3 && n <= 7
+            f.js.with { mut j => j.kv.moves = false }
+            b.put(c, "a", b"1")?
+            assert step(mut w, c)? == "a=1@1"
+        }?
+    }
+}
+
 test "sim: a watch starts over when a new bucket has taken the place of the old one" {
     provide { Sim } {
         with_js<Error>(QUICK) { c, f =>

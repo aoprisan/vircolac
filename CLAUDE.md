@@ -70,6 +70,8 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - A Kafka client that reads and writes keeps up to seven connections to one broker. The fake one needs a server task for each.
 - A task that changes the state with `pass_on` rings its own bell. `keep_transactions` takes that ring back, or it spins. Only tests on the VM showed it (`step_budget_exceeded`).
 - The same trap, found later: `learn` rang `look` through `pass_on`, so 100 answers that were meant to take ten seconds took less than one. Only `Outbox.urgent` rings now. Count time, not answers.
+- "It worked" isn't enough to start delays over: a server can be of use for a moment and throw us out each time. `Backoff.ended` also asks whether the connection lasted. A new loop that asks a server for something needs a pause for when the answer comes at once and is of no use, and that pause has to count towards the caller's limit.
+- The fake servers of the tests keep state over connections. What is meant for the new one must not go to a task that still serves the old one. Tests that count on noticing a break within some milliseconds fail when a task more or less takes part: leave room.
 - A Kafka broker can hear of a new topic half a second after the others (seen on 4.0.0). Test on a cluster where several clients create topics at once.
 - A proxy that cuts connections after a number of bytes stops Kafka for good once a single answer is larger than that. Cut by time.
 - An answer about metadata only covers the topics that were asked for. What comes up meanwhile has to stay marked as stale.

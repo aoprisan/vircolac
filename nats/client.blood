@@ -166,8 +166,8 @@ pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks } {
     loop {
         match move next {
             .Some(conn) => {
-                let why = session(c, move conn)
-                if went_down(c, why) { delays.reset() }
+                let (why, lasted) = session(c, move conn)
+                if went_down(c, why) { delays.ended(lasted) }
             }
             .None => break,
         }
@@ -413,27 +413,27 @@ pub fn Subscription.next_within(s: Subscription, limit: std.time.Duration) -> Op
 
 // The tasks.
 
-/// Uses one connection until it ends, and says why it did.
-priv fn session(c: Client, move conn: Connection) -> Error needs { vircolac.Transport, std.tasks.Tasks } {
+/// Uses one connection until it ends. Says why it did, and whether it had lasted.
+priv fn session(c: Client, move conn: Connection) -> (Error, bool) needs { vircolac.Transport, std.tasks.Tasks } {
     let Connection { fd, frames, info: _ } = move conn
     let ahead = std.sync.Mutex.new(frames)
     // Room for all three, so that none of them ever waits to report.
     let over: std.sync.Channel<Error> = std.sync.Channel.new(3)
     ring(c.work)
-    let why = scope {
+    let end = scope {
         let reader = fork { read_loop(c, fd, ahead, over) }
         let writer = fork { write_loop(c, fd, over) }
         let pulse = fork { ping_loop(c, over) }
-        let first: Error = (try over.recv()).ok() ?? .Conn(.Cancelled)
+        let (first, lasted) = vircolac.wait_for_end<Error>(over)
         std.tasks.Task.cancel(move reader)
         std.tasks.Task.cancel(move writer)
         std.tasks.Task.cancel(move pulse)
-        first
+        (first ?? .Conn(.Cancelled), lasted)
     }
     let _ = std.sync.Mutex.into_inner(move ahead)
     std.sync.Channel.release(move over)
     vircolac.Transport.close(move fd)
-    why
+    end
 }
 
 /// Clears what belonged to the lost connection. Returns whether that connection had been useful.

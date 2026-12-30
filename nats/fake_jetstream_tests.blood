@@ -43,6 +43,8 @@ struct FakeStream {
     deaf: u64 = 0
     /// Ends the next pull with this, for example `409 Leadership Change`.
     notice: str = ""
+    /// Ends every pull with this, and says how many messages won't come.
+    refuses: str = ""
 
     kept: Vec<Kept> = []
     pulls: Vec<FakePull> = []
@@ -105,6 +107,10 @@ fn FakeStream.take(mut j: FakeStream, subject: str, reply: Option<str>, headers:
         if j.deaf > 0 {
             j.deaf -= 1
             return ([], false)
+        }
+        if !j.refuses.is_empty() {
+            let code = (try std.num.parse_u64(j.refuses[..3])).ok() ?? 409
+            return ([notice(to, code.to_u16(), j.refuses[4..].clone(), .Some(num(std.json.Value.parse(body) ?? .Null, "batch")))], false)
         }
         if !j.notice.is_empty() {
             let code = (try std.num.parse_u64(j.notice[..3])).ok() ?? 409

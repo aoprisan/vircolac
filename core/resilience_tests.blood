@@ -22,6 +22,46 @@ test "a reset starts the delays over" {
     assert b.next() is .Some(_)
 }
 
+/// The longest of the next ten delays, in milliseconds.
+priv fn longest(mut b: Backoff) -> i64 {
+    let most: i64 = 0
+    for _i in 0u64..10 { if b.next() is .Some(d) { most = std.num.max(most, d.ns / 1_000_000) } }
+    most
+}
+
+test "a short connection gives back the attempts, but not the short delays" {
+    let b = Backoff.new(Reconnect { first: std.time.millis(1), most: std.time.seconds(1000), attempts: 10 }, 3)
+    assert longest(mut b) < 512 && b.next() is .None
+    b.ended(false)
+    assert longest(mut b) > 10_000 && b.next() is .None
+    b.ended(true)
+    assert longest(mut b) < 512
+    // This can go on for years.
+    for _i in 0u64..5_000 {
+        b.ended(false)
+        assert b.next() is .Some(d) && d.ns <= 1_000_000_000_000
+    }
+}
+
+test "sim: knows whether a connection lasted" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for (ms, lasts) in [(900i64, false), (1_100i64, true)] {
+            let over: std.sync.Channel<u64> = std.sync.Channel.new(1)
+            let end = scope {
+                let end = fork {
+                    std.tasks.sleep(std.time.millis(ms)) ?? ()
+                    let _ = over.try_send(7)
+                }
+                let found = wait_for_end<u64>(over)
+                std.tasks.Task.cancel(move end)
+                found
+            }
+            std.sync.Channel.release(move over)
+            assert end == (.Some(7), lasts)
+        }
+    }
+}
+
 test "zero attempts never reconnects, and odd durations do not trap" {
     let never = Backoff.new(Reconnect { attempts: 0 }, 1)
     assert never.next() is .None

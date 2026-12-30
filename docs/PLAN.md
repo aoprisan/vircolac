@@ -53,6 +53,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 28. **Older Kafka brokers.** The self-check passes against 4.0.0, 4.1.1 and 4.3.2, and without groups against 3.9.1 and 3.1.2. The storms with `examples/kafka_copy.blood` pass on 4.0.0, too. This found a bug: the client gave up on a new topic after a fraction of a second, not ten.
 
+29. **Loops that skip their pauses.** All clients were measured against servers that refuse, throw us out or answer at once with nothing. This found: a NATS `Flow` asked 28,000 times a second when the server refused with a count, a watch made 100 consumers a second, and neither kept to the limit of `next_within`; SignalR polled 70,000 times a second when polls came back empty; and any connection that carried something started the delays over, so two MQTT clients with the same id pushed each other out ten times a second, for ever. Now the delays only start over after a connection that lasted a second (`Backoff.ended`), and every such loop has a pause.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

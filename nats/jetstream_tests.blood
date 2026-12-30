@@ -91,6 +91,7 @@ test "a flow asks at half, and never for more than it wants" {
     assert p.ask(1) == .Some((4, 10)) && p.notice(3, 408, "Request Timeout", .Some(8)) is .Fine && p.ask(1) is .None
     assert p.notice(4, 100, "Idle Heartbeat", .None) is .Fine && p.ask(1) is .None
     assert p.notice(4, 409, "Leadership Change", .None) is .Rest && p.ask(1) == .Some((5, 10))
+    assert p.notice(5, 409, "Server Shutdown", .Some(10)) is .Rest && p.notice(5, 409, "Batch Completed", .Some(0)) is .Fine
     assert p.notice(5, 503, "", .None) is .Nobody
     assert p.notice(5, 409, "Consumer Deleted", .None) is .Hopeless && p.notice(5, 400, "Bad Request", .None) is .Hopeless
     assert p.notice(5, 409, "Exceeded MaxRequestBatch of 5", .None) is .Hopeless
@@ -272,6 +273,35 @@ test "sim: a flow goes on when the server moves, and stops when the consumer is 
             fill(js, c, 1, 2)?
             assert read_some(flow, c, 1)? == [2]
             assert (try flow.next_within(c, HALF)) == .Err(.Api { code: 409, err_code: 0, reason: "Consumer Deleted" })
+        }?
+    }
+}
+
+test "sim: a flow doesn't ask without a pause, and keeps to its limit" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            for words in ["409 Server Shutdown", "409 Leadership Change", "503 "] {
+                f.js.with { mut j =>
+                    j.refuses = words.clone()
+                    j.asked = []
+                }
+                let flow = within(500).flow(c, "KEEP", "w", FlowOptions {})?
+                assert (try flow.next_within(c, HALF)) == .Err(.Conn(.Timeout))
+                c.end_flow(move flow)
+                let n = f.js.with { mut j => j.asked.len() }
+                assert n >= 2 && n <= 4
+            }
+        }?
+    }
+}
+
+test "sim: what nobody takes goes out again at a steady pace" {
+    provide { Sim } {
+        with_js<Error>(Options {}) { c, f =>
+            f.js.with { mut j => j.absent = 1_000 }
+            assert (try within(900).publish(c, "keep.a", b"")) == .Err(.NoResponders)
+            let n = f.js.with { mut j => j.publishes }
+            assert n >= 4 && n <= 7
         }?
     }
 }
