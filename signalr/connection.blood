@@ -134,7 +134,7 @@ priv fn connect(home: Address, token: Option<str>, options: Options) -> Connecti
     }
     let fd = dial(at, options)?
     let shaken: Result<Feed, Error> = try {
-        with_timeout(options.connect_timeout) { 
+        with_timeout(options.connect_timeout) {
             let feed = upgrade(fd, at, ticket, pass, headers_for(home, at, options), options)?
             shake_hands(fd, mut feed, resumes, options)?
             .Ok(feed)
