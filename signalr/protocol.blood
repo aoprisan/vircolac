@@ -80,12 +80,20 @@ priv fn all_json(list: Vec<msgpack.Value>) -> Vec<std.json.Value> {
 
 // Messages. What they carry was encoded before.
 
-fn Protocol.write_call(p: Protocol, mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], stream: bool) {
-    match p { .Json => write_call(mut out, id, target, arguments, stream), .MessagePack => pack_call(mut out, id, target, arguments, stream) }
+fn Protocol.write_call(p: Protocol, mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], uploads: Vec<u64>, stream: bool) {
+    match p { .Json => write_call(mut out, id, target, arguments, uploads, stream), .MessagePack => pack_call(mut out, id, target, arguments, uploads, stream) }
 }
 
 fn Protocol.write_result(p: Protocol, mut out: std.bytes.Bytes, id: str, result: [u8]) {
     match p { .Json => write_result(mut out, id, result), .MessagePack => pack_result(mut out, id, result) }
+}
+
+fn Protocol.write_item(p: Protocol, mut out: std.bytes.Bytes, id: str, item: [u8]) {
+    match p { .Json => write_item(mut out, id, item), .MessagePack => pack_item(mut out, id, item) }
+}
+
+fn Protocol.write_end(p: Protocol, mut out: std.bytes.Bytes, id: str) {
+    match p { .Json => write_end(mut out, id), .MessagePack => pack_end(mut out, id) }
 }
 
 fn Protocol.write_failure(p: Protocol, mut out: std.bytes.Bytes, id: str, reason: str) {

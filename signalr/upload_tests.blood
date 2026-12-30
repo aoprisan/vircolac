@@ -1,0 +1,176 @@
+/// Streams from the client to the hub.
+namespace vircolac.signalr
+
+test "uploads are written as the specification says" {
+    let out = std.bytes.Bytes.new()
+    Protocol.Json.write_call(mut out, .Some("1"), "A", bytes("[5]"), [2, 3], false)
+    Protocol.Json.write_item(mut out, "2", bytes("7"))
+    Protocol.Json.write_end(mut out, "2")
+    std.test.assert_eq_str("json", std.text.from_utf8_lossy(out), "{\"type\":1,\"invocationId\":\"1\",\"target\":\"A\",\"arguments\":[5],\"streamIds\":[\"2\",\"3\"]}\u{1E}{\"type\":2,\"invocationId\":\"2\",\"item\":7}\u{1E}{\"type\":3,\"invocationId\":\"2\"}\u{1E}")
+    let packed = std.bytes.Bytes.new()
+    Protocol.MessagePack.write_call(mut packed, .Some("1"), "A", [0x91, 5], [2, 3], false)
+    Protocol.MessagePack.write_item(mut packed, "2", [7])
+    Protocol.MessagePack.write_end(mut packed, "2")
+    assert std.bytes.Bytes.into_vec(move packed) == b"\x0E\x96\x01\x80\xA11\xA1A\x91\x05\x92\xA12\xA13\x06\x94\x02\x80\xA12\x07\x06\x94\x03\x80\xA12\x02"
+}
+
+test "the ids of uploads are read, or refused" {
+    let text = "{\"type\":1,\"target\":\"a\",\"arguments\":[],\"streamIds\":"
+    assert message("$text[\"2\",\"x\"]}")? is .Call { uploads, .. } && uploads == ["2", "x"]
+    assert message("${text}null}")? is .Call { uploads, .. } && uploads.is_empty()
+    for bad in ["[2]}", "\"2\"}", "{}}"] { assert (try message("$text$bad")) is .Err(.Message) }
+    assert packed_message(b"\x96\x01\x80\xC0\xA1a\x90\x92\xA12\xA1x")? is .Call { uploads, .. } && uploads == ["2", "x"]
+    assert (try packed_message(b"\x96\x01\x80\xC0\xA1a\x90\x91\x02")) is .Err(.Message)
+}
+
+priv fn sum_of(c: Client, count: u64) -> std.json.Value fails { Error } {
+    let p = c.start("Sum", [], 1)?
+    defer c.forget(move p)
+    for i in 0..count { c.push(p.uploads[0], num(i))? }
+    assert (try p.result(std.time.millis(5))) == .Err(.Conn(.Timeout))
+    c.finish(p.uploads[0])?
+    let sum = p.result(HALF)?
+    // It can be asked again, and the stream is over.
+    assert p.result(HALF)? == sum
+    assert (try c.push(p.uploads[0], num(1))) == .Err(.Invalid(.Finished)) && (try c.finish(p.uploads[0])) == .Err(.Invalid(.Finished))
+    sum
+}
+
+/// Two streams for one method, the later one first.
+priv fn two_at_once(c: Client) fails { Error } {
+    let p = c.start("Sum", [num(1)], 2)?
+    defer c.forget(move p)
+    c.push(p.uploads[1], num(10))?
+    c.push(p.uploads[0], num(1))?
+    c.finish(p.uploads[1])?
+    // Only the other one goes on.
+    assert (try c.push(p.uploads[1], num(5))) == .Err(.Invalid(.Finished)) && (try c.finish(p.uploads[1])) == .Err(.Invalid(.Finished))
+    c.push(p.uploads[0], num(2))?
+    c.finish(p.uploads[0])?
+    assert p.result(HALF)? == num(13)
+}
+
+/// The method has enough after two items.
+priv fn enough(c: Client) fails { Error } {
+    let p = c.start("FirstTwo", [], 1)?
+    defer c.forget(move p)
+    c.push(p.uploads[0], num(3))?
+    c.push(p.uploads[0], num(4))?
+    assert p.result(HALF)? == num(7)
+    assert (try c.push(p.uploads[0], num(5))) == .Err(.Invalid(.Finished))
+}
+
+priv fn both_ways(c: Client) fails { Error } {
+    let s = c.exchange("Double", [], 1, 10)?
+    defer c.end(move s)
+    for i in 1u64..4 {
+        c.push(s.uploads[0], num(i))?
+        assert s.next_within(HALF)? == .Some(num(i * 2))
+    }
+    c.finish(s.uploads[0])?
+    assert s.next_within(HALF)? is .None
+}
+
+priv fn failing(c: Client) fails { Error } {
+    let p = c.start("Sum", [], 1)?
+    defer c.forget(move p)
+    c.fail_upload(p.uploads[0], "no more")?
+    assert (try p.result(HALF)) == .Err(.Failed { reason: "no more" })
+}
+
+/// Leaves with both streams still open.
+priv fn walk_away(c: Client) fails { Error } {
+    let p = c.start("Nothing", [], 2)?
+    let to = p.uploads[1]
+    c.forget(move p)
+    assert (try c.push(to, num(1))) == .Err(.Invalid(.Finished))
+    let s = c.exchange("Double", [], 1, 1)?
+    c.end(move s)
+}
+
+/// Sends, but doesn't read what comes back.
+priv fn too_slow(c: Client) needs { std.tasks.Tasks } fails { Error } {
+    let s = c.exchange("Double", [], 1, 1)?
+    defer c.end(move s)
+    c.push(s.uploads[0], num(1))?
+    c.push(s.uploads[0], num(2))?
+    std.tasks.sleep(std.time.millis(20)) ?? ()
+    assert (try c.push(s.uploads[0], num(3))) == .Err(.Invalid(.Finished))
+    assert s.next()? == .Some(num(2)) && (try s.next()) == .Err(.Slow)
+}
+
+/// The errors with which the client ended streams, and the calls it gave up.
+priv fn quits(w: World) -> (u64, u64) {
+    let n: u64 = 0
+    for m in w.messages { if m is .Completion { error, .. } && error == .Some("the client gave up") { n += 1 } }
+    (n, cancels(w))
+}
+
+priv fn all_uploads(options: Options) needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error, std.sys.IoError } {
+    let w = with_client<Error>(World {}, options) { c =>
+        assert sum_of(c, 0)? == num(0) && sum_of(c, 10)? == num(45)
+        two_at_once(c)?
+        enough(c)?
+        both_ways(c)?
+        failing(c)?
+        walk_away(c)?
+        too_slow(c)?
+        assert echo(c, 1)
+    }?
+    // Only those of the calls that nobody waits for.
+    assert quits(w) == (4, 3)
+}
+
+test "sim: uploads end, fail, are cut short and given up" {
+    provide { Sim } { all_uploads(Options {})? }
+}
+
+test "sim: packed uploads end, fail, are cut short and given up" {
+    provide { Sim } { all_uploads(PACKED)? }
+}
+
+test "sim: an upload doesn't outlive its connection" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, Options { reconnect: SOON }) { c => broken_off(c)? }?
+        let items: u64 = 0
+        for m in w.messages { if m is .Item { .. } { items += 1 } }
+        assert items == 1 && quits(w) == (0, 0)
+    }
+}
+
+priv fn broken_off(c: Client) fails { Error } {
+    let p = c.start("Sum", [], 1)?
+    defer c.forget(move p)
+    c.push(p.uploads[0], num(1))?
+    c.send(QUIT, [])?
+    assert (try p.result(HALF)) == .Err(.Conn(.Closed))
+    assert c.next_within(HALF)? is .Some(.Back { .. })
+    assert c.state.with { mut s => s.uploads.is_empty() }
+    // The next connection knows nothing of it, though it could have a stream with the same name.
+    assert (try c.push(p.uploads[0], num(2))) == .Err(.Conn(.Closed)) && (try c.finish(p.uploads[0])) == .Err(.Conn(.Closed))
+}
+
+test "sim: an upload that waits for room notices that the method has ended" {
+    provide { Sim } {
+        let h = hub_open(World {})?
+        defer hub_close(move h)
+        scope {
+            let server = fork { serve(h.listener, h.world) }
+            defer std.tasks.Task.cancel(move server)
+            // Nobody runs this client, so that its queue stays full until we empty it.
+            let c = Client.open(URL, Options { max_pending: 1 })?
+            defer Client.release(move c)
+            let p = c.start("Sum", [], 1)?
+            let to = p.uploads[0]
+            let refused = scope {
+                let waiting = fork { (try c.push(to, num(1))).err() }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+                arrived(c, .Completion { id: "1", result: .Json(.Null), error: .None })
+                let _ = next_batch(c, false)
+                std.tasks.Task.join(move waiting) is .Ok(.Some(.Invalid(.Finished)))
+            }
+            c.forget(move p)
+            assert refused
+        }
+    }
+}

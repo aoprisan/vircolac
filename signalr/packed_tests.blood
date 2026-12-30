@@ -6,10 +6,10 @@ const PACKED: Options = Options { protocol: .MessagePack, reconnect: SOON }
 priv fn packed_message(raw: [u8]) -> HubMessage fails { ProtocolError } { read_packed(raw, 1000)? }
 
 test "reads the examples of the specification in MessagePack" {
-    let call: HubMessage = .Call { id: .Some("xyz"), target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), stream: false }
+    let call: HubMessage = .Call { id: .Some("xyz"), target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), uploads: [], stream: false }
     assert packed_message(b"\x96\x01\x80\xA3xyz\xA6method\x91\x2A\x90")? == call
-    assert packed_message(b"\x96\x01\x80\xC0\xA6method\x91\x2A\x90")? == .Call { id: .None, target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), stream: false }
-    assert packed_message(b"\x96\x04\x80\xA3xyz\xA6method\x91\x2A\x90")? == .Call { id: .Some("xyz"), target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), stream: true }
+    assert packed_message(b"\x96\x01\x80\xC0\xA6method\x91\x2A\x90")? == .Call { id: .None, target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), uploads: [], stream: false }
+    assert packed_message(b"\x96\x04\x80\xA3xyz\xA6method\x91\x2A\x90")? == .Call { id: .Some("xyz"), target: "method", arguments: [num(42)], packed: .Some([.Uint(42)]), uploads: [], stream: true }
     assert packed_message(b"\x94\x02\x80\xA3xyz\x2A")? == .Item { id: "xyz", item: .Packed(.Uint(42)) }
     assert packed_message(b"\x95\x03\x80\xA3xyz\x01\xA5Error")? == .Completion { id: "xyz", result: .Packed(.Nil), error: .Some("Error") }
     assert packed_message(b"\x94\x03\x80\xA3xyz\x02")? == .Completion { id: "xyz", result: .Packed(.Nil), error: .None }
@@ -86,7 +86,7 @@ test "what we pack can be read, however it is cut" {
         let p = Protocol.MessagePack
         let stream = t.draw<bool>()
         let out = std.bytes.Bytes.new()
-        p.write_call(mut out, .Some("7"), target, p.packed_values([arg.clone(), .Nil]) ?? { return false }, stream)
+        p.write_call(mut out, .Some("7"), target, p.packed_values([arg.clone(), .Nil]) ?? { return false }, [], stream)
         p.write_result(mut out, target, p.packed_value(arg) ?? { return false })
         p.write_failure(mut out, target, target)
         p.write_cancel(mut out, target)
@@ -103,7 +103,7 @@ test "what we pack can be read, however it is cut" {
             while (try feed.record(5000)) is .Ok(.Some(raw)) { got.push((try p.read(raw, 5000)).ok() ?? { return false }) }
         }
         got == [
-            .Call { id: .Some("7"), target: target.clone(), arguments: [json_from(arg), .Null], packed: .Some([arg.clone(), .Nil]), stream }
+            .Call { id: .Some("7"), target: target.clone(), arguments: [json_from(arg), .Null], packed: .Some([arg.clone(), .Nil]), uploads: [], stream }
             .Completion { id: target.clone(), result: .Packed(arg.clone()), error: .None }
             .Completion { id: target.clone(), result: .Packed(.Nil), error: .Some(target.clone()) }
             .Cancel { id: target.clone() }

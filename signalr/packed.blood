@@ -60,7 +60,7 @@ priv fn read_fields(raw: [u8], max: u64) -> HubMessage fails { ProtocolError, ms
     }
     let m: HubMessage = match kind {
         1 | 4 => {
-            // The ids of streams from the client come sixth. Older servers leave them out.
+            // The ids of streams come sixth. Older versions leave them out.
             if count < 5 { fail ProtocolError.Message }
             let id = text_or_nil(mut r)?
             // Some write an id that isn't there as an empty text.
@@ -71,7 +71,12 @@ priv fn read_fields(raw: [u8], max: u64) -> HubMessage fails { ProtocolError, ms
             let packed: Vec<msgpack.Value> = []
             for _i in 0..r.read_array_len()? { packed.push(r.read_value()?) }
             used = 5
-            .Call { id, target, arguments: all_json(packed), packed: .Some(packed), stream }
+            let uploads: Vec<str> = []
+            if count > 5 {
+                for _i in 0..r.read_array_len()? { uploads.push(r.read_str()?) }
+                used = 6
+            }
+            .Call { id, target, arguments: all_json(packed), packed: .Some(packed), uploads, stream }
         }
         2 => {
             if count < 4 { fail ProtocolError.Message }
@@ -149,11 +154,12 @@ priv fn start(count: u32, kind: u8, id: Option<str>) -> msgpack.Writer {
 priv fn put_text(mut w: msgpack.Writer, text: str) { w.write_str(text) ?? () }
 
 /// Calls a method. `arguments` is an encoded list.
-priv fn pack_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], stream: bool) {
+priv fn pack_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], uploads: Vec<u64>, stream: bool) {
     let w = start(6, if stream { 4 } else { 1 }, id)
     put_text(mut w, target)
     w.write_raw_bytes(arguments)
-    w.write_array_len(0)
+    w.write_array_len(uploads.len().to_u32())
+    for u in uploads { put_text(mut w, "$u") }
     push_record(mut out, msgpack.Writer.finish(move w))
 }
 
@@ -161,6 +167,18 @@ priv fn pack_result(mut out: std.bytes.Bytes, id: str, result: [u8]) {
     let w = start(5, 3, .Some(id.clone()))
     w.write_uint8(3)
     w.write_raw_bytes(result)
+    push_record(mut out, msgpack.Writer.finish(move w))
+}
+
+priv fn pack_item(mut out: std.bytes.Bytes, id: str, item: [u8]) {
+    let w = start(4, 2, .Some(id.clone()))
+    w.write_raw_bytes(item)
+    push_record(mut out, msgpack.Writer.finish(move w))
+}
+
+priv fn pack_end(mut out: std.bytes.Bytes, id: str) {
+    let w = start(4, 3, .Some(id.clone()))
+    w.write_uint8(2)
     push_record(mut out, msgpack.Writer.finish(move w))
 }
 

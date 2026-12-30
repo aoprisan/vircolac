@@ -10,7 +10,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
 | `vircolac.iothub` (`iothub/`) | Device client for Azure IoT Hub, on top of `vircolac.mqtt` | Messages both ways, direct methods, device twin, reconnect. **Never tried on a real hub** |
-| `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams of results, JSON and MessagePack, tokens, redirects, reconnect |
+| `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams both ways, JSON and MessagePack, tokens, redirects, reconnect |
 | `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
@@ -448,6 +448,28 @@ priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.s
 - **Servers accept messages of up to 32 KiB** unless `MaximumReceiveMessageSize` is set, and hang up on larger ones. The reason they give is the same for every mistake.
 - `Options.token` is sent as `Authorization: Bearer`. `client.login` sets another one for the next connection. If the server sends the client on to another, as Azure SignalR Service does, that one gets neither your token nor your headers, only the token that came with the redirect. That service itself was never tried.
 
+### Streams to the server
+
+For a method such as `Task<long> Sum(IAsyncEnumerable<int> numbers)`:
+
+```blood
+priv fn sum(client: vircolac.signalr.Client, numbers: Vec<u64>) -> std.json.Value fails { vircolac.signalr.Error } {
+    let call = client.start("Sum", [], 1)?
+    defer client.forget(move call)
+    for n in numbers { client.push(call.uploads[0], std.json.Value.from_u64(n))? }
+    client.finish(call.uploads[0])?
+    call.result(std.time.seconds(10))?
+}
+```
+
+- `start` calls a method and comes back at once. Its last argument is how many streams the method reads. Leave those parameters out of the arguments: `call.uploads` has them in the order of the method.
+- `exchange` does the same for a method that also has a stream of results. Read them with `next`, and give the stream back with `client.end`.
+- `fail_upload` ends a stream with an error instead of `finish`. `forget` does that for all streams that are still open, if the method is still running.
+- A method may end before it has read everything. `push` then fails with `.Invalid(.Finished)`, and `result` says how it ended.
+- An item of the wrong type fails the method, not `push`.
+- **A slow method holds up the whole connection.** ASP.NET Core keeps 10 unread items of a stream (`StreamBufferCapacity`) and then reads nothing more from this client until the method goes on. Other calls wait meanwhile, so use a second client for them.
+- A stream ends with its connection: `push` then fails with `.Conn`, and so does `result`.
+
 ### MessagePack
 
 `Options { protocol: .MessagePack }` writes messages in MessagePack instead of JSON: smaller, and with bytes and dates of its own. The server needs the package `Microsoft.AspNetCore.SignalR.Protocols.MessagePack` and `AddSignalR().AddMessagePackProtocol()`. If it doesn't know MessagePack, `Client.open` fails with `.Rejected`, which says so.
@@ -462,12 +484,12 @@ priv fn picture(client: vircolac.signalr.Client, move bytes: Vec<u8>) -> Option<
 }
 ```
 
-- There are `send_packed`, `invoke_packed`, `stream_packed`, `Stream.next_packed`, `Stream.next_packed_within` and `answer_packed`, and `call.packed()` has the arguments of a call. To name `msgpack` in your own code, add `Dep { name: "msgpack", source: .Blood }` to your `deps`. It needs no grant.
+- There are `send_packed`, `invoke_packed`, `stream_packed`, `Stream.next_packed`, `Stream.next_packed_within` and `answer_packed`, for streams to the server `start_packed`, `Pending.result_packed`, `exchange_packed` and `push_packed`, and `call.packed()` has the arguments of a call. To name `msgpack` in your own code, add `Dep { name: "msgpack", source: .Blood }` to your `deps`. It needs no grant.
 - They work with JSON too. What one protocol doesn't have is translated: bytes become text in base64 and dates text such as `2026-01-01T00:00:00Z`, which is what .NET expects there.
 - **Nothing is translated from text to bytes or dates.** With MessagePack, .NET refuses a date as text. For a `byte[]` it takes the letters of a text as the bytes, base64 or not, and says nothing.
 - **Names are written as in C#**: `Name`, not `name`. .NET ignores a name in the wrong case without a word.
 
-Not supported: streams from the client to the server, resuming a connection (`UseStatefulReconnect`), server-sent events and long polling, and HTTP redirects (status 3xx).
+Not supported: resuming a connection (`UseStatefulReconnect`), server-sent events and long polling, and HTTP redirects (status 3xx).
 
 ## Adding it to a project
 

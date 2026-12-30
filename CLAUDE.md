@@ -75,6 +75,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - `Transport.read` can come back with nothing. That isn't a sign of life from the other side.
 - ASP.NET Core gives "Connection closed with an error." for every mistake of a client. To see what it does, send raw messages with Node's `WebSocket`.
 - .NET's MessagePack is silent about two mistakes: names in the wrong case are ignored, and a text for a `byte[]` gives the bytes of its letters. A date as text is refused.
+- ASP.NET Core reads nothing more from a client whose stream a hub method is too slow for. Other calls on that connection wait, but its own pings go on, so neither side hangs up.
 - `std.json.Value` holds its lists in a `buf`, not a `Vec`: build them with `std.buf.new()` and read them with `get`.
 - .NET 10 refuses a `CancellationToken` in hub methods that don't stream: the call just fails.
 - In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.

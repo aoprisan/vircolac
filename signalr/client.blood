@@ -68,11 +68,28 @@ pub fn Call.packed(c: Call) -> Vec<msgpack.Value> {
 
 /// The results of a method that has several, as they come. Give it back with `Client.end`.
 pub struct Stream {
+    /// What the method reads from us, in the order of its parameters. Empty unless asked for.
+    pub uploads: Vec<Upload>
     priv id: u64
     priv items: std.sync.Channel<Content>
     priv fate: std.sync.Channel<Reply>
     /// What `fate` brought, for those who ask again.
     priv over: std.sync.Mutex<Option<Reply>>
+}
+
+/// A method that is still running. Give it back with `Client.forget`.
+pub struct Pending {
+    /// What the method reads from us, in the order of its parameters.
+    pub uploads: Vec<Upload>
+    priv reply: Stream
+}
+
+/// A stream from us to a method. It is only a name for it, so several tasks can share it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Upload {
+    priv id: u64
+    /// Which connection it belongs to. It can't move to another one.
+    priv era: u64
 }
 
 priv enum Reply {
@@ -98,10 +115,19 @@ priv linear struct State {
     id: str
     last_call: u64
     waits: Vec<Wait>
+    /// Our streams that a method may still read.
+    uploads: Vec<Opened>
     events: std.VecDeque<Event>
     dropped: u64
     down: Option<Error>
     stopped: Option<Error>
+}
+
+@derive(Copy)
+priv struct Opened {
+    id: u64
+    /// The method that reads it.
+    call: u64
 }
 
 /// Who waits for the end of a method.
@@ -149,6 +175,7 @@ pub fn Client.open(url: str, options: Options) -> Client needs { vircolac.Transp
             id
             last_call: 0
             waits: []
+            uploads: []
             events: std.VecDeque.new()
             dropped: 0
             down: .None
@@ -254,7 +281,7 @@ pub fn Client.send_packed(c: Client, target: str, arguments: Vec<msgpack.Value>)
 priv fn post_call(c: Client, target: str, arguments: Vec<u8>) fails { Error } {
     if target.is_empty() { fail .Invalid(.Target) }
     let line = std.bytes.Bytes.new()
-    c.options.protocol.write_call(mut line, .None, target, arguments, false)
+    c.options.protocol.write_call(mut line, .None, target, arguments, [], false)
     queue(c, .None) { mut s => s.out.push_bytes(line) }?
 }
 
@@ -280,7 +307,7 @@ priv fn ask(c: Client, target: str, arguments: Vec<u8>, limit: std.time.Duration
         s.last_call += 1
         id = s.last_call
         s.waits.push(Wait { id, items: .None, fate: fate.sink() })
-        c.options.protocol.write_call(mut s.out, .Some("$id"), target, arguments, false)
+        c.options.protocol.write_call(mut s.out, .Some("$id"), target, arguments, [], false)
     }?
     match fate.recv_timeout(nanos(limit)) {
         .Ok(.Done(v)) => v.clone(),
@@ -298,30 +325,38 @@ priv fn ask(c: Client, target: str, arguments: Vec<u8>, limit: std.time.Duration
 /// `capacity` is how many unread results to hold. A stream whose reader falls behind further than
 /// that ends with `.Slow`: the protocol has no way to slow the server down.
 pub fn Client.stream(c: Client, target: str, arguments: Vec<std.json.Value>, capacity: u64) -> Stream fails { Error } {
-    open_stream(c, target, c.options.protocol.values(arguments)?, capacity)?
+    open_stream(c, target, c.options.protocol.values(arguments)?, 0, true, capacity)?
 }
 
 pub fn Client.stream_packed(c: Client, target: str, arguments: Vec<msgpack.Value>, capacity: u64) -> Stream fails { Error } {
-    open_stream(c, target, c.options.protocol.packed_values(arguments)?, capacity)?
+    open_stream(c, target, c.options.protocol.packed_values(arguments)?, 0, true, capacity)?
 }
 
-priv fn open_stream(c: Client, target: str, arguments: Vec<u8>, capacity: u64) -> Stream fails { Error } {
+priv fn open_stream(c: Client, target: str, arguments: Vec<u8>, uploads: u64, stream: bool, capacity: u64) -> Stream fails { Error } {
     if target.is_empty() { fail .Invalid(.Target) }
     let items: std.sync.Channel<Content> = std.sync.Channel.new(std.num.max(capacity, 1))
     let fate: std.sync.Channel<Reply> = std.sync.Channel.new(1)
     let id: u64 = 0
+    let ours: Vec<Upload> = []
+    let ids: Vec<u64> = []
     let queued = try queue(c, .None) { mut s =>
         s.last_call += 1
         id = s.last_call
         s.waits.push(Wait { id, items: .Some(items.sink()), fate: fate.sink() })
-        c.options.protocol.write_call(mut s.out, .Some("$id"), target, arguments, true)
+        for _i in 0..uploads {
+            s.last_call += 1
+            s.uploads.push(Opened { id: s.last_call, call: id })
+            ours.push(Upload { id: s.last_call, era: s.era })
+            ids.push(s.last_call)
+        }
+        c.options.protocol.write_call(mut s.out, .Some("$id"), target, arguments, ids, stream)
     }
     if queued is .Err(e) {
         std.sync.Channel.release(move items)
         std.sync.Channel.release(move fate)
         fail e.clone()
     }
-    Stream { id, items, fate, over: std.sync.Mutex.new(.None) }
+    Stream { uploads: ours, id, items, fate, over: std.sync.Mutex.new(.None) }
 }
 
 /// The next result, waiting for one. `.None` once there are no more. If the method failed or the
@@ -357,13 +392,19 @@ priv fn following_within(s: Stream, limit: std.time.Duration) -> Option<Content>
 }
 
 priv fn end_of(s: Stream) -> Option<Content> fails { Error } {
+    let _ = outcome(s)?
+    .None
+}
+
+/// What became of a method that is over.
+priv fn outcome(s: Stream) -> Content fails { Error } {
     // Whoever ends the items says why before that, but says it only once.
     let why = s.over.with { mut o =>
         if s.fate.try_recv() is .Ok(found) { o = .Some(found.clone()) }
         o.clone()
     }
     match why {
-        .Some(.Done(_)) => .None,
+        .Some(.Done(v)) => v.clone(),
         .Some(.Failed(e)) => fail e.clone(),
         .None => fail .Conn(.Cancelled),
     }
@@ -371,11 +412,107 @@ priv fn end_of(s: Stream) -> Option<Content> fails { Error } {
 
 /// Ends a stream, and tells the server if it is still going on.
 pub fn Client.end(c: Client, move s: Stream) {
-    let Stream { id, items, fate, over } = move s
+    let Stream { id, items, fate, over, .. } = move s
     give_up(c, id)
     let _ = std.sync.Mutex.into_inner(move over)
     std.sync.Channel.release(move items)
     std.sync.Channel.release(move fate)
+}
+
+// Sending streams.
+//
+// The server reads them one item at a time, and nothing else from this connection while a method is
+// too slow for its stream. Its buffer has room for 10 items, unless it is set up differently.
+
+/// Calls a method that reads `uploads` streams from us, and comes back at once. Leave the streams
+/// out of `arguments`: they have parameters of their own.
+///
+/// ```
+/// let sum = client.start("Sum", [], 1)?
+/// defer client.forget(move sum)
+/// for n in 0u64..10 { client.push(sum.uploads[0], std.json.Value.from_u64(n))? }
+/// client.finish(sum.uploads[0])?
+/// let total = sum.result(std.time.seconds(10))?
+/// ```
+pub fn Client.start(c: Client, target: str, arguments: Vec<std.json.Value>, uploads: u64) -> Pending fails { Error } {
+    pending(open_stream(c, target, c.options.protocol.values(arguments)?, uploads, false, 1)?)
+}
+
+pub fn Client.start_packed(c: Client, target: str, arguments: Vec<msgpack.Value>, uploads: u64) -> Pending fails { Error } {
+    pending(open_stream(c, target, c.options.protocol.packed_values(arguments)?, uploads, false, 1)?)
+}
+
+priv fn pending(move s: Stream) -> Pending { Pending { uploads: s.uploads.clone(), reply: s } }
+
+/// Like `stream`, for a method that also reads `uploads` streams from us.
+pub fn Client.exchange(c: Client, target: str, arguments: Vec<std.json.Value>, uploads: u64, capacity: u64) -> Stream fails { Error } {
+    open_stream(c, target, c.options.protocol.values(arguments)?, uploads, true, capacity)?
+}
+
+pub fn Client.exchange_packed(c: Client, target: str, arguments: Vec<msgpack.Value>, uploads: u64, capacity: u64) -> Stream fails { Error } {
+    open_stream(c, target, c.options.protocol.packed_values(arguments)?, uploads, true, capacity)?
+}
+
+/// Waits for the result of the method, which is `Null` if it has none. After `.Conn(.Timeout)` the
+/// method goes on, and this can be called again.
+pub fn Pending.result(p: Pending, limit: std.time.Duration) -> std.json.Value fails { Error } { reply_of(p, limit)?.json() }
+
+pub fn Pending.result_packed(p: Pending, limit: std.time.Duration) -> msgpack.Value fails { Error } { reply_of(p, limit)?.packed() }
+
+priv fn reply_of(p: Pending, limit: std.time.Duration) -> Content fails { Error } {
+    loop {
+        match p.reply.items.recv_timeout(nanos(limit)) {
+            // A server that sends items here has lost its way.
+            .Ok(_) => {}
+            .Err(.Timeout) => fail .Conn(.Timeout),
+            .Err(.Closed) => return outcome(p.reply)?,
+        }
+    }
+}
+
+/// Frees the call. If the method is still going on, the server is told that nobody waits for it, and
+/// its unfinished streams from us fail.
+pub fn Client.forget(c: Client, move p: Pending) {
+    let Pending { reply, .. } = move p
+    c.end(move reply)
+}
+
+/// Sends the next item. Waits while `max_pending` bytes are queued, as `send` does.
+///
+/// Fails with `.Invalid(.Finished)` when the method has ended, which it may do before it has read
+/// everything: its result says more. Success only means that the item was queued.
+pub fn Client.push(c: Client, to: Upload, item: std.json.Value) fails { Error } { push_item(c, to, c.options.protocol.value(item)?)? }
+
+pub fn Client.push_packed(c: Client, to: Upload, item: msgpack.Value) fails { Error } { push_item(c, to, c.options.protocol.packed_value(item)?)? }
+
+priv fn push_item(c: Client, to: Upload, item: Vec<u8>) fails { Error } {
+    let line = std.bytes.Bytes.new()
+    c.options.protocol.write_item(mut line, "${to.id}", item)
+    upload(c, to, line, false)?
+}
+
+/// Tells the method that this was the last item.
+pub fn Client.finish(c: Client, to: Upload) fails { Error } {
+    let line = std.bytes.Bytes.new()
+    c.options.protocol.write_end(mut line, "${to.id}")
+    upload(c, to, line, true)?
+}
+
+/// Ends a stream with an error, which the method gets when it has read what came before.
+pub fn Client.fail_upload(c: Client, to: Upload, reason: str) fails { Error } {
+    let line = std.bytes.Bytes.new()
+    c.options.protocol.write_failure(mut line, "${to.id}", reason)
+    upload(c, to, line, true)?
+}
+
+priv fn upload(c: Client, to: Upload, line: std.bytes.Bytes, last: bool) fails { Error } {
+    let there = false
+    queue(c, .Some(to.era)) { mut s =>
+        there = s.uploads.any({ u => u.id == to.id })
+        if there { s.out.push_bytes(line) }
+        if last { s.uploads.retain({ u => u.id != to.id }) }
+    }?
+    if !there { fail .Invalid(.Finished) }
 }
 
 // Being called.
@@ -554,7 +691,7 @@ priv fn arrived(c: Client, m: HubMessage) {
     c.state.with { mut s =>
         s.proved = true
         match m {
-            .Call { id, target, arguments, packed, stream } => {
+            .Call { id, target, arguments, packed, uploads: _, stream } => {
                 let full = s.events.len() >= c.options.inbox
                 if full { s.dropped += 1 }
                 if id is .Some(i) && (full || stream) {
@@ -574,6 +711,7 @@ priv fn arrived(c: Client, m: HubMessage) {
                     if w.id == number && w.items is .Some(sink) { slow = sink.try_send(item.clone()) is .Err(_) }
                 }
                 if slow {
+                    quit_uploads(c, mut s, number)
                     conclude(mut s, number, .Failed(.Slow))
                     c.options.protocol.write_cancel(mut s.out, id)
                     ring(c.work)
@@ -714,6 +852,7 @@ priv fn give_up(c: Client, id: u64) {
         if move take_wait(mut s, id) is .Some(w) {
             settle(move w, .None)
             if s.stopped is .None && s.down is .None {
+                quit_uploads(c, mut s, id)
                 c.options.protocol.write_cancel(mut s.out, "$id")
                 ring(c.work)
             }
@@ -727,10 +866,19 @@ priv fn take_wait(mut s: State, id: u64) -> Option<Wait> {
 }
 
 priv fn conclude(mut s: State, id: u64, reply: Reply) {
+    // The server has closed them with the method.
+    s.uploads.retain({ u => u.call != id })
     if move take_wait(mut s, id) is .Some(w) { settle(move w, .Some(reply.clone())) }
 }
 
+/// The method would otherwise wait for more of them for ever.
+priv fn quit_uploads(c: Client, mut s: State, call: u64) {
+    for u in s.uploads { if u.call == call { c.options.protocol.write_failure(mut s.out, "${u.id}", "the client gave up") } }
+    s.uploads.retain({ u => u.call != call })
+}
+
 priv fn fail_all(mut s: State, why: Error) {
+    s.uploads = []
     let all = std.mem.replace(mut s.waits, [])
     std.Vec.drain_with(move all) { move w => settle(move w, .Some(.Failed(why.clone()))) }
 }

@@ -43,6 +43,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 23. **MessagePack for SignalR.** `signalr/packed.blood` (pure) has the messages and translates values, on top of Blood's own `msgpack`; `protocol.blood` is the one place that knows both protocols. Checked against the examples of the specification, and with the self-check, which now runs once in each protocol against ASP.NET Core 10.0. Under load through some 300 cut connections and `kill -9` of the server no answer was wrong.
 
+24. **Streams to the server in SignalR.** `start`, `exchange` and `push` in `signalr/client.blood`. The server closes a stream when the method that reads it ends, so the client keeps the two together (`State.uploads`). Checked with the self-check in both protocols against ASP.NET Core 10.0, and with some 100,000 streams under load, through cut connections and `kill -9` of the server: no sum was wrong.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

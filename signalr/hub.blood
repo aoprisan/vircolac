@@ -14,8 +14,8 @@ enum Content {
 @derive(Eq, Show)
 priv enum HubMessage {
     /// With an `id`, whoever sent it waits for a `Completion`. `packed` has the arguments once more,
-    /// if they came as MessagePack.
-    Call { id: Option<str>, target: str, arguments: Vec<std.json.Value>, packed: Option<Vec<msgpack.Value>>, stream: bool }
+    /// if they came as MessagePack. `uploads` are the ids of streams that the caller will send.
+    Call { id: Option<str>, target: str, arguments: Vec<std.json.Value>, packed: Option<Vec<msgpack.Value>>, uploads: Vec<str>, stream: bool }
     Item { id: str, item: Content }
     Completion { id: str, result: Content, error: Option<str> }
     Cancel { id: str }
@@ -63,7 +63,12 @@ priv fn read_call(v: std.json.Value, stream: bool) -> HubMessage fails { Protoco
     for i in 0..list.len() { if (try list.at(i)) is .Ok(a) { arguments.push(a.clone()) } }
     let id = read_text(v, "invocationId")?
     if stream && id is .None { fail .Message }
-    .Call { id, target: read_text(v, "target")? ?? { fail .Message }, arguments, packed: .None, stream }
+    let uploads: Vec<str> = []
+    if member(v, "streamIds") is .Some(ids) && !ids.is_null() {
+        if !ids.is_array() { fail .Message }
+        for i in 0..ids.len() { if (try ids.at(i)) is .Ok(one) { uploads.push(one.as_str() ?? { fail .Message }) } }
+    }
+    .Call { id, target: read_text(v, "target")? ?? { fail .Message }, arguments, packed: .None, uploads, stream }
 }
 
 priv fn read_id(v: std.json.Value) -> str fails { ProtocolError } { read_text(v, "invocationId")? ?? { fail .Message } }
@@ -85,12 +90,20 @@ priv fn read_handshake(raw: [u8]) -> Option<str> fails { ProtocolError } {
     read_text(v, "error")?
 }
 
-/// Calls a method. `arguments` is a list in JSON.
-priv fn write_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], stream: bool) {
+/// Calls a method. `arguments` is a list in JSON, `uploads` are the ids of streams that we will send.
+priv fn write_call(mut out: std.bytes.Bytes, id: Option<str>, target: str, arguments: [u8], uploads: Vec<u64>, stream: bool) {
     out.push_str(if stream { "{\"type\":4" } else { "{\"type\":1" })
     if id is .Some(i) { out.push_str(",\"invocationId\":${std.json.encode(i)}") }
     out.push_str(",\"target\":${std.json.encode(target)},\"arguments\":")
     out.push_bytes(arguments)
+    if !uploads.is_empty() {
+        let first = true
+        for u in uploads {
+            out.push_str(if first { ",\"streamIds\":[\"$u\"" } else { ",\"$u\"" })
+            first = false
+        }
+        out.push_byte(0x5D)
+    }
     out.push_byte(0x7D)
     out.push_byte(END)
 }
@@ -100,6 +113,20 @@ priv fn write_result(mut out: std.bytes.Bytes, id: str, result: [u8]) {
     out.push_str("{\"type\":3,\"invocationId\":${std.json.encode(id)},\"result\":")
     out.push_bytes(result)
     out.push_byte(0x7D)
+    out.push_byte(END)
+}
+
+/// `item` is a value in JSON.
+priv fn write_item(mut out: std.bytes.Bytes, id: str, item: [u8]) {
+    out.push_str("{\"type\":2,\"invocationId\":${std.json.encode(id)},\"item\":")
+    out.push_bytes(item)
+    out.push_byte(0x7D)
+    out.push_byte(END)
+}
+
+/// The end of a stream.
+priv fn write_end(mut out: std.bytes.Bytes, id: str) {
+    out.push_str("{\"type\":3,\"invocationId\":${std.json.encode(id)}}")
     out.push_byte(END)
 }
 

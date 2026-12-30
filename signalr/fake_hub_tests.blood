@@ -151,6 +151,7 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
     let greeted = false
     let protocol: Protocol = .Json
     let hushed = false
+    let flows: Vec<Inflow> = []
     loop {
         let raw = std.bytes.Bytes.new()
         if !hear(fd, mut raw)? { return }
@@ -193,7 +194,8 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                 let m = protocol.read(record, 32_768)?
                 world.with { mut w => w.messages.push(m.clone()) }
                 if hushed { continue }
-                if m is .Call { id, target, arguments, packed, stream } {
+                take_uploads(world, protocol, mut flows, m, mut out)
+                if m is .Call { id, target, arguments, packed, uploads, stream } {
                     if target == QUIT { return }
                     if target == HUSH { hushed = true }
                     if target == PING {
@@ -201,7 +203,7 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                         vircolac.write_web_frame(mut ping, .Ping, b"are you there", [])
                         say(fd, w, ping)?
                     }
-                    respond(protocol, mut out, id, target, arguments, packed, stream)
+                    if uploads.is_empty() { respond(protocol, mut out, id, target, arguments, packed, stream) }
                 }
                 speak(fd, w, out)?
             }
@@ -215,16 +217,16 @@ priv fn respond(p: Protocol, mut out: std.bytes.Bytes, id: Option<str>, target: 
     if target == EXPEL { if json { out.push_str("{\"type\":7,\"error\":\"out\"}\u{1E}") } else { push_record(mut out, b"\x92\x07\xA3out") } }
     if target == JUNK { if json { out.push_str("{\"type\":3}\u{1E}") } else { push_record(mut out, [0x91, 3]) } }
     if target == CALL {
-        for i in 0u64..3 { p.write_call(mut out, if i == 1 { .Some("srv") } else { .None }, "Hear", p.values([num(i)]) ?? [], false) }
+        for i in 0u64..3 { p.write_call(mut out, if i == 1 { .Some("srv") } else { .None }, "Hear", p.values([num(i)]) ?? [], [], false) }
     }
-    if target == BYTES { p.write_call(mut out, .None, "Hear", p.packed_values([.Bin([0, 255])]) ?? [], false) }
-    if target == "BadAsk" { p.write_call(mut out, .Some("st"), "Flow", p.values([]) ?? [], true) }
+    if target == BYTES { p.write_call(mut out, .None, "Hear", p.packed_values([.Bin([0, 255])]) ?? [], [], false) }
+    if target == "BadAsk" { p.write_call(mut out, .Some("st"), "Flow", p.values([]) ?? [], [], true) }
     let .Some(i) = id else { return }
     if stream {
         // As many items as asked for.
         let count = arguments[0].as_u64() ?? 0
         for n in 0..count {
-            if json { out.push_str("{\"type\":2,\"invocationId\":\"$i\",\"item\":$n}\u{1E}") } else { pack_item(mut out, i, n) }
+            p.write_item(mut out, i, p.value(num(n)) ?? [])
         }
         if target == "Broken" { p.write_failure(mut out, i, "broken") } else if target != "Endless" { p.write_result(mut out, i, p.value(.Null) ?? []) }
     } else if target == "Echo" {
@@ -235,10 +237,67 @@ priv fn respond(p: Protocol, mut out: std.bytes.Bytes, id: Option<str>, target: 
     }
 }
 
-priv fn pack_item(mut out: std.bytes.Bytes, id: str, n: u64) {
-    let w = start(4, 2, .Some(id.clone()))
-    w.write_uint64(n)
-    push_record(mut out, msgpack.Writer.finish(move w))
+/// A stream from the client.
+priv struct Inflow {
+    id: str
+    call: str
+    target: str
+    count: u64
+    sum: u64
+    /// The client may still send here. After an answer that came early it can't know yet.
+    open: bool
+}
+
+/// `Sum` answers when its streams have ended, `FirstTwo` after two items, and `Double` sends
+/// everything back twice as large.
+priv fn take_uploads(world: std.sync.Mutex<World>, p: Protocol, mut flows: Vec<Inflow>, m: HubMessage, mut out: std.bytes.Bytes) {
+    match m {
+        .Call { id, target, uploads, .. } => for u in uploads {
+            if flows.any({ f => f.id == u }) || id is .None { fault(world, "id of a stream") }
+            flows.push(Inflow { id: u.clone(), call: (id ?? "").clone(), target: target.clone(), count: 0, sum: 0, open: true })
+        },
+        .Item { id, item } => {
+            let known = false
+            let answer: Option<(str, u64)> = .None
+            for i in 0..flows.len() {
+                if flows[i].id != id || !flows[i].open { continue }
+                known = true
+                let n = item.json().as_u64() ?? 0
+                flows[i].count += 1
+                flows[i].sum += n
+                if flows[i].target == "Double" { p.write_item(mut out, flows[i].call, p.value(num(n * 2)) ?? []) }
+                if flows[i].target == "FirstTwo" && flows[i].count == 2 { answer = .Some((flows[i].call.clone(), flows[i].sum)) }
+            }
+            if !known { fault(world, "item for nobody") }
+            if answer is .Some((call, sum)) { p.write_result(mut out, call, p.value(num(sum)) ?? []) }
+        }
+        .Completion { id, error, .. } => {
+            let call = ""
+            for i in 0..flows.len() {
+                if flows[i].id != id { continue }
+                if !flows[i].open { fault(world, "second end") }
+                flows[i].open = false
+                call = flows[i].call.clone()
+            }
+            if call.is_empty() { return }
+            let sum: u64 = 0
+            let left = false
+            let target = ""
+            for f in flows {
+                if f.call == call {
+                    sum += f.sum
+                    left = left || f.open
+                    target = f.target.clone()
+                }
+            }
+            if error is .Some(reason) {
+                p.write_failure(mut out, call, reason)
+            } else if !left && target != "FirstTwo" {
+                p.write_result(mut out, call, p.value(if target == "Double" { .Null } else { num(sum) }) ?? [])
+            }
+        }
+        _ => {}
+    }
 }
 
 priv fn fault(world: std.sync.Mutex<World>, what: str) { world.with { mut w => w.faults.push(what.clone()) } }

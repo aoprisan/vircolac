@@ -11,6 +11,8 @@ pub enum Invalid {
     Token
     /// The server doesn't wait for an answer to this call.
     Unasked
+    /// Nobody reads this stream any more: it was finished, or the method that read it has ended.
+    Finished
     /// A value that MessagePack can't carry, such as lists nested more than 128 deep.
     Value
 }

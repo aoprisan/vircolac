@@ -113,8 +113,8 @@ priv fn message(text: str) -> HubMessage fails { ProtocolError } { read_message(
 
 test "reads the examples of the specification" {
     let args: Vec<std.json.Value> = [std.json.Value.from_u64(42), .Str("Test Message")]
-    assert message("{\"type\": 1, \"invocationId\": \"123\", \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .Some("123"), target: "Send", arguments: args.clone(), packed: .None, stream: false }
-    assert message("{\"type\": 1, \"headers\": {\"Foo\": \"Bar\"}, \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .None, target: "Send", arguments: args.clone(), packed: .None, stream: false }
+    assert message("{\"type\": 1, \"invocationId\": \"123\", \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .Some("123"), target: "Send", arguments: args.clone(), packed: .None, uploads: [], stream: false }
+    assert message("{\"type\": 1, \"headers\": {\"Foo\": \"Bar\"}, \"target\": \"Send\", \"arguments\": [42, \"Test Message\"]}")? == .Call { id: .None, target: "Send", arguments: args.clone(), packed: .None, uploads: [], stream: false }
     assert message("{\"type\": 2, \"invocationId\": \"123\", \"item\": 42}")? == .Item { id: "123", item: .Json(std.json.Value.from_u64(42)) }
     assert message("{\"type\": 3, \"invocationId\": \"123\"}")? == .Completion { id: "123", result: .Json(.Null), error: .None }
     assert message("{\"type\": 3, \"invocationId\": \"123\", \"result\": 42}")? == .Completion { id: "123", result: .Json(std.json.Value.from_u64(42)), error: .None }
@@ -143,7 +143,7 @@ test "what we write can be read, whatever the text" {
         let arg = std.json.Value.Str("${odd[t.uint_span(0, 8)]}x${odd[t.uint_span(0, 8)]}")
         let stream = t.draw<bool>()
         let out = std.bytes.Bytes.new()
-        write_call(mut out, .Some("7"), target, json_list([arg.clone(), .Null, arg.clone()]), stream)
+        write_call(mut out, .Some("7"), target, json_list([arg.clone(), .Null, arg.clone()]), [], stream)
         write_result(mut out, target, bytes(arg.encode()))
         write_failure(mut out, target, target)
         write_cancel(mut out, target)
@@ -152,7 +152,7 @@ test "what we write can be read, whatever the text" {
         let got: Vec<HubMessage> = []
         while (try feed.record(1000)) is .Ok(.Some(raw)) { got.push((try read_message(raw)).ok() ?? { return false }) }
         got == [
-            .Call { id: .Some("7"), target: target.clone(), arguments: [arg.clone(), .Null, arg.clone()], packed: .None, stream }
+            .Call { id: .Some("7"), target: target.clone(), arguments: [arg.clone(), .Null, arg.clone()], packed: .None, uploads: [], stream }
             .Completion { id: target.clone(), result: .Json(arg.clone()), error: .None }
             .Completion { id: target.clone(), result: .Json(.Null), error: .Some(target.clone()) }
             .Cancel { id: target.clone() }

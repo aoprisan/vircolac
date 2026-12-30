@@ -62,6 +62,79 @@ priv fn streams(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { vi
     assert (try slow.next()) == .Err(.Slow)
 }
 
+/// The sum of the numbers below `count` and `start`.
+priv fn summed(c: vircolac.signalr.Client, start: u64, count: u64) fails { vircolac.signalr.Error } {
+    let p = c.start("Sum", [n(start)], 1)?
+    defer c.forget(move p)
+    for i in 0..count { c.push(p.uploads[0], n(i))? }
+    c.finish(p.uploads[0])?
+    assert p.result(limit())? == n(start + count * (count - 1) / 2)
+}
+
+/// Two streams for one method, one of them read only when the other has ended.
+priv fn paired(c: vircolac.signalr.Client) fails { vircolac.signalr.Error } {
+    let p = c.start("Pair", [], 2)?
+    defer c.forget(move p)
+    c.push(p.uploads[1], n(1))?
+    c.push(p.uploads[0], s("a"))?
+    c.push(p.uploads[1], n(2))?
+    c.push(p.uploads[0], s("b"))?
+    c.finish(p.uploads[1])?
+    c.finish(p.uploads[0])?
+    assert p.result(limit())? == s("ab12")
+}
+
+/// The method stops reading after one item.
+priv fn cut_short(c: vircolac.signalr.Client) fails { vircolac.signalr.Error } {
+    let p = c.start("First", [], 1)?
+    defer c.forget(move p)
+    c.push(p.uploads[0], n(7))?
+    assert p.result(limit())? == n(7)
+    assert (try c.push(p.uploads[0], n(8))) == .Err(.Invalid(.Finished))
+    // Far more than the server holds for a method that doesn't read.
+    let q = c.start("First", [], 1)?
+    defer c.forget(move q)
+    for i in 0u64..5000 { if (try c.push(q.uploads[0], n(i))) == .Err(.Invalid(.Finished)) { break } }
+    assert q.result(limit())? == n(0)
+}
+
+priv fn failing(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { vircolac.signalr.Error } {
+    let before = c.invoke("CutOff", [], limit())?.as_u64() ?? 0
+    let p = c.start("Sum", [n(1)], 1)?
+    defer c.forget(move p)
+    c.push(p.uploads[0], n(2))?
+    c.fail_upload(p.uploads[0], "lost the rest")?
+    assert (try p.result(limit())) is .Err(.Failed { reason }) && reason.contains("cut off after 3: lost the rest")
+    // An item that isn't a number.
+    let q = c.start("Sum", [n(1)], 1)?
+    defer c.forget(move q)
+    c.push(q.uploads[0], s("two"))?
+    assert (try q.result(limit())) is .Err(.Failed { reason }) && reason.contains("cut off after 1")
+    // A method without streams, and one that has another number of them.
+    let r = c.start("Add", [n(1), n(2)], 0)?
+    defer c.forget(move r)
+    assert r.result(limit())? == n(3)
+    let t = c.start("Sum", [n(1)], 2)?
+    defer c.forget(move t)
+    assert (try t.result(limit())) is .Err(.Failed { .. })
+    let left = c.start("Sum", [n(1)], 1)?
+    c.forget(move left)
+    // The method hears that we have left.
+    while (c.invoke("CutOff", [], limit())?.as_u64() ?? 0) < before + 3 { std.tasks.sleep(std.time.millis(5)) ?? () }
+}
+
+priv fn both_ways(c: vircolac.signalr.Client, protocol: vircolac.signalr.Protocol) fails { vircolac.signalr.Error } {
+    let e = c.exchange_packed("Reverse", [], 1, 100)?
+    defer c.end(move e)
+    for i in 0u64..50 {
+        c.push_packed(e.uploads[0], .Bin([1, 2, i.to_u8()]))?
+        let want: Vec<u8> = [i.to_u8(), 2, 1]
+        assert e.next_packed_within(limit())? == .Some(if protocol == .MessagePack { msgpack.Value.Bin(want) } else { msgpack.Value.Str(std.enc.base64_str(want, .Standard)) })
+    }
+    c.finish(e.uploads[0])?
+    assert e.next_within(limit())? is .None
+}
+
 priv fn asked(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { vircolac.signalr.Error } {
     scope {
         let answering = fork { answer(c) }
@@ -136,6 +209,14 @@ priv fn run(base: str, protocol: vircolac.signalr.Protocol) needs { vircolac.Tra
 
         streams(c)?
         std.sys.Stdio.eprintln("streams, whole, broken, ended early and too slow: ok")
+
+        summed(c, 5, 20_000)?
+        summed(c, 0, 1)?
+        paired(c)?
+        cut_short(c)?
+        failing(c)?
+        both_ways(c, protocol)?
+        std.sys.Stdio.eprintln("streams to the server, whole, cut short, failed and both ways: ok")
 
         c.invoke("Join", [s("us")], limit())?
         c.send("Say", [s("us"), s("hello")])?

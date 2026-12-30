@@ -2,6 +2,7 @@
 // It speaks JSON and MessagePack.
 // Hubs: /check for everyone, /secret for the token "let-me-in", /away sends clients on to /secret.
 using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -69,6 +70,57 @@ class CheckHub : Hub
         for (var i = 0; i < after; i++) yield return i;
         await Task.Yield();
         throw new HubException("out of data");
+    }
+
+    // Streams from the client.
+    static int cutOff;
+
+    public async Task<long> Sum(int start, IAsyncEnumerable<int> numbers)
+    {
+        long sum = start;
+        try
+        {
+            await foreach (var n in numbers) sum += n;
+        }
+        catch (Exception e)
+        {
+            Interlocked.Increment(ref cutOff);
+            throw new HubException($"cut off after {sum}: {e.Message}");
+        }
+        return sum;
+    }
+
+    /// How many streams have ended with an error.
+    public int CutOff() => cutOff;
+
+    public async Task<string> Pair(ChannelReader<string> words, IAsyncEnumerable<int> numbers)
+    {
+        var text = "";
+        await foreach (var w in words.ReadAllAsync()) text += w;
+        await foreach (var n in numbers) text += n;
+        return text;
+    }
+
+    public async Task<int> First(IAsyncEnumerable<int> numbers)
+    {
+        await foreach (var n in numbers) return n;
+        return -1;
+    }
+
+    public async Task<int> SlowCount(IAsyncEnumerable<int> numbers, int pause)
+    {
+        var count = 0;
+        await foreach (var _ in numbers)
+        {
+            await Task.Delay(pause);
+            count++;
+        }
+        return count;
+    }
+
+    public async IAsyncEnumerable<byte[]> Reverse(IAsyncEnumerable<byte[]> pieces)
+    {
+        await foreach (var p in pieces) yield return p.Reverse().ToArray();
     }
 
     public Task Join(string group) => Groups.AddToGroupAsync(Context.ConnectionId, group);
