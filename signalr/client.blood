@@ -480,7 +480,8 @@ pub fn Client.forget(c: Client, move p: Pending) {
 /// Sends the next item. Waits while `max_pending` bytes are queued, as `send` does.
 ///
 /// Fails with `.Invalid(.Finished)` when the method has ended, which it may do before it has read
-/// everything: its result says more. Success only means that the item was queued.
+/// everything: its result says more. With more than 10 unread items, ASP.NET Core then ends the whole
+/// connection. Success only means that the item was queued.
 pub fn Client.push(c: Client, to: Upload, item: std.json.Value) fails { Error } { push_item(c, to, c.options.protocol.value(item)?)? }
 
 pub fn Client.push_packed(c: Client, to: Upload, item: msgpack.Value) fails { Error } { push_item(c, to, c.options.protocol.packed_value(item)?)? }

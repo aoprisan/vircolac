@@ -91,10 +91,10 @@ priv fn cut_short(c: vircolac.signalr.Client) fails { vircolac.signalr.Error } {
     c.push(p.uploads[0], n(7))?
     assert p.result(limit())? == n(7)
     assert (try c.push(p.uploads[0], n(8))) == .Err(.Invalid(.Finished))
-    // Far more than the server holds for a method that doesn't read.
+    // As many as the server holds. With more, ASP.NET Core drops the connection when the method ends.
     let q = c.start("First", [], 1)?
     defer c.forget(move q)
-    for i in 0u64..5000 { if (try c.push(q.uploads[0], n(i))) == .Err(.Invalid(.Finished)) { break } }
+    for i in 0u64..10 { if (try c.push(q.uploads[0], n(i))) == .Err(.Invalid(.Finished)) { break } }
     assert q.result(limit())? == n(0)
 }
 

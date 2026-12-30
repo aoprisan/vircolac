@@ -466,6 +466,7 @@ priv fn sum(client: vircolac.signalr.Client, numbers: Vec<u64>) -> std.json.Valu
 - `exchange` does the same for a method that also has a stream of results. Read them with `next`, and give the stream back with `client.end`.
 - `fail_upload` ends a stream with an error instead of `finish`. `forget` does that for all streams that are still open, if the method is still running.
 - A method may end before it has read everything. `push` then fails with `.Invalid(.Finished)`, and `result` says how it ended.
+- **A method that ends early can cost you the connection.** If more than 10 items are still unread then, ASP.NET Core 10 fails on the next one and hangs up for good: the client stops with `.Ended`, whatever else it was doing. Other clients get the same. Let the method read its streams to the end, or raise `StreamBufferCapacity`.
 - An item of the wrong type fails the method, not `push`.
 - **A slow method holds up the whole connection.** ASP.NET Core keeps 10 unread items of a stream (`StreamBufferCapacity`) and then reads nothing more from this client until the method goes on. Other calls wait meanwhile, so use a second client for them.
 - A stream ends with its connection: `push` then fails with `.Conn`, and so does `result`.
