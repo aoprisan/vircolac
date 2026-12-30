@@ -1,0 +1,242 @@
+/// One transaction after another, pure: what the coordinator has to be told next, and what its
+/// answers mean. Internal; not `priv` because the client calls it from another file.
+///
+/// Whatever goes wrong before we ask for the commit takes the transaction back. Once we have
+/// asked, only the coordinator knows, so we go on asking until it tells.
+///
+/// After taking one back we ask for a new epoch. A batch that is still on its way somewhere then
+/// can't end up in the next transaction.
+namespace vircolac.kafka
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// This client doesn't use transactions.
+    Off
+    /// We need a number and an epoch, or a new epoch. Asking also ends what an earlier client with
+    /// our id left open, and shuts that client out.
+    Naming
+    Idle
+    Open
+    Committing
+    /// Being taken back.
+    Aborting
+}
+
+pub struct Txn {
+    id: str
+    stage: Stage
+    /// Of the current transaction, or the last.
+    number: u64 = 0
+    name: Option<(i64, i16)> = .None
+    /// The coordinator may know of this transaction.
+    begun: bool = false
+    /// It knows that the group's offsets belong to it.
+    grouped: bool = false
+    /// The group has the offsets.
+    offered: bool = false
+    /// It was asked to commit.
+    sent: bool = false
+    /// The offsets that go with it.
+    marks: Map<Place, Mark>
+    /// How the transaction ended.
+    result: Option<Result<(), Error>> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mark { ticket: u64, offset: i64 }
+
+/// A request to the coordinator, or for `Save` to the group.
+@derive(Eq, Show)
+pub enum Todo {
+    Wait
+    Name(Option<(i64, i16)>)
+    Join(Vec<Place>)
+    JoinGroup
+    Save(Vec<Place>, Vec<i64>)
+    End { commit: bool }
+}
+
+pub fn Txn.new(id: Option<str>) -> Txn {
+    Txn { id: (id ?? "").clone(), stage: if id is .None { .Off } else { .Naming }, marks: Map.new() }
+}
+
+/// Starts a transaction and returns its number. Only when idle.
+pub fn Txn.begin(mut t: Txn) -> u64 {
+    t.number += 1
+    t.stage = .Open
+    t.result = .None
+    t.number
+}
+
+/// Whether a message may be sent now.
+pub fn Txn.admits(t: Txn, out: Outbox) -> Result<(), Error> {
+    if t.stage == .Off { return .Ok(()) }
+    if t.stage != .Open { return .Err(.Invalid(.Transaction)) }
+    if out.doomed is .Some(why) { return .Err(why.clone()) }
+    .Ok(())
+}
+
+/// Notes that a message is dealt with, as part of the transaction. If its partition is somebody
+/// else's by now, that one deals with the message, so our transaction must not count.
+pub fn Txn.mark(mut t: Txn, mut out: Outbox, in: Intake, r: Record) -> bool {
+    if t.stage != .Open || !in.grouped { return false }
+    let at = Place { topic: r.topic.clone(), partition: r.partition }
+    // One that went away and came back starts at the last commit. We would do things twice.
+    let before = t.marks.lookup(at) ?? Mark { ticket: r.ticket, offset: 0 }
+    if in.ticket(at) != .Some(r.ticket) || before.ticket != r.ticket {
+        out.doom(.Refused(refusal(STALE_MEMBER, .None)))
+        return false
+    }
+    t.marks.insert(at, Mark { ticket: r.ticket, offset: std.num.max(before.offset, r.offset + 1) })
+    true
+}
+
+/// The program wants it to count.
+pub fn Txn.commit(mut t: Txn) { if t.stage == .Open { t.stage = .Committing } }
+
+/// The program is done with it. If it wasn't committed, it is taken back.
+pub fn Txn.end(mut t: Txn, mut out: Outbox, mut in: Intake) {
+    if t.stage == .Open || (t.stage == .Committing && !t.sent) { take_back(mut t, mut out, mut in, .Aborted) }
+}
+
+priv fn take_back(mut t: Txn, mut out: Outbox, mut in: Intake, why: Error) {
+    t.stage = .Aborting
+    t.result = .Some(.Err(why.clone()))
+    out.drop_all()
+    in.rewind()
+}
+
+/// Ready for the next one.
+priv fn rest_now(mut t: Txn, mut out: Outbox) {
+    t.stage = .Idle
+    t.begun = false
+    t.grouped = false
+    t.offered = false
+    t.sent = false
+    t.marks = Map.new()
+    out.leave_all()
+}
+
+/// What to do now.
+pub fn Txn.todo(mut t: Txn, mut out: Outbox, mut in: Intake) -> Todo {
+    if t.stage == .Off || t.stage == .Idle { return .Wait }
+    if t.stage == .Naming { return .Name(t.name) }
+    if t.stage == .Committing && !t.sent {
+        if !t.offered {
+            // A partition that has changed hands is read by somebody else, from the last commit on.
+            let lost = false
+            t.marks.for_each { at, m => if in.ticket(at) != .Some(m.ticket) { lost = true } }
+            if lost { out.doom(.Refused(refusal(STALE_MEMBER, .None))) }
+        }
+        if out.doomed is .Some(why) { take_back(mut t, mut out, mut in, why.clone()) }
+    }
+    if t.stage == .Aborting {
+        // Those on their way get their answer first.
+        out.drop_all()
+        if out.is_busy() { return .Wait }
+        if t.begun { return .End { commit: false } }
+        rest_now(mut t, mut out)
+        return .Wait
+    }
+    if !(out.doomed is .None) { return .Wait }
+    let new = out.outside()
+    if !new.is_empty() {
+        t.begun = true
+        return .Join(new)
+    }
+    if t.stage == .Open { return .Wait }
+    if !t.marks.is_empty() && !t.offered {
+        if !t.grouped {
+            t.begun = true
+            return .JoinGroup
+        }
+        let places: Vec<Place> = []
+        let offsets: Vec<i64> = []
+        t.marks.for_each { at, m =>
+            places.push(at.clone())
+            offsets.push(m.offset)
+        }
+        return .Save(places, offsets)
+    }
+    if !out.settled(out.last) { return .Wait }
+    if !t.begun {
+        count_it(mut t, mut out, mut in)
+        return .Wait
+    }
+    t.sent = true
+    .End { commit: true }
+}
+
+priv fn count_it(mut t: Txn, mut out: Outbox, mut in: Intake) {
+    t.marks.for_each { at, m => in.settle(at, m.ticket, m.offset) }
+    t.result = .Some(.Ok(()))
+    rest_now(mut t, mut out)
+}
+
+// Answers. Each returns whether all went well; if not, ask again a little later.
+
+pub fn Txn.joined(mut _t: Txn, mut out: Outbox, places: Vec<Place>, all: Vec<Outcome>) -> bool {
+    let well = true
+    let left = places.clone()
+    for r in all {
+        if !left.contains(r.place) { continue }
+        left.retain({ p => p != r.place })
+        if r.code == 0 {
+            out.enter(r.place)
+            continue
+        }
+        well = false
+        // Another partition is the reason.
+        if r.code == NOT_ATTEMPTED { continue }
+        if !passes(r.code) { out.doom(.Refused(refusal(r.code, .None))) }
+    }
+    well && left.is_empty()
+}
+
+pub fn Txn.group_joined(mut t: Txn, mut out: Outbox, code: i16) -> bool {
+    if code == 0 {
+        t.grouped = true
+        return true
+    }
+    if !passes(code) { out.doom(.Refused(refusal(code, .None))) }
+    false
+}
+
+pub fn Txn.saved(mut t: Txn, mut out: Outbox, places: Vec<Place>, all: Vec<Outcome>) -> bool {
+    let left = places.clone()
+    for r in all {
+        if r.code == 0 {
+            left.retain({ p => p != r.place })
+            continue
+        }
+        // The group has moved on. The next heartbeat tells whether the partition is still ours.
+        if !passes(r.code) && !stale_member(r.code) && r.code != OLD_GENERATION { out.doom(.Refused(refusal(r.code, .None))) }
+    }
+    if left.is_empty() { t.offered = true }
+    left.is_empty()
+}
+
+pub fn Txn.ended(mut t: Txn, mut out: Outbox, mut in: Intake, commit: bool, code: i16) -> bool {
+    if passes(code) { return false }
+    if commit && code == 0 {
+        count_it(mut t, mut out, mut in)
+        return true
+    }
+    if commit {
+        // It took too long, or there is another client with our id. Asking for a new epoch tells
+        // which. Until then, nobody can say what became of the transaction.
+        out.doom(.Refused(refusal(code, .None)))
+        in.rewind()
+    }
+    t.stage = .Naming
+    true
+}
+
+/// Our number and epoch. An answer with an error isn't for here.
+pub fn Txn.named(mut t: Txn, mut out: Outbox, producer: i64, epoch: i16) {
+    t.name = .Some((producer, epoch))
+    // It would have been refused if somebody else had come between, so it wasn't committed.
+    if t.result is .None { t.result = .Some(.Err((out.doomed ?? .Aborted).clone())) }
+    out.name(producer, epoch)
+    rest_now(mut t, mut out)
+}

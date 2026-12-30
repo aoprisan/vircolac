@@ -36,6 +36,11 @@ priv fn with_client<E>(url: str, topic: Option<str>, group: Option<str>, how: vi
 
 priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
     let topic = "vircolac.check.${std.sys.Clock.wall().ns}"
+    basics(url, topic)?
+    in_transactions(url, "$topic.books")?
+}
+
+priv fn basics(url: str, topic: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
     with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c =>
         c.create_topic(vircolac.kafka.Topic { name: topic.clone(), partitions: .Some(4) }, limit())?
         assert (try c.create_topic(vircolac.kafka.Topic { name: topic.clone() }, limit())) is .Err(.Refused(vircolac.kafka.Refusal { code: 36, .. }))
@@ -73,6 +78,132 @@ priv fn run(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rando
         share(url, load, c)?
     }?
     std.sys.Stdio.eprintln("a group remembers, and shares its partitions: ok")
+}
+
+/// Sends one message in a transaction, and ends it like that.
+priv fn book(c: vircolac.kafka.Client, topic: str, text: str, commit: bool) needs { std.sys.Clock } fails { vircolac.kafka.Error } {
+    let t = c.begin(limit())?
+    defer c.end(move t)
+    c.publish(topic, std.bytes.of_str(text))?
+    c.flush(limit())?
+    if commit { c.commit_transaction(t, limit())? }
+}
+
+const MOVES: u64 = 200
+
+/// Reads from partition 0 and writes to partition 1, one message at a time.
+priv fn move_all(c: vircolac.kafka.Client, topic: str) -> u64 needs { std.sys.Clock } fails { vircolac.kafka.Error } {
+    let (done, tries): (u64, u64) = (0, 0)
+    while done < MOVES {
+        let .Some(r) = c.next_within(limit())? else { break }
+        let t = c.begin(limit())?
+        defer c.end(move t)
+        // The others are our own.
+        if r.partition == 0 { c.send(vircolac.kafka.Message { topic: topic.clone(), partition: .Some(1), value: r.value.clone() })? }
+        let _ = c.commit(r)
+        if r.partition != 0 {
+            c.commit_transaction(t, limit())?
+            continue
+        }
+        tries += 1
+        // Every tenth is taken back once, and has to come again.
+        if tries % 10 == 0 { continue }
+        c.commit_transaction(t, limit())?
+        done += 1
+    }
+    tries
+}
+
+priv fn in_transactions(url: str, topic: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+    with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c => c.create_topic(vircolac.kafka.Topic { name: topic.clone(), partitions: .Some(2) }, limit())? }?
+    defer { let _ = try with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c => c.delete_topic(topic, limit())? } }
+    transactions(url, topic)?
+}
+
+priv fn transactions(url: str, topic: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+    let read = vircolac.kafka.Read { topics: [topic.clone()], group: .Some("$topic.mover") }
+    let options = vircolac.kafka.Options { transactions: .Some(topic.clone()), read: .Some(read) }
+    with_client<vircolac.kafka.Error>(url, .None, .None, .None) { c =>
+        for i in 0..MOVES { c.send(vircolac.kafka.Message { topic: topic.clone(), partition: .Some(0), value: .Some(std.bytes.of_str("$i")) })? }
+        c.flush(limit())?
+    }?
+    let first = vircolac.kafka.Client.open(url, options)?
+    defer vircolac.kafka.Client.release(move first)
+    scope {
+        let io = fork { first.run() }
+        defer first.close(move io)
+        let from = std.sys.Clock.now()
+        let tries = move_all(first, topic)?
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        std.sys.Stdio.eprintln("$MOVES messages moved in $tries transactions, $ms ms")
+
+        // The next one with this name takes over, and what is open then doesn't count.
+        let t = first.begin(limit())?
+        defer first.end(move t)
+        first.publish(topic, b"from the first")?
+        first.flush(limit())?
+        let second = vircolac.kafka.Client.open(url, vircolac.kafka.Options { transactions: .Some(topic.clone()) })?
+        defer vircolac.kafka.Client.release(move second)
+        scope {
+            let other = fork { second.run() }
+            defer second.close(move other)
+            book(second, topic, "dropped", false)?
+            book(second, topic, "kept", true)?
+            let huge = vircolac.kafka.Message { topic: topic.clone(), value: .Some(Vec.filled(5_000_000, 7)) }
+            assert (try send_alone(second, huge)) is .Err(.Refused(vircolac.kafka.Refusal { code: 10, .. }))
+            book(second, topic, "kept too", true)?
+        }
+        assert (try first.commit_transaction(t, limit())) is .Err(.Refused(vircolac.kafka.Refusal { code: 47, .. }))
+        assert first.stopped() is .Some(.Refused(_))
+    }
+    walk_away(url, topic)?
+    with_client<vircolac.kafka.Error>(url, .Some(topic.clone()), .None, .None) { c =>
+        // Nobody could read this if the last transaction were still open.
+        c.publish(topic, b"kept as well")?
+        let moved: Vec<str> = []
+        let rest: Vec<str> = []
+        while (try c.next_within(std.time.millis(1500))) is .Ok(.Some(r)) {
+            let text = std.text.from_utf8_lossy(r.value ?? [])
+            if !text.is_empty() && text.byte(0) <= '9' { if r.partition == 1 { moved.push(text) } } else { rest.push(text) }
+        }
+        rest.sort()
+        assert rest == ["kept", "kept as well", "kept too"] && moved.len() == MOVES
+        for i in 0..MOVES { assert moved[i] == "$i" }
+    }?
+    std.sys.Stdio.eprintln("transactions that count and some that don't, each message moved once: ok")
+}
+
+/// Closes the client in the middle of a transaction.
+priv fn walk_away(url: str, topic: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { vircolac.kafka.Error } {
+    let c = vircolac.kafka.Client.open(url, vircolac.kafka.Options { transactions: .Some(topic.clone()) })?
+    defer vircolac.kafka.Client.release(move c)
+    scope {
+        let io = fork { c.run() }
+        match move (try c.begin(limit())) {
+            .Ok(t) => {
+                let sent = try leave_behind(c, topic)
+                c.close(move io)
+                c.end(move t)
+                if sent is .Err(e) { fail e.clone() }
+            }
+            .Err(e) => {
+                c.close(move io)
+                fail e
+            }
+        }
+    }
+}
+
+priv fn leave_behind(c: vircolac.kafka.Client, topic: str) fails { vircolac.kafka.Error } {
+    for p in 0u32..2 { c.send(vircolac.kafka.Message { topic: topic.clone(), partition: .Some(p), value: .Some(b"left behind".to_vec()) })? }
+    c.flush(limit())?
+}
+
+priv fn send_alone(c: vircolac.kafka.Client, m: vircolac.kafka.Message) needs { std.sys.Clock } fails { vircolac.kafka.Error } {
+    let t = c.begin(limit())?
+    defer c.end(move t)
+    c.send(m)?
+    c.commit_transaction(t, limit())?
 }
 
 priv fn everything(c: vircolac.kafka.Client, topic: str) needs { std.sys.Clock } fails { vircolac.kafka.Error } {

@@ -66,6 +66,10 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - `Task.join` doesn't fail, it returns a `Result`: `is .Ok(3)`.
 - Check that a test which kills a broker really did: the client's `reconnects()` has to go up.
 - In Kafka, "not the leader" from a new broker doesn't mean that the old one didn't store the batch. `Outbox` keeps the doubt (`Sending.doubtful`) until a broker settles it; without that, a new producer id doubles messages.
+- A partition can go away and come back within one Kafka transaction. Its messages then come again, so `Txn.mark` compares tickets, or the transaction would do them twice.
+- A Kafka client that reads and writes keeps up to seven connections to one broker. The fake one needs a server task for each.
+- A task that changes the state with `pass_on` rings its own bell. `keep_transactions` takes that ring back, or it spins. Only tests on the VM showed it (`step_budget_exceeded`).
+- A proxy that cuts connections after a number of bytes stops Kafka for good once a single answer is larger than that. Cut by time.
 - An answer about metadata only covers the topics that were asked for. What comes up meanwhile has to stay marked as stale.
 - `with_timeout` counts as parallel code: nothing outside may be changed in it, and what it uses can't be `linear`.
 - `std.sync.WaitFlag.wait_timeout` doesn't let other tasks run on the VM, so simulated tests can't see what a client does while `close` waits. To see values from a test on the VM, use `std.test.assert_eq_str`; `dbg` is refused there.

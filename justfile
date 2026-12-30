@@ -86,6 +86,10 @@ example-kafka-publish topic text:
 example-kafka-consume topic group:
     blood run vircolac.examples.kafka_consume.main -- {{topic}} {{group}}
 
+# Copies a topic, each message exactly once. The id has to differ between copies that run together
+example-kafka-copy from to id:
+    blood run vircolac.examples.kafka_copy.main -- kafka://localhost {{from}} {{to}} {{id}}
+
 # Over TLS: `just kafka-selfcheck kafkas://HOST ca.pem`
 kafka-selfcheck *args:
     blood run vircolac.examples.kafka_selfcheck.main -- {{args}}

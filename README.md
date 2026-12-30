@@ -8,7 +8,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, object store, services, logins with a key, WebSockets |
 | `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect, WebSockets |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
-| `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
+| `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, transactions, consumer groups, compression, SASL, reconnect |
 | `vircolac.iothub` (`iothub/`) | Device client for Azure IoT Hub, on top of `vircolac.mqtt` | Messages both ways, direct methods, device twin, reconnect. **Never tried on a real hub** |
 | `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams both ways, JSON and MessagePack, tokens, redirects, reconnect, resuming a connection, WebSockets, server-sent events and long polling |
 | `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
@@ -366,11 +366,35 @@ Reading:
 - Without a group, the client reads all partitions from `start` on, and nobody remembers how far it got.
 - Messages of transactions that were taken back are left out.
 
+Transactions:
+
+```blood
+/// Reads an order and sends an invoice: both count, or neither.
+priv fn bill(client: vircolac.kafka.Client) needs { std.sys.Clock } fails { vircolac.kafka.Error } {
+    let limit = std.time.seconds(20)
+    let .Some(order) = client.next() else { return }
+    let t = client.begin(limit)?
+    defer client.end(move t)
+    client.publish("invoices", order.value ?? [])?
+    let _ = client.commit(order)
+    client.commit_transaction(t, limit)?
+}
+```
+
+- `Options.transactions` gives the client an id. It then sends and commits only between `begin` and `end`, and everything in between counts together: messages to any topics, and how far the group has read. `end` takes back what `commit_transaction` didn't commit.
+- **Read, handle, send, commit: this way each message is handled exactly once**, as far as it's about Kafka. A mail you send meanwhile isn't taken back.
+- After a transaction that failed, `next` goes back to the last commit and brings the same messages again. So the program just starts over.
+- Each client that runs at the same time needs an id of its own. Another client that opens with the same id takes over, and the first one stops with code 47. Give a program its old id when it restarts: that ends at once what it had left open.
+- **After an error of the kind `.Conn`, `commit_transaction` may still have committed.** Call it again to find out. When you read and send as above, it doesn't matter.
+- Nobody can read past an open transaction, so keep them short. The brokers take back one that is open for longer than `Options.transaction_timeout`.
+- A transaction costs a few round trips, about 30 ms on our test cluster of three brokers. Put many messages into one: `examples/kafka_copy.blood` shows how.
+- Other readers only leave out what was taken back if they ask for committed messages: `isolation.level=read_committed` in most clients.
+
 When a broker goes away, the client finds the new leaders by itself. It gives up only when no broker answers for as long as `Options.reconnect` says, or when a broker is too old. Groups use the protocol of KIP-848, which needs Kafka 4.0. Everything else was made for 3.1 or later, but is only tested with 4.3.
 
 For a login, put the user and password into the URL or the options, and choose `Options.login`: `.Plain`, `.ScramSha256` or `.ScramSha512`.
 
-Not supported: sending in transactions, the older group protocol, seeking, share groups, Kerberos and OAuth.
+Not supported: the older group protocol, seeking, share groups, Kerberos and OAuth.
 
 ## Azure IoT Hub quick start
 

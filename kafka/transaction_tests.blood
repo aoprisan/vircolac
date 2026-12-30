@@ -1,0 +1,322 @@
+/// Transactions against a model of the coordinator, of a group that takes our partition away, and
+/// of the brokers from `outbox_tests.blood`.
+namespace vircolac.kafka
+
+/// What the coordinator, and whoever reads the results, know. The job is to copy the numbers from
+/// 0 to `GOAL` out of one partition, each exactly once.
+priv struct Desk {
+    world: World
+    current: i64 = -1
+    /// Still good for asking for a new one.
+    previous: i64 = -1
+    open: bool = false
+    committed: bool = false
+    entered: Set<Place>
+    /// Copies, and the offset, that nobody can see yet.
+    pending: Vec<u64> = []
+    offer: Option<i64> = .None
+    grouped: bool = false
+    seen: Vec<u64> = []
+    /// The group's.
+    offset: i64 = 0
+}
+
+const GOAL: u64 = 12
+
+priv fn Desk.close(mut d: Desk, commit: bool) {
+    if commit {
+        for n in d.pending { d.seen.push(n) }
+        if d.offer is .Some(o) { d.offset = o }
+    }
+    d.pending = []
+    d.offer = .None
+    d.grouped = false
+    d.open = false
+    d.committed = commit
+    d.entered = Set.new()
+}
+
+priv fn Desk.rename(mut d: Desk) {
+    d.world.given += 1
+    d.previous = d.current
+    d.current = d.world.given
+}
+
+/// Does what the client asks, and returns the error code.
+priv fn Desk.hear(mut d: Desk, name: Option<(i64, i16)>, what: Todo) -> i16 {
+    let me = (name ?? (-1, 0)).0
+    match what {
+        .Name(before) => {
+            if before is .Some((old, _)) && old != d.current && old != d.previous { return BAD_PRODUCER_EPOCH }
+            if d.open {
+                d.close(false)
+                return 51
+            }
+            d.rename()
+            if before is .Some((old, _)) { d.previous = old }
+            0
+        }
+        _ if me != d.current => BAD_PRODUCER_EPOCH,
+        .Join(places) => {
+            d.open = true
+            for p in places { let _ = d.entered.insert(p.clone()) }
+            0
+        }
+        .JoinGroup => {
+            d.open = true
+            d.grouped = true
+            0
+        }
+        .Save(_, offsets) => {
+            if !d.grouped { return 48 }
+            d.offer = .Some(offsets[0])
+            0
+        }
+        .End { commit } => {
+            if d.open {
+                d.close(commit)
+                return 0
+            }
+            if commit == d.committed { 0 } else { 48 }
+        }
+        .Wait => 0,
+    }
+}
+
+/// Lets the client do its next step, with luck from 0 to 9. `false` if it has to stop.
+priv fn Desk.step(mut d: Desk, mut t: Txn, mut o: Outbox, mut in: Intake, luck: u64) -> bool {
+    let what = t.todo(mut o, mut in)
+    if what == .Wait || luck == 0 { return true }
+    let code: i16 = if luck == 2 { 51 } else { d.hear(t.name, what) }
+    if luck == 1 { return true }
+    match what {
+        .Name(_) => {
+            if code == BAD_PRODUCER_EPOCH { return false }
+            if code == 0 { t.named(mut o, d.current, 0) }
+        }
+        .Join(places) => {
+            let all: Vec<Outcome> = []
+            for p in places { all.push(Outcome { place: p.clone(), code, offset: -1, text: .None }) }
+            assert t.joined(mut o, places, all) == (code == 0)
+        }
+        .JoinGroup => assert t.group_joined(mut o, code) == (code == 0),
+        .Save(places, _) => assert t.saved(mut o, places, [Outcome { place: places[0].clone(), code, offset: -1, text: .None }]) == (code == 0),
+        .End { commit } => {
+            // The answer has to fit what the readers see.
+            let done = t.ended(mut o, mut in, commit, code)
+            assert done == (code != 51)
+        }
+        .Wait => {}
+    }
+    true
+}
+
+/// Brokers take only what belongs to an open transaction.
+priv fn Desk.serve(mut d: Desk, mut o: Outbox, node: i32, luck: u64) {
+    let (places, batches) = o.collect(node, 5)
+    if places.is_empty() { return }
+    if luck == 0 { return o.lose(places) }
+    let all: Vec<Outcome> = []
+    for i in 0..places.len() {
+        let b = (try decode_batches(batches[i])).ok() ?? { return assert false }
+        assert b[0].transactional
+        if b[0].producer != d.current || !d.entered.contains(places[i]) {
+            all.push(Outcome { place: places[i].clone(), code: if b[0].producer != d.current { BAD_PRODUCER_EPOCH } else { 48 }, offset: -1, text: .None })
+            continue
+        }
+        let before = match d.world.logs.get_view(places[i]) { .Some(l) => l.values.len(), .None => 0 }
+        all.push(d.world.store(node, places[i], batches[i]))
+        if d.world.logs.get_view(places[i]) is .Some(l) { for v in l.values[before..] { d.pending.push(number_of(std.text.from_utf8_lossy(v)) ?? 0) } }
+    }
+    if luck == 1 { o.lose(places) } else { let _ = o.answered(places, all) }
+    o.events = []
+}
+
+/// Reads ahead, and asks the group where to begin.
+priv fn Desk.feed(d: Desk, mut in: Intake) {
+    let found: Vec<Outcome> = []
+    for at in in.lost_places() { found.push(Outcome { place: at.clone(), code: if d.offer is .None { 0 } else { 88 }, offset: d.offset, text: .None }) }
+    let _ = in.found(found)
+    let (_, wants) = in.wants(1)
+    for w in wants {
+        let texts: Vec<str> = []
+        for n in w.offset.to_u64()..GOAL { texts.push("$n") }
+        if !texts.is_empty() { let _ = in.arrived(wants, [Got { place: w.place.clone(), code: 0, aborted: [], records: stored(texts, 0, w.offset, 0) }]) }
+    }
+}
+
+priv fn copy_all(mut t: std.Tape, rival: bool) -> bool {
+    let d = Desk { world: World.new(), entered: Set.new() }
+    let x = Txn.new(.Some("id"))
+    let o = Outbox.new(400, .None, true)
+    let in = Intake.new(Read { topics: ["t"], group: .Some("g"), ahead: 400 }, 100_000)
+    in.learn(topic(1))
+    in.beaten(beat([0]))
+    let (ours, stopped) = (true, false)
+    // What the copies of the current transaction are, and how many there were before.
+    let (copies, before): (Vec<u64>, u64) = ([], 0)
+    let handled = true
+    for i in 0u64..700 {
+        let ending = i > 100
+        if o.stale { o.learn(d.world.layout(o.wanted())) }
+        match if ending { i % 7 } else { t.uint_span(0, 10) } {
+            0 => if x.stage == .Idle && handled {
+                let _ = x.begin()
+                handled = false
+                copies = []
+                before = d.seen.len()
+            },
+            1 | 2 => if !stopped { stopped = !d.step(mut x, mut o, mut in, if ending { 9 } else { t.uint_span(0, 9) }) },
+            3 => for node in 0i32..3 { d.serve(mut o, node, if ending { 9 } else { t.uint_span(0, 9) }) },
+            4 => d.feed(mut in),
+            5 => for _j in 0..if ending { 3u64 } else { t.uint_span(0, 3) } {
+                if x.stage != .Open || !(x.admits(o) is .Ok(_)) { break }
+                let .Some((r, _)) = in.take() else { break }
+                let n = r.offset.to_u64()
+                let _ = o.publish(Message { topic: ["a", "b"][n % 2].clone(), value: r.value.clone(), partition: .Some((n % 3).to_u32()) })
+                let _ = x.mark(mut o, in, r)
+                copies.push(n)
+            },
+            6 => {
+                x.commit()
+                if ending && x.stage == .Open { x.end(mut o, mut in) }
+            }
+            7 => if t.uint_span(0, 2) == 0 { x.end(mut o, mut in) },
+            // It takes too long, and the coordinator loses patience.
+            8 => if d.open && t.uint_span(0, 3) == 0 {
+                d.close(false)
+                d.rename()
+            },
+            9 => if t.uint_span(0, 2) == 0 {
+                if ours {
+                    in.beaten(beat([]))
+                    ours = false
+                } else {
+                    // Somebody else has had our partition. It can't read past an offer.
+                    if d.offer is .None {
+                        for _j in 0..t.uint_span(0, 2) {
+                            if d.offset >= GOAL.to_i64() { break }
+                            d.seen.push(d.offset.to_u64())
+                            d.offset += 1
+                        }
+                    }
+                    before = d.seen.len()
+                    in.beaten(beat([0]))
+                    ours = true
+                }
+            },
+            _ => if rival && t.uint_span(0, 5) == 0 {
+                d.close(false)
+                d.rename()
+                d.previous = d.current
+            },
+        }
+        if ending && !ours {
+            in.beaten(beat([0]))
+            before = d.seen.len()
+            ours = true
+        }
+        if x.result is .Some(r) && !handled {
+            handled = true
+            let new = d.seen[before..].to_vec()
+            match r {
+                .Ok(_) => { for n in copies { if !d.seen.contains(n) { return false } } }
+                .Err(_) => if ours && !new.is_empty() { return false },
+            }
+        }
+    }
+    // Each number up to the group's offset is there once, however it went.
+    if d.seen.len() != d.offset.to_u64() { return false }
+    for n in 0..d.offset.to_u64() { if !d.seen.contains(n) { return false } }
+    if rival && stopped { return true }
+    !stopped && d.offset == GOAL.to_i64()
+}
+
+test "whatever happens, each message is copied exactly once" { verify.property(seed: 1, trials: 1500) { mut t => copy_all(mut t, false) } }
+
+test "a second client with our id shuts us out and doubles nothing" { verify.property(seed: 2, trials: 1000) { mut t => copy_all(mut t, true) } }
+
+priv fn holding(marked: bool) -> (Txn, Outbox, Intake, Record) {
+    let t = Txn.new(.Some("id"))
+    let o = Outbox.new(400, .None, true)
+    let in = member()
+    t.named(mut o, 1, 0)
+    let _ = t.begin()
+    let r = Record { topic: "", partition: 0, offset: 0, timestamp: 0, key: .None, value: .None, headers: [], ticket: 0 }
+    if in.take() is .Some((x, _)) { r = x.clone() }
+    if marked { let _ = t.mark(mut o, in, r) }
+    (t, o, in, r)
+}
+
+test "a partition that went away and came back dooms the transaction" {
+    let (t, o, in, _) = holding(true)
+    in.beaten(beat([]))
+    in.beaten(beat([0]))
+    let _ = in.found([Outcome { place: Place { topic: "t", partition: 0 }, code: 0, offset: 0, text: .None }])
+    let (_, wants) = in.wants(1)
+    let _ = in.arrived(wants, [Got { place: wants[0].place.clone(), code: 0, aborted: [], records: stored(["0"], 0, 0, 0) }])
+    let .Some((again, _)) = in.take() else { return assert false }
+    // The same message a second time.
+    assert !t.mark(mut o, in, again)
+    assert t.admits(o) == .Err(.Refused(refusal(STALE_MEMBER, .None)))
+    t.commit()
+    let _ = t.todo(mut o, mut in)
+    assert t.result == .Some(.Err(.Refused(refusal(STALE_MEMBER, .None))))
+}
+
+test "goes back only where something was read and not committed" {
+    let (t, o, in, r) = holding(true)
+    let at = Place { topic: "t", partition: 0 }
+    t.commit()
+    assert t.todo(mut o, mut in) == .JoinGroup && t.group_joined(mut o, 0)
+    assert t.todo(mut o, mut in) == .Save([at.clone()], [1])
+    // The group has moved on, but the partition is still ours.
+    assert !t.saved(mut o, [at.clone()], [Outcome { place: at.clone(), code: OLD_GENERATION, offset: -1, text: .None }]) && o.doomed is .None
+    assert t.saved(mut o, [at.clone()], [Outcome { place: at.clone(), code: 0, offset: -1, text: .None }])
+    assert t.todo(mut o, mut in) == .End { commit: true }
+    // Too late to change one's mind.
+    t.end(mut o, mut in)
+    assert t.stage == .Committing && t.ended(mut o, mut in, true, 0) && t.result == .Some(.Ok(()))
+    assert in.unsaved().0.is_empty()
+    let _ = t.begin()
+    t.end(mut o, mut in)
+    assert in.lost_places().is_empty() && in.ticket(at) == .Some(r.ticket)
+    // Nobody had to be told of a transaction with nothing in it.
+    assert t.todo(mut o, mut in) == .Wait && t.stage == .Idle
+    let _ = in.take()
+    let _ = t.begin()
+    t.end(mut o, mut in)
+    assert in.lost_places() == [at.clone()] && !t.mark(mut o, in, r)
+}
+
+test "messages under way get their answer before a transaction is taken back" {
+    let (t, o, in, _) = holding(false)
+    let at = Place { topic: "a", partition: 0 }
+    for _i in 0u64..2 { let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(0) }) }
+    o.learn(World.new().layout(["a"]))
+    let _ = t.todo(mut o, mut in)
+    assert t.joined(mut o, [at.clone()], [Outcome { place: at.clone(), code: 0, offset: -1, text: .None }])
+    let (places, _) = o.collect(0, 0)
+    t.end(mut o, mut in)
+    assert t.todo(mut o, mut in) == .Wait && t.stage == .Aborting
+    // Nobody knows whether it was stored, and it isn't sent again.
+    o.lose(places)
+    assert t.todo(mut o, mut in) == .End { commit: false } && o.settled(2) && o.collect(0, 0).0.is_empty()
+}
+
+test "a refused message dooms the transaction" {
+    let (t, o, in, _) = holding(false)
+    let at = Place { topic: "a", partition: 0 }
+    o.learn(World.new().layout(["a"]))
+    let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(0) })
+    o.learn(World.new().layout(["a"]))
+    assert o.collect(0, 0).0.is_empty() && t.todo(mut o, mut in) == .Join([at.clone()])
+    assert !t.joined(mut o, [at.clone()], []) && t.joined(mut o, [at.clone()], [Outcome { place: at.clone(), code: 0, offset: -1, text: .None }])
+    let (places, _) = o.collect(0, 0)
+    let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(0) })
+    let _ = o.answered(places, [Outcome { place: at.clone(), code: 10, offset: -1, text: .None }])
+    assert t.admits(o) is .Err(.Refused(Refusal { code: 10, .. }))
+    t.commit()
+    assert t.todo(mut o, mut in) == .End { commit: false } && t.result is .Some(.Err(.Refused(Refusal { code: 10, .. })))
+    assert o.settled(2) && t.ended(mut o, mut in, false, 0) && t.todo(mut o, mut in) == .Name(.Some((1, 0)))
+}

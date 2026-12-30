@@ -7,6 +7,13 @@ pub struct Options {
     pub login: Login = .Plain
     /// What to read with `next`, if anything.
     pub read: Option<Read> = .None
+    /// Send in transactions, under this id. Each client that runs at the same time needs its own.
+    /// One that opens with an id in use takes over: the other stops, and what it had open is taken
+    /// back. So give a program the same id again when it restarts.
+    pub transactions: Option<str> = .None
+    /// The brokers take back a transaction that is open for longer. They allow up to 15 minutes
+    /// unless told otherwise. Nobody can read past an open one.
+    pub transaction_timeout: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
     pub compression: Compression = .None
     /// For the TCP connection and, again, for the handshake.
     pub connect_timeout: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
@@ -67,6 +74,8 @@ pub struct Client {
     priv fresh: std.sync.Channel<()>
     /// Rings when a waiting publisher may find room again.
     priv room: std.sync.Channel<()>
+    /// Rings when a transaction may have to go on.
+    priv settle: std.sync.Channel<()>
     priv finished: std.sync.WaitFlag
 }
 
@@ -81,6 +90,7 @@ pub enum Status {
 priv linear struct State {
     out: Outbox
     in: Intake
+    txn: Txn
     nodes: Map<i32, vircolac.Endpoint>
     /// Requests that any broker can answer.
     asks: std.VecDeque<Ask>
@@ -95,6 +105,9 @@ priv linear struct State {
     flushes: Vec<Waiter<()>>
     /// Who waits until the group has a commit.
     saves: Vec<Waiter<()>>
+    /// Who waits for the end of a transaction, and who for a chance to begin one.
+    commits: Vec<Waiter<Result<(), Error>>>
+    begins: Vec<Waiter<()>>
     answers: Vec<Waiter<Result<Vec<u8>, Error>>>
     /// Ring the tasks that send to a broker, and those that fetch from it.
     senders: Vec<Waiter<()>>
@@ -124,6 +137,10 @@ priv linear struct Waiter<T> {
 /// ```
 pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
     let servers = vircolac.Servers.parse(urls, SCHEME) catch { e => fail .Conn(e) }
+    if options.transactions is .Some(id) {
+        let auto = match options.read { .Some(r) => r.auto_commit, .None => false }
+        if id.is_empty() || auto { fail .Invalid(.Transaction) }
+    }
     if options.read is .Some(r) { for t in r.topics { if !is_topic(t) { fail .Invalid(.Topic) } } }
     let raw = std.sys.Random.bytes(8) catch { _ => fail .Conn(.Io { op: "random", reason: "no random bytes" }) }
     let seed: u64 = 0
@@ -136,8 +153,9 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
         seed
         first: std.sync.Mutex.new(.Some(move first))
         state: std.sync.Mutex.new(State {
-            out: Outbox.new(options.max_batch, options.compression)
+            out: Outbox.new(options.max_batch, options.compression, !(options.transactions is .None))
             in: intake
+            txn: Txn.new(options.transactions)
             nodes: Map.new()
             asks: std.VecDeque.new()
             down: .None
@@ -150,6 +168,8 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
             confirms: []
             flushes: []
             saves: []
+            commits: []
+            begins: []
             answers: []
             senders: []
             fetchers: []
@@ -159,6 +179,7 @@ pub fn Client.open(urls: str, options: Options) -> Client needs { vircolac.Trans
         nudge: std.sync.Channel.new(1)
         fresh: std.sync.Channel.new(1)
         room: std.sync.Channel.new(1)
+        settle: std.sync.Channel.new(1)
         finished: std.sync.WaitFlag.new()
     }
 }
@@ -188,8 +209,11 @@ pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sy
     scope {
         let keeper = fork { keep_cluster(c) }
         let group = fork { keep_group(c) }
+        let transactions = fork { keep_transactions(c) }
         staff(c, [])
-        // It still has to commit and to leave. Only then cancel, because that ends every task of the scope.
+        // They still have to commit, to take back and to leave. Only then cancel, because that ends every
+        // task of the scope.
+        let _ = std.tasks.Task.join(move transactions)
         let _ = std.tasks.Task.join(move group)
         std.tasks.Task.cancel(move keeper)
     }
@@ -198,8 +222,8 @@ pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sy
     c.finished.notify_all()
 }
 
-/// Commits what is still to be committed, for at most `close_timeout`, leaves the group and ends
-/// `run`.
+/// Commits what is still to be committed, takes back an open transaction, leaves the group and
+/// ends `run`, all within `close_timeout`.
 ///
 /// Messages without an answer are forgotten: call `flush` first if they matter. `next` answers
 /// `.None` from now on.
@@ -211,13 +235,15 @@ pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) n
 
 /// Frees everything. Call it after `close`.
 pub fn Client.release(move c: Client) needs { vircolac.Transport } {
-    let Client { first, servers, state, look, hire, nudge, fresh, room, finished, .. } = move c
+    let Client { first, servers, state, look, hire, nudge, fresh, room, settle, finished, .. } = move c
     drop_it(std.sync.Mutex.into_inner(move first))
     let _ = std.sync.Mutex.into_inner(move servers)
-    let State { confirms, flushes, saves, answers, senders, fetchers, .. } = std.sync.Mutex.into_inner(move state)
+    let State { confirms, flushes, saves, commits, begins, answers, senders, fetchers, .. } = std.sync.Mutex.into_inner(move state)
     end_all(move confirms)
     end_all(move flushes)
     end_all(move saves)
+    end_all(move commits)
+    end_all(move begins)
     end_all(move answers)
     end_all(move senders)
     end_all(move fetchers)
@@ -226,6 +252,7 @@ pub fn Client.release(move c: Client) needs { vircolac.Transport } {
     std.sync.Channel.release(move nudge)
     std.sync.Channel.release(move fresh)
     std.sync.Channel.release(move room)
+    std.sync.Channel.release(move settle)
     std.sync.WaitFlag.close(move finished)
 }
 
@@ -323,6 +350,7 @@ priv fn enqueue(c: Client, message: Message, note: (mut State, u64) -> () from {
         let sent: Result<Option<u64>, Error> = c.state.with { mut s =>
             if waited { s.waiting -= 1 }
             if s.stopped is .Some(why) { return .Err(why.clone()) }
+            if s.txn.admits(s.out) is .Err(why) { return .Err(why.clone()) }
             if s.out.stored > 0 && s.out.stored + size > c.options.max_pending {
                 s.waiting += 1
                 return .Ok(.None)
@@ -395,7 +423,15 @@ priv fn look_in(c: Client) -> Option<Option<Record>> {
 /// Notes that this message and all before it in its partition are dealt with. The group gets to
 /// know within `commit_every`. `false` if the partition has gone to another reader: that one
 /// starts at the last commit, so it may read this message again.
-pub fn Client.commit(c: Client, r: Record) -> bool { c.state.with { mut s => s.stopped is .None && s.in.commit(r) } }
+///
+/// A client with `Options.transactions` commits only as part of a transaction. Then `false` means
+/// that there is none, or that this one can't be committed any more.
+pub fn Client.commit(c: Client, r: Record) -> bool {
+    c.state.with { mut s =>
+        if !(s.stopped is .None) { return false }
+        if s.txn.stage == .Off { s.in.commit(r) } else { s.txn.mark(mut s.out, s.in, r) }
+    }
+}
 
 /// Waits until the group has everything that was committed before.
 pub fn Client.flush_commits(c: Client, limit: std.time.Duration) fails { Error } {
@@ -412,6 +448,96 @@ pub fn Client.flush_commits(c: Client, limit: std.time.Duration) fails { Error }
         }
     }
     wait_for(c, done, limit)?
+}
+
+// Transactions.
+
+/// A transaction of a client with `Options.transactions`. It has to go to `end`.
+pub linear struct Transaction { priv number: u64 }
+
+/// Begins a transaction, once the last one is over. Everything the client sends and commits from
+/// now on belongs to it: either all of it counts, or nothing.
+///
+/// ```
+/// let t = client.begin(limit)?
+/// defer client.end(move t)
+/// client.publish("orders", b"one")?
+/// client.publish("stock", b"one less")?
+/// client.commit_transaction(t, limit)?
+/// ```
+///
+/// Kafka has no more than one at a time for each id, so tasks that share a client share the
+/// transaction.
+pub fn Client.begin(c: Client, limit: std.time.Duration) -> Transaction needs { std.sys.Clock } fails { Error } {
+    if c.options.transactions is .None { fail .Invalid(.Transaction) }
+    let end = std.sys.Clock.now().to_i64() + limit.ns
+    loop {
+        let bell: std.sync.Channel<()> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move bell)
+        let (number, turn): (u64, u64) = c.state.with { mut s =>
+            if !(s.stopped is .None) {
+                bell.close()
+                return (0, 0)
+            }
+            if s.txn.stage == .Idle { return (s.txn.begin(), 0) }
+            s.counter += 1
+            s.begins.push(Waiter { number: s.counter, sink: bell.sink() })
+            (0, s.counter)
+        }
+        if number > 0 { return Transaction { number } }
+        let got = try wait_for(c, bell, std.time.Duration { ns: end - std.sys.Clock.now().to_i64() })
+        c.state.with { mut s => give_up_on(mut s.begins, turn) }
+        if got is .Err(e) { fail e.clone() }
+    }
+}
+
+/// Waits until all messages of the transaction are stored, and commits it together with what
+/// `commit` was told.
+///
+/// - After an error of the kind `.Conn` nobody knows yet whether it was committed. Unless the client
+///   has stopped, call this again to find out.
+/// - After any other error it wasn't, and `next` goes back to the last commit.
+pub fn Client.commit_transaction(c: Client, t: Transaction, limit: std.time.Duration) fails { Error } {
+    let answer: std.sync.Channel<Result<(), Error>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answer)
+    let turn = c.state.with { mut s =>
+        s.counter += 1
+        if s.txn.number != t.number {
+            let _ = answer.try_send(.Err(.Invalid(.Transaction)))
+        } else if s.txn.result is .Some(r) {
+            let _ = answer.try_send(r.clone())
+        } else if !(s.stopped is .None) {
+            answer.close()
+        } else {
+            s.txn.commit()
+            s.commits.push(Waiter { number: s.counter, sink: answer.sink() })
+            ring(c.settle)
+        }
+        s.counter
+    }
+    let got = answer.recv_timeout(std.num.max(limit.ns, 0).to_u64())
+    c.state.with { mut s => give_up_on(mut s.commits, turn) }
+    match got {
+        .Ok(.Ok(_)) => {}
+        .Ok(.Err(why)) => fail why.clone(),
+        .Err(.Timeout) => fail .Conn(.Timeout),
+        .Err(.Closed) => fail c.stopped() ?? .Conn(.Cancelled),
+    }
+}
+
+/// Takes the transaction back unless it was committed. What was sent in it is never read by
+/// clients that ask for committed messages only, as ours do, and `next` goes back to the last
+/// commit. `begin` waits until that is done.
+///
+/// If `commit_transaction` ran out of time after it had asked for the commit, that goes on.
+pub fn Client.end(c: Client, move t: Transaction) {
+    let Transaction { number } = move t
+    c.state.with { mut s =>
+        if s.txn.number != number || !(s.stopped is .None) { return }
+        s.txn.end(mut s.out, mut s.in)
+        pass_on(c, mut s)
+        ring(c.nudge)
+    }
 }
 
 // Topics.
@@ -532,7 +658,7 @@ priv fn tend(c: Client, mut conn: Option<Connection>, due: bool) -> bool needs {
     }
     let nameless = c.state.with { mut s => s.out.nameless() }
     if nameless {
-        let raw = call_on(mut conn, INIT_PRODUCER, init_producer(), c.options.request_timeout, c.options.max_response)?
+        let raw = call_on(mut conn, INIT_PRODUCER, init_producer(.None, 0, .None), c.options.request_timeout, c.options.max_response)?
         let (code, producer, epoch) = producer_of(raw) catch { e => fail .Protocol(e) }
         if code != 0 && !passes(code) { stop(c, .Refused(refusal(code, .None))) }
         if code != 0 { return false }
@@ -662,7 +788,7 @@ priv fn send_loop(c: Client, node: i32) needs { vircolac.Transport, std.tasks.Ta
             if (try bell.recv()) is .Err(_) { break }
             continue
         }
-        let body = produce(places, batches, millis(c.options.request_timeout))
+        let body = produce(c.options.transactions, places, batches, millis(c.options.request_timeout))
         // The broker gets a little longer than it gives itself.
         let limit = std.time.Duration { ns: c.options.request_timeout.ns + 1_000_000_000 }
         let sent: Result<Vec<Outcome>, Error> = try {
@@ -765,7 +891,7 @@ priv fn keep_group(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.s
         // Nothing to commit and nothing to leave.
         if last && c.state.with({ mut s => s.in.epoch }) == 0 { break }
         let worked: Result<u64, Error> = try {
-            if coordinator is .None { coordinator = .Some(look_up(c, group, mut conn)?) }
+            if coordinator is .None { coordinator = .Some(look_up(c, group, false, mut conn)?) }
             serve_group(c, group, coordinator ?? -1, mut conn, next, last)?
         }
         if last { break }
@@ -795,12 +921,12 @@ priv fn hopeless(e: Error) -> bool {
     match e { .Refused(why) => !passes(why.code), .Unsupported { .. } => true, _ => false }
 }
 
-/// Finds the broker that looks after the group. Any other broker knows.
-priv fn look_up(c: Client, group: str, mut conn: Option<Connection>) -> i32 needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+/// Finds the broker that looks after the group, or after our transactions. Any other broker knows.
+priv fn look_up(c: Client, name: str, transactions: bool, mut conn: Option<Connection>) -> i32 needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
     drop_it(std.mem.replace(mut conn, .None))
     let x = c.servers.with { mut s => s.next() }
     let any = connect(x, c.options, nonce()?)?
-    let got = try call(mut any, FIND_COORDINATOR, find_coordinator(group), c.options.request_timeout, c.options.max_response)
+    let got = try call(mut any, FIND_COORDINATOR, find_coordinator(name, transactions), c.options.request_timeout, c.options.max_response)
     disconnect(move any)
     let raw = match got { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
     let (why, node) = coordinator_of(raw) catch { e => fail .Protocol(e) }
@@ -900,6 +1026,127 @@ priv fn save(c: Client, group: str, node: i32, mut conn: Option<Connection>, lim
     }
 }
 
+// The task for transactions.
+
+/// The shortest wait before asking again. Right after a commit, the brokers take a few milliseconds
+/// to spread the news, and don't begin the next transaction before that.
+const SOON: i64 = 4_000_000
+
+priv fn keep_transactions(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+    let .Some(id) = c.options.transactions else { return }
+    // To the coordinator, and to the one of the group.
+    let (conn, group_conn): (Option<Connection>, Option<Connection>) = (.None, .None)
+    let (coordinator, group_coordinator): (Option<i32>, Option<i32>) = (.None, .None)
+    let wait = SOON
+    loop {
+        let (todo, last) = c.state.with { mut s =>
+            let last = !(s.stopped is .None)
+            if last { s.txn.end(mut s.out, mut s.in) }
+            let todo = s.txn.todo(mut s.out, mut s.in)
+            pass_on(c, mut s)
+            // That rang for us too. Whoever rings holds the state, so nothing gets lost here.
+            let _ = c.settle.try_recv()
+            (todo, last)
+        }
+        // On the way out we only finish what was begun.
+        if last && !(todo is .End { .. }) { break }
+        if todo == .Wait {
+            if (try c.settle.recv()) is .Err(_) && c.stopped() is .None { break }
+            continue
+        }
+        let limit = if last { c.options.close_timeout } else { c.options.request_timeout }
+        let worked: Result<bool, Error> = try {
+            if todo is .Save(places, offsets) {
+                let group = match c.options.read { .Some(r) => r.group ?? "", .None => "" }
+                if group_coordinator is .None { group_coordinator = .Some(look_up(c, group, false, mut group_conn)?) }
+                offer(c, id, group, group_coordinator ?? -1, mut group_conn, places, offsets, limit)?
+            } else {
+                if coordinator is .None { coordinator = .Some(look_up(c, id, true, mut conn)?) }
+                go_on(c, id, coordinator ?? -1, mut conn, todo, limit)?
+            }
+        }
+        if last { break }
+        match worked {
+            .Ok(true) => wait = SOON,
+            .Ok(false) => {
+                if !rest_for(c, std.time.Duration { ns: wait }) && c.stopped() is .None { break }
+                wait = std.num.min(wait * 2, PAUSE.ns)
+            }
+            .Err(e) => {
+                if todo is .Save(_, _) { group_coordinator = .None } else { coordinator = .None }
+                if hopeless(e) {
+                    stop(c, e)
+                    break
+                }
+                if !trouble(c, e) && c.stopped() is .None { break }
+            }
+        }
+    }
+    drop_it(move conn)
+    drop_it(move group_conn)
+}
+
+/// Asks the coordinator for one thing. Returns whether it did it.
+priv fn go_on(c: Client, id: str, node: i32, mut conn: Option<Connection>, todo: Todo, limit: std.time.Duration) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let name = c.state.with { mut s => s.txn.name } ?? (-1, -1)
+    match todo {
+        .Name(before) => {
+            let raw = request(c, node, mut conn, INIT_PRODUCER, init_producer(.Some(id.clone()), millis(c.options.transaction_timeout), before), limit)?
+            let (code, producer, epoch) = producer_of(raw) catch { e => fail .Protocol(e) }
+            if moved_on(code) || (code != 0 && !passes(code)) { fail .Refused(refusal(code, .None)) }
+            if code != 0 { return false }
+            c.state.with { mut s =>
+                s.txn.named(mut s.out, producer, epoch)
+                pass_on(c, mut s)
+            }
+            // What was taken back may have held up the group's offsets.
+            ring(c.nudge)
+            true
+        }
+        .Join(places) => {
+            let raw = request(c, node, mut conn, ADD_PARTITIONS, add_partitions(id, name, places), limit)?
+            let all = committed(raw) catch { e => fail .Protocol(e) }
+            for r in all { if moved_on(r.code) { fail .Refused(refusal(r.code, .None)) } }
+            c.state.with { mut s =>
+                let well = s.txn.joined(mut s.out, places, all)
+                pass_on(c, mut s)
+                well
+            }
+        }
+        .JoinGroup => {
+            let group = match c.options.read { .Some(r) => r.group ?? "", .None => "" }
+            let raw = request(c, node, mut conn, ADD_OFFSETS, add_offsets(id, name, group), limit)?
+            let code = code_of(raw) catch { e => fail .Protocol(e) }
+            if moved_on(code) { fail .Refused(refusal(code, .None)) }
+            c.state.with { mut s => s.txn.group_joined(mut s.out, code) }
+        }
+        .End { commit } => {
+            let raw = request(c, node, mut conn, END_TRANSACTION, end_transaction(id, name, commit), limit)?
+            let code = code_of(raw) catch { e => fail .Protocol(e) }
+            if moved_on(code) { fail .Refused(refusal(code, .None)) }
+            c.state.with { mut s =>
+                let well = s.txn.ended(mut s.out, mut s.in, commit, code)
+                pass_on(c, mut s)
+                well
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Whether to look for another coordinator.
+priv fn moved_on(code: i16) -> bool { code == NOT_COORDINATOR || code == NO_COORDINATOR }
+
+/// Gives the group the offsets that go with the transaction. Returns whether it has them.
+priv fn offer(c: Client, id: str, group: str, node: i32, mut conn: Option<Connection>, places: Vec<Place>, offsets: Vec<i64>, limit: std.time.Duration) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let name = c.state.with { mut s => s.txn.name } ?? (-1, -1)
+    let (member, epoch) = who(c)
+    let raw = request(c, node, mut conn, TXN_OFFSET_COMMIT, txn_offset_commit(id, name, group, member, epoch, places, offsets), limit)?
+    let all = committed(raw) catch { e => fail .Protocol(e) }
+    for r in all { if moved_on(r.code) { fail .Refused(refusal(r.code, .None)) } }
+    c.state.with { mut s => s.txn.saved(mut s.out, places, all) }
+}
+
 // Passing on what happened.
 
 /// Tells everyone concerned. Every change to the outbox ends with this.
@@ -908,9 +1155,14 @@ priv fn pass_on(c: Client, mut s: State) {
     if s.out.stale || s.out.nameless() { ring(c.look) }
     let saves = std.mem.replace(mut s.saves, [])
     std.Vec.drain_with(move saves) { move w => if s.in.saved >= w.number { answer_to(move w, ()) } else { s.saves.push(move w) } }
+    if s.txn.stage != .Off {
+        ring(c.settle)
+        if s.txn.result is .Some(r) { std.Vec.drain_with(std.mem.replace(mut s.commits, [])) { move w => answer_to(move w, r.clone()) } }
+        if s.txn.stage == .Idle { std.Vec.drain_with(std.mem.replace(mut s.begins, [])) { move w => answer_to(move w, ()) } }
+    }
     if s.out.events.is_empty() { return }
     for e in std.mem.replace(mut s.out.events, []) {
-        if e.result is .Err(why) {
+        if e.result is .Err(why) && why != .Aborted {
             s.refused += 1
             s.last_error = .Some(why.clone())
         }
@@ -928,6 +1180,8 @@ priv fn stop(c: Client, why: Error) {
         end_all(std.mem.replace(mut s.confirms, []))
         end_all(std.mem.replace(mut s.flushes, []))
         end_all(std.mem.replace(mut s.saves, []))
+        end_all(std.mem.replace(mut s.commits, []))
+        end_all(std.mem.replace(mut s.begins, []))
         end_all(std.mem.replace(mut s.answers, []))
         end_all(std.mem.replace(mut s.senders, []))
         end_all(std.mem.replace(mut s.fetchers, []))
@@ -937,6 +1191,7 @@ priv fn stop(c: Client, why: Error) {
     c.nudge.close()
     c.fresh.close()
     c.room.close()
+    c.settle.close()
 }
 
 /// A full channel means someone rang already, and a closed one that nobody needs to hear it.

@@ -129,12 +129,14 @@ priv fn ranges_of(raw: [u8]) -> Map<i16, (i16, i16)> fails { ProtocolError } {
 
 // Producing.
 
-priv fn init_producer() -> std.bytes.Bytes {
+/// `id` is for transactions, and `name` what we were called before.
+priv fn init_producer(id: Option<str>, timeout_ms: i32, name: Option<(i64, i16)>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    put_null(mut out)
-    put_i32(mut out, 0)
-    put_i64(mut out, -1)
-    put_i16(mut out, -1)
+    put_maybe(mut out, id)
+    put_i32(mut out, timeout_ms)
+    let (producer, epoch) = name ?? (-1, -1)
+    put_i64(mut out, producer)
+    put_i16(mut out, epoch)
     put_tags(mut out)
     out
 }
@@ -152,9 +154,9 @@ priv fn producer_of(raw: [u8]) -> (i16, i64, i16) fails { ProtocolError } {
 }
 
 /// Waits for all replicas in sync.
-priv fn produce(places: Vec<Place>, batches: Vec<Vec<u8>>, timeout_ms: i32) -> std.bytes.Bytes {
+priv fn produce(id: Option<str>, places: Vec<Place>, batches: Vec<Vec<u8>>, timeout_ms: i32) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    put_null(mut out)
+    put_maybe(mut out, id)
     put_i16(mut out, -1)
     put_i32(mut out, timeout_ms)
     let topics = by_topic(places)
@@ -320,10 +322,11 @@ priv fn offsets_listed(raw: [u8]) -> Vec<Outcome> fails { ProtocolError } {
 
 // Groups.
 
-priv fn find_coordinator(group: str) -> std.bytes.Bytes {
+/// Of a group, or of transactions.
+priv fn find_coordinator(name: str, transactions: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    put_text(mut out, group)
-    put_i8(mut out, 0)
+    put_text(mut out, name)
+    put_bool(mut out, transactions)
     put_tags(mut out)
     out
 }
@@ -408,6 +411,12 @@ priv fn offset_commit(group: str, member: str, epoch: i32, places: Vec<Place>, o
     put_i32(mut out, epoch)
     put_text(mut out, member)
     put_null(mut out)
+    put_offsets(mut out, places, offsets)
+    put_tags(mut out)
+    out
+}
+
+priv fn put_offsets(mut out: std.bytes.Bytes, places: Vec<Place>, offsets: Vec<i64>) {
     let topics = by_topic(places)
     put_count(mut out, topics.len())
     for (topic, at) in topics {
@@ -422,8 +431,6 @@ priv fn offset_commit(group: str, member: str, epoch: i32, places: Vec<Place>, o
         }
         put_tags(mut out)
     }
-    put_tags(mut out)
-    out
 }
 
 priv fn committed(raw: [u8]) -> Vec<Outcome> fails { ProtocolError } {
@@ -491,6 +498,71 @@ priv fn offsets_fetched(raw: [u8]) -> (i16, Vec<Outcome>) fails { ProtocolError 
     skip_tags(mut r)?
     done(r)?
     (code, all)
+}
+
+// Transactions.
+
+priv fn put_producer(mut out: std.bytes.Bytes, name: (i64, i16)) {
+    put_i64(mut out, name.0)
+    put_i16(mut out, name.1)
+}
+
+priv fn add_partitions(id: str, name: (i64, i16), places: Vec<Place>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, id)
+    put_producer(mut out, name)
+    let topics = by_topic(places)
+    put_count(mut out, topics.len())
+    for (topic, at) in topics {
+        put_text(mut out, topic)
+        put_count(mut out, at.len())
+        for i in at { put_i32(mut out, places[i].partition.to_i32()) }
+        put_tags(mut out)
+    }
+    put_tags(mut out)
+    out
+}
+
+priv fn add_offsets(id: str, name: (i64, i16), group: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, id)
+    put_producer(mut out, name)
+    put_text(mut out, group)
+    put_tags(mut out)
+    out
+}
+
+priv fn end_transaction(id: str, name: (i64, i16), commit: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, id)
+    put_producer(mut out, name)
+    put_bool(mut out, commit)
+    put_tags(mut out)
+    out
+}
+
+/// The error code of an answer that has nothing else.
+priv fn code_of(raw: [u8]) -> i16 fails { ProtocolError } {
+    let r = std.bytes.Reader.new(raw)
+    let _ = get_i32(mut r)?
+    let code = get_i16(mut r)?
+    skip_tags(mut r)?
+    done(r)?
+    code
+}
+
+/// The answers to this and to `add_partitions` look like the one to `offset_commit`.
+priv fn txn_offset_commit(id: str, name: (i64, i16), group: str, member: str, epoch: i32, places: Vec<Place>, offsets: Vec<i64>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, id)
+    put_text(mut out, group)
+    put_producer(mut out, name)
+    put_i32(mut out, epoch)
+    put_text(mut out, member)
+    put_null(mut out)
+    put_offsets(mut out, places, offsets)
+    put_tags(mut out)
+    out
 }
 
 // Topics.

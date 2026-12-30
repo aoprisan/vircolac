@@ -1,0 +1,64 @@
+/// Manual: kafka_copy URL FROM TO ID. Copies every message from one topic to another, exactly once:
+/// the copies and the note of how far it got count together or not at all. Start several, each with
+/// an ID of its own, and they share the work. Runs until it is killed.
+namespace vircolac.examples.kafka_copy
+
+const BATCH: u64 = 100
+
+priv fn limit() -> std.time.Duration { std.time.seconds(20) }
+
+/// Copies what there is, up to `BATCH` messages, in one transaction. Returns how many.
+priv fn copy_some(c: vircolac.kafka.Client, to: str) -> u64 needs { std.sys.Clock } fails { vircolac.kafka.Error } {
+    let first = c.next()
+    if first is .None { return 0 }
+    let t = c.begin(limit())?
+    defer c.end(move t)
+    let n: u64 = 0
+    let next = first
+    while next is .Some(r) {
+        c.send(vircolac.kafka.Message { topic: to.clone(), key: r.key.clone(), value: r.value.clone(), headers: r.headers.clone(), partition: .Some(r.partition) })?
+        // If it's somebody else's by now, the transaction can't be committed and says why.
+        let _ = c.commit(r)
+        n += 1
+        next = if n < BATCH { (try c.next_within(std.time.millis(5))).ok() ?? .None } else { .None }
+    }
+    c.commit_transaction(t, limit())?
+    n
+}
+
+priv struct Job { url: str, from: str, to: str, id: str }
+
+priv fn run(j: Job) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.kafka.Error } {
+    let read = vircolac.kafka.Read { topics: [j.from.clone()], group: .Some("copy.${j.from}.${j.to}") }
+    let client = vircolac.kafka.Client.open(j.url, vircolac.kafka.Options { read: .Some(read), transactions: .Some(j.id.clone()), transaction_timeout: limit() })?
+    defer vircolac.kafka.Client.release(move client)
+    scope {
+        let io = fork { client.run() }
+        defer client.close(move io)
+        while client.stopped() is .None {
+            // The messages of a transaction that failed come again.
+            match (try copy_some(client, j.to)) {
+                .Ok(n) => std.sys.Stdio.eprintln("copied $n"),
+                .Err(e) => std.sys.Stdio.eprintln("once more: $e"),
+            }
+        }
+        if client.stopped() is .Some(why) { fail why }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, vircolac.Transport.Tcp } {
+        let args = std.os.args()
+        if args.len() != 4 {
+            std.sys.Stdio.eprintln("usage: kafka_copy URL FROM TO ID")
+            return 2
+        }
+        match (try run(Job { url: args[0].clone(), from: args[1].clone(), to: args[2].clone(), id: args[3].clone() })) {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("kafka_copy: $e")
+                1
+            }
+        }
+    }
+}

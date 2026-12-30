@@ -49,6 +49,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 26. **Server-sent events and long polling in SignalR.** `signalr/requests.blood` has the requests, and `plain_session` in `signalr/client.blood` the tasks. The client takes the first of `Options.ways` that works. Checked with the self-check over each way against ASP.NET Core 10.0, under load with connections cut and servers killed (nothing wrong and nothing run twice), idle for longer than a poll lasts, and with a hub that is busy for longer than the keep-alive.
 
+27. **Kafka transactions.** `kafka/transaction.blood` decides what the coordinator is told next (pure), and `keep_transactions` in `kafka/client.blood` tells it. It uses the older kind of requests, which brokers from 3.1 to 4.x understand, and asks for a new epoch after each transaction that was taken back, so that no late message gets into the next one. Tested against a model of the coordinator and the group, and against three brokers of Kafka 4.3 with `examples/kafka_copy.blood`: copiers killed or frozen, connections cut, brokers killed, and each message copied exactly once.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

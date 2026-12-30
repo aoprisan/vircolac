@@ -24,6 +24,9 @@ pub enum Invalid {
     Topic
     /// A partition the topic doesn't have.
     Partition
+    /// A client with `Options.transactions` sends and commits only inside a transaction, and others
+    /// have none. Nor do transactions go together with `auto_commit`.
+    Transaction
     /// Before 1970.
     Timestamp
     /// A user name or password with a NUL in it.
@@ -41,6 +44,8 @@ pub enum Error {
     Unsupported { api: i16, version: i16 }
     /// A message larger than `Options.max_pending`.
     TooLarge { size: u64, max: u64 }
+    /// The transaction was ended without a commit.
+    Aborted
 }
 
 /// One of Kafka's error codes, and what the broker said about it.
@@ -51,16 +56,19 @@ priv fn refusal(code: i16, move text: Option<str>) -> Refusal { Refusal { code, 
 
 const OFFSET_OUT_OF_RANGE: i16 = 1
 const UNKNOWN_TOPIC: i16 = 3
+const NO_COORDINATOR: i16 = 15
 const NOT_COORDINATOR: i16 = 16
 const BAD_TOPIC: i16 = 17
 const APPEND_UNSURE: i16 = 20
 const TIMED_OUT: i16 = 7
+const OLD_GENERATION: i16 = 22
 const UNKNOWN_MEMBER: i16 = 25
 const TOPIC_DENIED: i16 = 29
 const UNSUPPORTED: i16 = 35
 const OUT_OF_ORDER: i16 = 45
 const DUPLICATE: i16 = 46
 const BAD_PRODUCER_EPOCH: i16 = 47
+const NOT_ATTEMPTED: i16 = 55
 const UNKNOWN_PRODUCER: i16 = 59
 const FENCED_MEMBER: i16 = 110
 const STALE_MEMBER: i16 = 113
@@ -104,12 +112,18 @@ priv fn reason_of(code: i16) -> str {
         44 => "policy violation",
         45 => "out of order sequence number",
         47 => "invalid producer epoch",
+        48 => "invalid transaction state",
+        49 => "the transactional id has expired",
+        50 => "transaction timeout too long",
+        53 => "transactional id authorization failed",
         58 => "login failed",
         59 => "unknown producer id",
         81 => "group is full",
         87 => "invalid message",
+        90 => "another client with the same transactional id has taken over",
         110 => "fenced member",
         113 => "stale member",
+        120 => "the transaction has to be aborted",
         _ => "error $code",
     }
 }

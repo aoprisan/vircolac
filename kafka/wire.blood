@@ -18,6 +18,10 @@ const API_VERSIONS: Api = Api { key: 18, version: 0, flexible: false }
 const CREATE_TOPICS: Api = Api { key: 19, version: 5, flexible: true }
 const DELETE_TOPICS: Api = Api { key: 20, version: 5, flexible: true }
 const INIT_PRODUCER: Api = Api { key: 22, version: 3, flexible: true }
+const ADD_PARTITIONS: Api = Api { key: 24, version: 3, flexible: true }
+const ADD_OFFSETS: Api = Api { key: 25, version: 3, flexible: true }
+const END_TRANSACTION: Api = Api { key: 26, version: 3, flexible: true }
+const TXN_OFFSET_COMMIT: Api = Api { key: 28, version: 3, flexible: true }
 const SASL_AUTHENTICATE: Api = Api { key: 36, version: 1, flexible: false }
 const GROUP_HEARTBEAT: Api = Api { key: 68, version: 0, flexible: true }
 
@@ -161,6 +165,8 @@ priv fn put_text(mut out: std.bytes.Bytes, v: str) {
     put_count(mut out, v.len())
     out.push_str(v)
 }
+
+priv fn put_maybe(mut out: std.bytes.Bytes, v: Option<str>) { match v { .Some(t) => put_text(mut out, t), .None => put_null(mut out) } }
 
 priv fn put_null(mut out: std.bytes.Bytes) { out.push_byte(0) }
 

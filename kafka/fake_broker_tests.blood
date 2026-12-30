@@ -47,6 +47,14 @@ priv struct Broker {
     log: Vec<i16> = []
     connects: u64 = 0
     committed: Vec<i64> = [-1, -1, -1]
+    /// The epoch of the transactional id, whether a transaction is open, and what it did with each.
+    name: i16 = -1
+    open: bool = false
+    ends: Vec<bool> = []
+    /// Offsets that count once it is committed.
+    offered: Vec<i64> = [-1, -1, -1]
+    /// Never answers a request to end a transaction.
+    endless: bool = false
     /// Of the group's only member.
     epoch: i32 = 0
 }
@@ -151,11 +159,15 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
     } else if api == METADATA.key {
         return listing(b)
     } else if api == INIT_PRODUCER.key {
-        b.world.given += 1
+        let plain = get_maybe(mut r)? is .None
+        let _ = r.take(12)
+        let epoch = get_i16(mut r)?
+        let known = plain || epoch == -1 || epoch == b.name
+        if plain { b.world.given += 1 } else if known { b.name += 1 }
         put_i32(mut out, 0)
-        put_i16(mut out, 0)
-        put_i64(mut out, b.world.given)
-        put_i16(mut out, 0)
+        put_i16(mut out, if known { 0 } else { BAD_PRODUCER_EPOCH })
+        put_i64(mut out, if plain { b.world.given } else { 1000 + b.name.to_i64() })
+        put_i16(mut out, if plain { 0 } else { b.name })
         put_tags(mut out)
     } else if api == PRODUCE.key {
         let _ = get_maybe(mut r)?
@@ -165,6 +177,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
             for b0 in decode_batches(raw)? { for x in decode_records(b0, "", 0, 0, 0, 1_000_000)? {
                 let text = std.text.from_utf8_lossy(x.value ?? [])
                 if text == "!fence" { b.epoch += 1 }
+                if text == "!usurp" { b.name += 2 }
                 if text.starts_with("!") && !b.cues.contains(text) { b.cues.push(text) }
             } }
             let o = b.world.store(1, at, raw)
@@ -269,6 +282,63 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
         put_i16(mut out, 0)
         put_tags(mut out)
         put_tags(mut out)
+    } else if api == ADD_PARTITIONS.key {
+        let _ = get_text(mut r)?
+        let _ = get_i64(mut r)?
+        let good = get_i16(mut r)? == b.name
+        if good { b.open = true }
+        put_i32(mut out, 0)
+        let topics = get_count(mut r)?
+        put_count(mut out, topics)
+        for _i in 0..topics {
+            put_text(mut out, get_text(mut r)?)
+            let partitions = get_count(mut r)?
+            put_count(mut out, partitions)
+            for _j in 0..partitions {
+                put_i32(mut out, get_i32(mut r)?)
+                put_i16(mut out, if good { 0 } else { BAD_PRODUCER_EPOCH })
+                put_tags(mut out)
+            }
+            skip_tags(mut r)?
+            put_tags(mut out)
+        }
+        put_tags(mut out)
+    } else if api == ADD_OFFSETS.key {
+        b.open = true
+        put_i32(mut out, 0)
+        put_i16(mut out, 0)
+        put_tags(mut out)
+    } else if api == TXN_OFFSET_COMMIT.key {
+        let _ = get_text(mut r)?
+        let _ = get_text(mut r)?
+        let _ = r.take(8 + 2)
+        let epoch = get_i32(mut r)?
+        let _ = get_text(mut r)?
+        let _ = get_maybe(mut r)?
+        put_i32(mut out, 0)
+        each<ProtocolError>(OFFSET_COMMIT.key, mut r, mut out) { at, offset, _raw, mut out =>
+            if epoch == b.epoch { b.offered[at.partition.to_u64()] = offset }
+            put_i16(mut out, if epoch == b.epoch { 0 } else { OLD_GENERATION })
+            put_tags(mut out)
+        }?
+        put_tags(mut out)
+    } else if api == END_TRANSACTION.key {
+        let _ = get_text(mut r)?
+        let _ = get_i64(mut r)?
+        let good = get_i16(mut r)? == b.name
+        let commit = get_i8(mut r)? == 1
+        if good && b.open {
+            b.ends.push(commit)
+            for p in 0u64..3 {
+                if commit && b.offered[p] >= 0 { b.committed[p] = b.offered[p] }
+                b.offered[p] = -1
+            }
+            b.open = false
+        }
+        put_i32(mut out, 0)
+        put_i16(mut out, if good { 0 } else { BAD_PRODUCER_EPOCH })
+        put_tags(mut out)
+        if b.endless { b.cues.push(HUSH.clone()) }
     } else if api == CREATE_TOPICS.key {
         put_i32(mut out, 0)
         put_count(mut out, 1)
@@ -285,7 +355,7 @@ priv fn answer_to_one(mut b: Broker, api: i16, raw: Vec<u8>) -> Result<std.bytes
 }
 
 /// How many connections it can serve at a time.
-const PLACES: u64 = 5
+const PLACES: u64 = 8
 
 priv fn serve(f: Fake) needs { std.sys.Net, std.tasks.Tasks } {
     loop {
@@ -349,7 +419,7 @@ priv fn with_client<E>(b: Broker, url: str, options: Options, body: Client -> ()
     let f = Fake { listener, broker: std.sync.Mutex.new(b.clone()) }
     defer fake_close(move f)
     scope {
-        let servers = fork { all { serve(f), serve(f), serve(f), serve(f), serve(f) } }
+        let servers = fork { all { serve(f), serve(f), serve(f), serve(f), serve(f), serve(f), serve(f), serve(f) } }
         defer std.tasks.Task.cancel(move servers)
         let c = Client.open(url, options)?
         defer Client.release(move c)
@@ -540,5 +610,91 @@ test "sim: without a broker it gives up when told to" {
         assert why_not(URL, Options {}) is .Some(.Conn(_))
         assert why_not("nats://127.0.0.1", Options {}) is .Some(.Conn(_))
         assert why_not(URL, Options { read: .Some(Read { topics: ["no topic"] }) }) == .Some(.Invalid(.Topic))
+    }
+}
+
+priv fn copying() -> Options { Options { read: .Some(Read { topics: ["a"], group: .Some("g"), commit_every: std.time.millis(50) }), transactions: .Some("id"), request_timeout: std.time.millis(100), close_timeout: std.time.millis(100) } }
+
+/// Reads one message and sends a copy, in a transaction of its own that is committed only if told.
+priv fn copy_one(c: Client, commit: bool) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some(r) = c.next_within(HALF)? else { return -1 }
+    let t = c.begin(HALF)?
+    defer c.end(move t)
+    c.send(Message { topic: "b", partition: .Some(0), value: r.value.clone() })?
+    assert c.commit(r)
+    if commit { c.commit_transaction(t, HALF)? } else { c.flush(HALF)? }
+    r.offset
+}
+
+test "sim: a transaction counts as a whole, or not at all" {
+    provide { Sim } {
+        let b = broker()
+        let _ = b.world.logs.modify(Place { topic: "a", partition: 1 }) { mut l => l.values = [b"x".to_vec(), b"y".to_vec()] }
+        let after = with_client<Error>(b, URL, copying()) { c =>
+            assert copy_one(c, true)? == 0
+            // Taken back, so it comes again.
+            assert copy_one(c, false)? == 1
+            assert copy_one(c, true)? == 1
+            assert c.stopped() is .None && c.refused() == (0, .None)
+        }?
+        assert after.ends == [true, false, true] && after.committed == [-1, 2, -1] && !after.open
+        let .Some(l) = after.world.logs.get_view(Place { topic: "b", partition: 0 }) else { return assert false }
+        assert l.values.len() >= 2 && l.values[l.values.len() - 1] == b"y".to_vec()
+        // Nothing is committed on the side.
+        assert !after.log.contains(OFFSET_COMMIT.key)
+    }
+}
+
+test "sim: a commit without an answer is asked for until it is known" {
+    provide { Sim } {
+        let b = broker()
+        b.endless = true
+        let after = with_client<Error>(b, URL, copying()) { c =>
+            let t = c.begin(HALF)?
+            defer c.end(move t)
+            c.send(to(0, "1"))?
+            assert (try c.commit_transaction(t, std.time.millis(60))) == .Err(.Conn(.Timeout))
+            assert (try c.send(to(0, "2"))) == .Err(.Invalid(.Transaction))
+        }?
+        assert after.ends == [true]
+    }
+}
+
+test "sim: another client with the same id takes over" {
+    provide { Sim } {
+        let _ = with_client<Error>(broker(), URL, copying()) { c =>
+            let t = c.begin(HALF)?
+            defer c.end(move t)
+            c.send(to(0, "!usurp"))?
+            c.flush(HALF)?
+            assert (try c.commit_transaction(t, HALF)) is .Err(.Refused(Refusal { code: 47, .. }))
+            assert c.stopped() is .Some(.Refused(Refusal { code: 47, .. }))
+        }?
+    }
+}
+
+test "sim: nothing goes without a transaction, or around it" {
+    provide { Sim } {
+        let _ = with_client<Error>(broker(), URL, copying()) { c =>
+            assert (try c.send(to(0, "1"))) == .Err(.Invalid(.Transaction))
+            let t = c.begin(HALF)?
+            defer c.end(move t)
+            assert why_no_second(c) == .Some(.Conn(.Timeout))
+            c.commit_transaction(t, HALF)?
+            c.commit_transaction(t, HALF)?
+        }?
+        let _ = with_client<Error>(broker(), URL, Options {}) { c => assert why_no_second(c) == .Some(.Invalid(.Transaction)) }?
+        assert why_not(URL, Options { transactions: .Some("") }) == .Some(.Invalid(.Transaction))
+        assert why_not(URL, Options { transactions: .Some("id"), read: .Some(Read { topics: ["a"], group: .Some("g"), auto_commit: true }) }) == .Some(.Invalid(.Transaction))
+    }
+}
+
+priv fn why_no_second(c: Client) -> Option<Error> needs { std.sys.Clock } {
+    match move (try c.begin(std.time.millis(30))) {
+        .Ok(t) => {
+            c.end(move t)
+            .None
+        }
+        .Err(e) => .Some(e),
     }
 }

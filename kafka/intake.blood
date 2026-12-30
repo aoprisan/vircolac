@@ -59,6 +59,8 @@ pub struct Reading {
     /// Where to go on after a restart, by the program and by the group.
     done: i64 = -1
     committed: i64 = -1
+    /// Behind the last message that the program got.
+    given: i64 = -1
 }
 
 /// `most` is the largest answer.
@@ -226,6 +228,30 @@ pub fn Intake.kept(mut s: Intake, places: Vec<Place>, offsets: Vec<i64>, all: Ve
     well
 }
 
+// For transactions.
+
+/// Tells one time of having a partition from another. `.None` if it isn't ours.
+pub fn Intake.ticket(s: Intake, at: Place) -> Option<u64> { match s.parts.get_view(at) { .Some(p) => .Some(p.ticket), .None => .None } }
+
+/// The group has this offset, as part of a transaction.
+pub fn Intake.settle(mut s: Intake, at: Place, ticket: u64, offset: i64) {
+    let _ = s.parts.modify(at) { mut p =>
+        if p.ticket != ticket { return }
+        p.done = std.num.max(p.done, offset)
+        p.committed = p.done
+    }
+}
+
+/// Goes back to the last commit wherever the program has read further. The group knows it best.
+pub fn Intake.rewind(mut s: Intake) {
+    if !s.grouped { return }
+    for at in s.parts.keys() {
+        s.tickets += 1
+        let ticket = s.tickets
+        let _ = s.parts.modify(at) { mut p => if p.given > p.done { p = Reading { ticket, asked: false, inbox: std.VecDeque.new() } } }
+    }
+}
+
 // Reading.
 
 /// The partitions a broker should look up a beginning for, and those it should send messages of.
@@ -343,6 +369,7 @@ pub fn Intake.take(mut s: Intake) -> Option<(Record, Option<i32>)> {
             if p.inbox.pop_front() is .Some(r) {
                 let full = p.held >= most
                 p.held -= weight(r)
+                p.given = r.offset + 1
                 room = full && p.held < most
                 if auto && r.offset + 1 > p.done {
                     p.done = r.offset + 1

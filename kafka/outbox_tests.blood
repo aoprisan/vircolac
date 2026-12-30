@@ -147,7 +147,7 @@ pub fn World.settle(mut w: World, mut o: Outbox) {
 
 priv fn storm(mut t: std.Tape, forgetful: bool) -> bool {
     let w = World.new()
-    let o = Outbox.new(t.uint_span(100, 400), if t.draw<bool>() { .None } else { .Lz4 })
+    let o = Outbox.new(t.uint_span(100, 400), if t.draw<bool>() { .None } else { .Lz4 }, false)
     let sent: Vec<(u64, str, bool)> = []
     // The answer to a request for metadata, on its way.
     let news: Option<Vec<TopicInfo>> = .None
@@ -235,7 +235,7 @@ priv fn one(topic: str) -> Message { Message { topic: topic.clone(), value: .Som
 
 test "a topic that comes up while we ask for others is looked up too" {
     let w = World.new()
-    let o = Outbox.new(1000, .None)
+    let o = Outbox.new(1000, .None, false)
     let early = w.layout(o.wanted())
     let _ = o.publish(one("a"))
     o.learn(early)
@@ -244,7 +244,7 @@ test "a topic that comes up while we ask for others is looked up too" {
 
 test "an unknown topic fails in the end, and can be tried again" {
     let w = World.new()
-    let o = Outbox.new(1000, .None)
+    let o = Outbox.new(1000, .None, false)
     let _ = o.publish(one("nowhere"))
     for _i in 1..STRIKES { o.learn(w.layout(o.wanted())) }
     assert o.events.is_empty() && o.stale
@@ -257,7 +257,7 @@ test "an unknown topic fails in the end, and can be tried again" {
 
 test "a partition that isn't there" {
     let w = World.new()
-    let o = Outbox.new(1000, .None)
+    let o = Outbox.new(1000, .None, false)
     let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(3) })
     o.learn(w.layout(o.wanted()))
     assert o.events[0].result == .Err(.Invalid(.Partition))
@@ -265,7 +265,7 @@ test "a partition that isn't there" {
 
 test "the count wraps around like the brokers' own" {
     let w = World.new()
-    let o = Outbox.new(1000, .None)
+    let o = Outbox.new(1000, .None, false)
     let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(0) })
     o.learn(w.layout(o.wanted()))
     o.name(1, 0)
@@ -279,7 +279,7 @@ test "the count wraps around like the brokers' own" {
 
 test "messages without a key share a batch, and move on after a while" {
     let w = World.new()
-    let o = Outbox.new(1_000_000, .None)
+    let o = Outbox.new(1_000_000, .None, false)
     o.name(1, 0)
     for _i in 0u64..3 { let _ = o.publish(one("a")) }
     o.learn(w.layout(o.wanted()))

@@ -13,6 +13,12 @@ pub struct Outbox {
     producer: Option<(i64, i16)> = .None
     /// The brokers have lost track of us. Once no batch is in doubt, we need a new name.
     renewing: bool = false
+    /// Everything goes out in transactions, and `transaction.blood` gets us our name.
+    transactional: bool = false
+    /// The partitions that belong to the current one.
+    entered: Set<Place>
+    /// Why it can't be committed.
+    doomed: Option<Error> = .None
 
     topics: Map<str, TopicLane>
     lanes: Map<Place, Lane>
@@ -78,8 +84,8 @@ const STRIKES: u64 = 100
 /// Messages without a key change the partition after this many bytes.
 const STICKY: u64 = 16_384
 
-pub fn Outbox.new(max_batch: u64, compression: Compression) -> Outbox {
-    Outbox { max_batch, compression, topics: Map.new(), lanes: Map.new(), open: Map.new() }
+pub fn Outbox.new(max_batch: u64, compression: Compression, transactional: bool) -> Outbox {
+    Outbox { max_batch, compression, transactional, entered: Set.new(), topics: Map.new(), lanes: Map.new(), open: Map.new() }
 }
 
 /// Takes in a message and returns its number.
@@ -127,6 +133,7 @@ priv fn finish(mut o: Outbox, number: u64, result: Result<Position, Error>) {
     let .Some(size) = o.open.remove(number) else { return }
     o.stored -= size
     while o.low <= o.last && !o.open.contains(o.low) { o.low += 1 }
+    if o.transactional && result is .Err(why) { o.doom(why) }
     o.events.push(Sent { number, result: result.clone() })
 }
 
@@ -193,6 +200,7 @@ priv fn give_up(mut o: Outbox, topic: str, code: i16) {
 
 /// Whether we should ask for a name now.
 pub fn Outbox.nameless(o: Outbox) -> bool {
+    if o.transactional { return false }
     if o.producer is .None { return !o.open.is_empty() }
     if !o.renewing { return false }
     let doubt = false
@@ -220,8 +228,9 @@ pub fn Outbox.collect(mut o: Outbox, node: i32, now: i64) -> (Vec<Place>, Vec<Ve
     let .Some((producer, epoch)) = o.producer else { return (places, batches) }
     let (most, how, renewing) = (o.max_batch, o.compression, o.renewing)
     let total: u64 = 0
+    let (transactional, entered) = (o.transactional, o.entered.clone())
     o.lanes.for_each_mut { at, mut l =>
-        if l.leader != node || total >= MAX_REQUEST { return }
+        if l.leader != node || total >= MAX_REQUEST || (transactional && !entered.contains(at)) { return }
         if l.batch is .Some(b) {
             if b.busy || (renewing && !b.doubtful) { return }
             batches.push(b.raw.clone())
@@ -240,7 +249,7 @@ pub fn Outbox.collect(mut o: Outbox, node: i32, now: i64) -> (Vec<Place>, Vec<Ve
             }
             let plain: Vec<Message> = []
             for q in messages { plain.push(q.message.clone()) }
-            let raw = encode_batch(plain, Origin { producer, epoch, sequence: l.sequence }, how, now)
+            let raw = encode_batch(plain, Origin { producer, epoch, sequence: l.sequence, transactional }, how, now)
             total += raw.len()
             batches.push(raw.clone())
             l.batch = .Some(Sending { messages, raw })
@@ -313,6 +322,14 @@ priv fn one_answer(mut o: Outbox, r: Outcome) -> bool {
         let _ = o.lanes.modify(r.place) { mut x => rest(mut x, doubtful) }
         return false
     }
+    if o.transactional {
+        // None of it can count any more.
+        let gone: Vec<u64> = []
+        for q in b.messages { gone.push(q.number) }
+        let _ = o.lanes.modify(r.place) { mut x => x.batch = .None }
+        for n in gone { finish(mut o, n, .Err(.Refused(refusal(r.code, r.text.clone())))) }
+        return true
+    }
     if r.code == OUT_OF_ORDER || r.code == UNKNOWN_PRODUCER || r.code == BAD_PRODUCER_EPOCH {
         o.renewing = true
         let _ = o.lanes.modify(r.place) { mut x => rest(mut x, false) }
@@ -332,6 +349,45 @@ priv fn one_answer(mut o: Outbox, r: Outcome) -> bool {
         }
     }
     true
+}
+
+// For transactions.
+
+/// The transaction can't be committed any more. The first reason stays.
+pub fn Outbox.doom(mut o: Outbox, why: Error) { if o.doomed is .None { o.doomed = .Some(why.clone()) } }
+
+/// Partitions with messages that don't belong to the transaction yet.
+pub fn Outbox.outside(o: Outbox) -> Vec<Place> {
+    let all: Vec<Place> = []
+    o.lanes.for_each { at, l => if !l.queue.is_empty() && !o.entered.contains(at) { all.push(at.clone()) } }
+    all
+}
+
+pub fn Outbox.enter(mut o: Outbox, at: Place) { let _ = o.entered.insert(at.clone()) }
+
+/// The transaction is over.
+pub fn Outbox.leave_all(mut o: Outbox) {
+    o.entered = Set.new()
+    o.doomed = .None
+}
+
+/// Whether a request has no answer yet.
+pub fn Outbox.is_busy(o: Outbox) -> bool {
+    let busy = false
+    o.lanes.for_each { _at, l => if l.batch is .Some(b) && b.busy { busy = true } }
+    busy
+}
+
+/// Drops all messages except those on their way.
+pub fn Outbox.drop_all(mut o: Outbox) {
+    let gone: Vec<u64> = []
+    o.topics.for_each_mut { _name, mut t => for q in std.mem.replace(mut t.waiting, []) { gone.push(q.number) } }
+    o.lanes.for_each_mut { _at, mut l =>
+        while l.queue.pop_front() is .Some(q) { gone.push(q.number) }
+        let idle = match l.batch { .Some(b) => !b.busy, .None => false }
+        if idle { if std.mem.replace(mut l.batch, .None) is .Some(b) { for q in b.messages { gone.push(q.number) } } }
+    }
+    for n in gone { finish(mut o, n, .Err(.Aborted)) }
 }
 
 /// The brokers that have something to do.

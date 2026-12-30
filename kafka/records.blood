@@ -41,7 +41,7 @@ pub enum Compression { None, Gzip, Snappy, Lz4, Zstd }
 
 /// Who sends a batch, and as which. A broker drops one it has already.
 @derive(Copy, Eq, Show)
-priv struct Origin { producer: i64, epoch: i16, sequence: i32 }
+priv struct Origin { producer: i64, epoch: i16, sequence: i32, transactional: bool = false }
 
 /// Bytes in front of the records.
 const BATCH_HEAD: u64 = 61
@@ -90,7 +90,7 @@ priv fn encode_batch(messages: [Message], by: Origin, compression: Compression, 
     put_i32(mut out, -1)
     put_i8(mut out, 2)
     out.push_u32_be(0)
-    put_i16(mut out, kind)
+    put_i16(mut out, if by.transactional { kind | 0x10 } else { kind })
     put_i32(mut out, messages.len().to_i32() - 1)
     put_i64(mut out, first)
     put_i64(mut out, last)
