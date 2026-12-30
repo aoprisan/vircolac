@@ -9,11 +9,10 @@ pub enum Protocol {
     MessagePack
 }
 
-fn Protocol.handshake(p: Protocol) -> str {
-    match p {
-        .Json => "{\"protocol\":\"json\",\"version\":1}\u{1E}",
-        .MessagePack => "{\"protocol\":\"messagepack\",\"version\":1}\u{1E}",
-    }
+/// Version 2 can resume connections and is the same otherwise.
+fn Protocol.handshake(p: Protocol, resumes: bool) -> str {
+    let name = match p { .Json => "json", .MessagePack => "messagepack" }
+    "{\"protocol\":\"$name\",\"version\":${if resumes { "2" } else { "1" }}}\u{1E}"
 }
 
 /// What the negotiation calls the kind of its frames.
@@ -110,6 +109,14 @@ fn Protocol.write_ping(p: Protocol, mut out: std.bytes.Bytes) {
 
 fn Protocol.write_close(p: Protocol, mut out: std.bytes.Bytes) {
     match p { .Json => write_hub_close(mut out), .MessagePack => push_record(mut out, [0x92, 7, 0xC0]) }
+}
+
+fn Protocol.write_ack(p: Protocol, mut out: std.bytes.Bytes, last: u64) {
+    match p { .Json => write_ack(mut out, last), .MessagePack => pack_number(mut out, 8, last) }
+}
+
+fn Protocol.write_sequence(p: Protocol, mut out: std.bytes.Bytes, first: u64) {
+    match p { .Json => write_sequence(mut out, first), .MessagePack => pack_number(mut out, 9, first) }
 }
 
 fn Content.json(c: Content) -> std.json.Value {

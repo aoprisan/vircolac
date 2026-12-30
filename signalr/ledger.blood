@@ -1,0 +1,143 @@
+/// Who has which message, for a connection that can be resumed. Pure.
+///
+/// Both sides count the messages that belong to calls, from 1 on. Neither sends the number along:
+/// it follows from the order. Each keeps what it sent until the other confirms it, and after a break
+/// says at which number it starts again.
+namespace vircolac.signalr
+
+/// Confirm at the latest after this many bytes. ASP.NET Core stops sending once it holds 100,000.
+const CONFIRM_AFTER: u64 = 32_768
+
+/// Larger ones may reach a method spoiled if the break falls into their middle: ASP.NET Core passes
+/// them on in pieces, and takes the first bytes after the break for the rest.
+const LARGE: u64 = 1_024
+
+priv struct Kept {
+    bytes: Vec<u8>
+    /// An item of a stream.
+    item: bool
+}
+
+/// Internal, though not `priv`: its methods are called from other files.
+struct Ledger {
+    /// Sent or about to be, and not confirmed yet.
+    priv kept: std.VecDeque<Kept>
+    /// Their size.
+    bytes: u64
+    /// The number of the oldest one.
+    priv first: u64
+    /// How many of them went out on this connection.
+    priv sent: u64
+    /// The number of the last one that ever went out.
+    priv out: u64
+    /// Whether the other side may have counted differently. ASP.NET Core 10 doesn't count an item of a
+    /// stream if the method that read it has ended, nor one of the wrong type, and it doesn't say so.
+    /// Going on from there would lose calls or run them twice. Once it has confirmed all that went
+    /// out, both counts are the same again.
+    priv unsure: bool
+    /// The number of the last large one.
+    priv large: u64
+    /// The number of the next message to come.
+    priv next: u64
+    /// The last one that we have seen.
+    priv got: u64
+    /// Bytes that came since we last confirmed any.
+    priv unconfirmed: u64
+    /// Whether to confirm at the next chance.
+    priv due: bool
+    /// The other side still has to say where it starts.
+    priv waiting: bool
+}
+
+fn Ledger.new() -> Ledger {
+    Ledger { kept: std.VecDeque.new(), bytes: 0, first: 1, sent: 0, out: 0, unsure: false, large: 0, next: 1, got: 0, unconfirmed: 0, due: false, waiting: false }
+}
+
+/// `item` says that this is an item of a stream.
+fn Ledger.add(mut l: Ledger, message: Vec<u8>, item: bool) {
+    l.bytes += message.len()
+    if message.len() > LARGE { l.large = l.first + l.kept.len() }
+    l.kept.push_back(Kept { bytes: message.clone(), item })
+}
+
+/// What has to go out on this connection. It counts as sent then.
+fn Ledger.unsent(mut l: Ledger) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for i in l.sent..l.kept.len() {
+        let .Some(m) = l.kept.get(i) else { break }
+        all.push(m.bytes.clone())
+        if m.item { l.unsure = true }
+    }
+    l.sent = l.kept.len()
+    l.out = std.num.max(l.out, l.first + l.sent - 1)
+    // They would only be there to be sent again.
+    if l.unsure { l.drop_until(l.out) }
+    all
+}
+
+/// The other side has everything up to this one.
+fn Ledger.confirmed(mut l: Ledger, last: u64) fails { ProtocolError } {
+    if last > l.out { fail .Message }
+    if last == l.out { l.unsure = false }
+    l.drop_until(last)
+}
+
+fn Ledger.drop_until(mut l: Ledger, last: u64) {
+    while l.first <= last {
+        if l.kept.pop_front() is .Some(m) { l.bytes -= m.bytes.len() }
+        l.first += 1
+        // After a break, a confirmation can come before we have sent anything again.
+        if l.sent > 0 { l.sent -= 1 }
+    }
+}
+
+/// Whether both sides know where to go on.
+fn Ledger.is_sure(l: Ledger) -> bool { !l.unsure }
+
+/// Whether a large message may have got stuck halfway.
+fn Ledger.large_on_the_way(l: Ledger) -> bool { l.large >= l.first }
+
+/// A new connection. Returns the number with which we start.
+fn Ledger.resume(mut l: Ledger) -> u64 {
+    l.sent = 0
+    l.waiting = true
+    // The last confirmation may have been lost.
+    l.due = l.got > 0
+    l.first
+}
+
+/// The number with which the other side starts.
+fn Ledger.starts(mut l: Ledger, at: u64) fails { ProtocolError } {
+    // Beyond that, something is missing. `next` says less: a second break can come while messages that
+    // we have confirmed already are still being repeated.
+    if at == 0 || at > l.got + 1 { fail .Message }
+    l.next = at
+    l.waiting = false
+}
+
+/// Whether a message that came is new. Those that we know already come again after a break.
+fn Ledger.takes(mut l: Ledger, size: u64) -> bool fails { ProtocolError } {
+    if l.waiting { fail .Message }
+    let number = l.next
+    l.next += 1
+    if number <= l.got { return false }
+    l.got = number
+    l.unconfirmed += size
+    if l.unconfirmed >= CONFIRM_AFTER { l.due = true }
+    true
+}
+
+/// Makes `due` true if there is anything to confirm.
+fn Ledger.tick(mut l: Ledger) -> bool {
+    if l.unconfirmed > 0 { l.due = true }
+    l.due
+}
+
+fn Ledger.is_due(l: Ledger) -> bool { l.due }
+
+/// What to confirm now, if it is time.
+fn Ledger.confirm(mut l: Ledger) -> Option<u64> {
+    if !std.mem.replace(mut l.due, false) { return .None }
+    l.unconfirmed = 0
+    .Some(l.got)
+}

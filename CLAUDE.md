@@ -77,6 +77,11 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - .NET's MessagePack is silent about two mistakes: names in the wrong case are ignored, and a text for a `byte[]` gives the bytes of its letters. A date as text is refused.
 - ASP.NET Core reads nothing more from a client whose stream a hub method is too slow for. Other calls on that connection wait, but its own pings go on, so neither side hangs up.
 - If a hub method ends while an 11th unread item of its stream waits, ASP.NET Core 10 drops the connection (`ChannelClosedException` in its log). A self-check mustn't send more than 10 items to a method that stops reading.
+- ASP.NET Core 10 doesn't count a stream item whose stream has ended or whose type is wrong (`StreamBindingFailureMessage`), so after one the numbers for resuming are off and calls get lost or run twice. Only a confirmation of all that went out proves that both sides agree.
+- When resuming, ASP.NET Core puts the start of a message that was cut off in front of what comes next, if its WebSocket frame was larger than its buffer (4 KiB). Hence one frame per message, and `LARGE` in `signalr/ledger.blood`.
+- ASP.NET Core answers 409 while it is still busy with the last attempt to resume. Try again.
+- With `AllowStatefulReconnects`, sending to a group waits for members whose connection is broken. Load tests need a group per client.
+- To test resuming, cut connections after a time, not after a number of bytes: the server confirms once a second, and what is unconfirmed has to fit through one connection.
 - `std.json.Value` holds its lists in a `buf`, not a `Vec`: build them with `std.buf.new()` and read them with `get`.
 - .NET 10 refuses a `CancellationToken` in hub methods that don't stream: the call just fails.
 - In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.

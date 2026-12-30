@@ -10,7 +10,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
 | `vircolac.iothub` (`iothub/`) | Device client for Azure IoT Hub, on top of `vircolac.mqtt` | Messages both ways, direct methods, device twin, reconnect. **Never tried on a real hub** |
-| `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams both ways, JSON and MessagePack, tokens, redirects, reconnect |
+| `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams both ways, JSON and MessagePack, tokens, redirects, reconnect, resuming a connection |
 | `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
@@ -443,7 +443,7 @@ priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.s
 - `invoke` waits for the result of a method. `send` doesn't, and never says if the method failed or doesn't exist.
 - `stream` calls a method that has a stream of results: read them with `next`, then give it back with `client.end`. The server can't be slowed down, so a stream whose reader falls behind by more than `capacity` results ends with `.Slow`.
 - `client.next()` brings what the server calls. If `call.wants_answer()`, the server waits for `client.answer` or `client.refuse`. Beyond `Options.inbox` unread calls, new ones are dropped, counted in `client.dropped()`, and refused if the server waits.
-- **Nothing is repeated or kept when a connection breaks.** What waits fails with `.Conn`, and the method may have run or not. Until the client is back, `send` and `invoke` fail at once. `Event.Back` says that it is: the server sees a new client with a new `connection_id()`, so join groups again and fetch what may have been missed.
+- **Nothing is repeated or kept when a connection breaks**, unless it can be resumed: see below. What waits fails with `.Conn`, and the method may have run or not. Until the client is back, `send` and `invoke` fail at once. `Event.Back` says that it is: the server sees a new client with a new `connection_id()`, so join groups again and fetch what may have been missed.
 - When the server ends the connection for good, the client stops with `.Ended`. ASP.NET Core also does that when a hub calls `Context.Abort()`.
 - **Servers accept messages of up to 32 KiB** unless `MaximumReceiveMessageSize` is set, and hang up on larger ones. The reason they give is the same for every mistake.
 - `Options.token` is sent as `Authorization: Bearer`. `client.login` sets another one for the next connection. If the server sends the client on to another, as Azure SignalR Service does, that one gets neither your token nor your headers, only the token that came with the redirect. That service itself was never tried.
@@ -471,6 +471,22 @@ priv fn sum(client: vircolac.signalr.Client, numbers: Vec<u64>) -> std.json.Valu
 - **A slow method holds up the whole connection.** ASP.NET Core keeps 10 unread items of a stream (`StreamBufferCapacity`) and then reads nothing more from this client until the method goes on. Other calls wait meanwhile, so use a second client for them.
 - A stream ends with its connection: `push` then fails with `.Conn`, and so does `result`.
 
+### Resuming a connection
+
+`Options { resume: .Some(std.time.seconds(15)) }` lets the client go on with the same connection after a short break. The server has to allow it (.NET 8 or later):
+
+```csharp
+app.MapHub<ChatHub>("/chat", o => o.AllowStatefulReconnects = true);
+```
+
+- Calls and streams of results just take longer, and calls made meanwhile wait. Each message arrives once. The id and the groups stay, and there is no `Event.Back`. `client.resumes()` counts these breaks.
+- If the time is up, or the server has forgotten the connection (after 15 seconds, or because it was restarted), the client connects anew: what waits fails with `.Conn`, and `Event.Back` comes. So handle that too.
+- **Not in the middle of a stream to the server.** ASP.NET Core 10 doesn't always count the items of such streams, and going on with the wrong count would lose calls or run them twice. After one, a connection can be resumed again once the server has confirmed everything that was sent. It does so every second, so there has to be a short pause.
+- **In MessagePack, not while a message of more than 1 KiB is unconfirmed.** If the break falls into its middle, the server could fill it up with bytes of the next one. In JSON it notices, and the client connects anew.
+- **On the server, whoever sends to a group may wait for members whose connection is broken**, for some seconds. We saw that hold up other clients with much traffic in a common group.
+- Messages count towards `max_pending` until the server confirms them.
+- With `skip_negotiation` there is nothing to resume.
+
 ### MessagePack
 
 `Options { protocol: .MessagePack }` writes messages in MessagePack instead of JSON: smaller, and with bytes and dates of its own. The server needs the package `Microsoft.AspNetCore.SignalR.Protocols.MessagePack` and `AddSignalR().AddMessagePackProtocol()`. If it doesn't know MessagePack, `Client.open` fails with `.Rejected`, which says so.
@@ -490,7 +506,7 @@ priv fn picture(client: vircolac.signalr.Client, move bytes: Vec<u8>) -> Option<
 - **Nothing is translated from text to bytes or dates.** With MessagePack, .NET refuses a date as text. For a `byte[]` it takes the letters of a text as the bytes, base64 or not, and says nothing.
 - **Names are written as in C#**: `Name`, not `name`. .NET ignores a name in the wrong case without a word.
 
-Not supported: resuming a connection (`UseStatefulReconnect`), server-sent events and long polling, and HTTP redirects (status 3xx).
+Not supported: server-sent events and long polling, and HTTP redirects (status 3xx).
 
 ## Adding it to a project
 

@@ -26,6 +26,19 @@ pub struct Options {
     pub max_message: u64 = 16_777_216
     /// How to come back after losing the server. Set `attempts: 0` to stop instead.
     pub reconnect: vircolac.Reconnect = vircolac.Reconnect {}
+    /// After a break, how long to try to go on with the same connection, as if nothing had happened.
+    /// Then, or if the server has forgotten it, the client connects anew. ASP.NET Core remembers for
+    /// 15 seconds. It has to allow this with `AllowStatefulReconnects`. Not with `skip_negotiation`.
+    pub resume: Option<std.time.Duration> = .None
+}
+
+/// What it takes to come back to a connection.
+priv struct Ticket {
+    at: Address
+    token: str
+    pass: Option<str>
+    /// `pass` is the user's token, not one that came with a redirect.
+    own: bool
 }
 
 /// Enough for a server that sends clients to a service which sends them to a region.
@@ -36,6 +49,8 @@ priv linear struct Connection {
     fd: std.os.Fd
     feed: Feed
     id: str
+    /// If the server agreed to that.
+    ticket: Option<Ticket>
 }
 
 /// Takes bytes in and gives hub messages out.
@@ -94,19 +109,23 @@ priv fn connect(home: Address, token: Option<str>, options: Options) -> Connecti
     let pass = token.clone()
     let id = ""
     let ticket = ""
+    let own = true
+    let resumes = false
     if !options.skip_negotiation {
         let hops: u64 = 0
         loop {
             match negotiate(at, pass, headers_for(home, at, options), options)? {
-                .Here { id: mine, token: found } => {
+                .Here { id: mine, token: found, resumes: may } => {
                     id = mine.clone()
                     ticket = found.clone()
+                    resumes = may && !(options.resume is .None)
                     break
                 }
                 .Elsewhere { url, token: given } => {
                     hops += 1
                     if hops > MOST_REDIRECTS { fail .Rejected { reason: "sent on too often" } }
                     let (next, ours) = next_stop(at, pass, url, given)?
+                    own = own && given is .None && next.same_server(at)
                     at = next
                     pass = ours
                 }
@@ -115,13 +134,39 @@ priv fn connect(home: Address, token: Option<str>, options: Options) -> Connecti
     }
     let fd = dial(at, options)?
     let shaken: Result<Feed, Error> = try {
-        with_timeout(options.connect_timeout) { .Ok(shake_hands(fd, at, ticket, pass, headers_for(home, at, options), options)?) }
+        with_timeout(options.connect_timeout) { 
+            let feed = upgrade(fd, at, ticket, pass, headers_for(home, at, options), options)?
+            shake_hands(fd, mut feed, resumes, options)?
+            .Ok(feed)
+        }
     } catch {
         std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
         e => .Err(e)
     }
     match move shaken {
-        .Ok(feed) => Connection { fd, feed, id },
+        .Ok(feed) => Connection { fd, feed, id, ticket: if resumes { .Some(Ticket { at, token: ticket, pass, own }) } else { .None } },
+        .Err(e) => {
+            vircolac.Transport.close(move fd)
+            fail e
+        }
+    }
+}
+
+/// Goes back to a connection that broke. The server knows us, so there is no handshake.
+priv fn rejoin(home: Address, t: Ticket, token: Option<str>, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+    let pass: Option<str> = if t.own { token.clone() } else { t.pass.clone() }
+    let fd = dial(t.at, options)?
+    let back: Result<Feed, Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(upgrade(fd, t.at, t.token, pass, headers_for(home, t.at, options), options)?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    match move back {
+        .Ok(feed) => {
+            feed.protocol = options.protocol
+            Connection { fd, feed, id: "", ticket: .Some(t.clone()) }
+        }
         .Err(e) => {
             vircolac.Transport.close(move fd)
             fail e
@@ -171,7 +216,7 @@ priv fn dial(at: Address, options: Options) -> std.os.Fd needs { vircolac.Transp
 priv fn negotiate(at: Address, token: Option<str>, headers: Vec<Header>, options: Options) -> Negotiated needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
     let fd = dial(at, options)?
     let body: Result<Vec<u8>, Error> = try {
-        with_timeout(options.connect_timeout) { .Ok(post(fd, at, token, headers)?) }
+        with_timeout(options.connect_timeout) { .Ok(post(fd, at, token, headers, options)?) }
     } catch {
         std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
         e => .Err(e)
@@ -184,9 +229,9 @@ priv fn negotiate(at: Address, token: Option<str>, headers: Vec<Header>, options
 }
 
 /// Asks for a connection and returns the body of the answer.
-priv fn post(fd: std.os.Fd, at: Address, token: Option<str>, headers: Vec<Header>) -> Vec<u8> needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+priv fn post(fd: std.os.Fd, at: Address, token: Option<str>, headers: Vec<Header>, options: Options) -> Vec<u8> needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
     let request = std.bytes.Bytes.new()
-    write_request(mut request, "POST", at.negotiation(), at.host(), token, headers, "Content-Length: 0\r\nConnection: close\r\n")
+    write_request(mut request, "POST", at.negotiation(options.resume is .Some(_)), at.host(), token, headers, "Content-Length: 0\r\nConnection: close\r\n")
     vircolac.write_all(fd, request) catch { e => fail .Conn(e) }
     let frames = vircolac.FrameBuffer.new()
     let head = read_head(fd, mut frames)?
@@ -217,8 +262,8 @@ priv fn read_head(fd: std.os.Fd, mut frames: vircolac.FrameBuffer) -> vircolac.H
     }
 }
 
-/// Upgrades to WebSocket, then agrees on the hub protocol.
-priv fn shake_hands(
+/// Turns the connection into a WebSocket.
+priv fn upgrade(
     fd: std.os.Fd,
     at: Address,
     ticket: str,
@@ -234,8 +279,13 @@ priv fn shake_hands(
     let head = read_head(fd, mut feed.frames)?
     if head.status != 101 { fail .Refused { status: head.status } }
     if !head.upgrades(key) { fail .Protocol(.WebSocket) }
+    feed
+}
+
+/// Agrees on the hub protocol.
+priv fn shake_hands(fd: std.os.Fd, mut feed: Feed, resumes: bool, options: Options) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
     let hello = std.bytes.Bytes.new()
-    vircolac.write_web_frame(mut hello, options.protocol.frame(), std.bytes.of_str(options.protocol.handshake()), random(4)?)
+    vircolac.write_web_frame(mut hello, options.protocol.frame(), std.bytes.of_str(options.protocol.handshake(resumes)), random(4)?)
     vircolac.write_all(fd, hello) catch { e => fail .Conn(e) }
     loop {
         let first = feed.record(options.max_message) catch { e => fail .Protocol(e) }
@@ -243,7 +293,7 @@ priv fn shake_hands(
             let refused = read_handshake(raw) catch { e => fail .Protocol(e) }
             if refused is .Some(reason) { fail .Rejected { reason: reason.clone() } }
             feed.protocol = options.protocol
-            return feed
+            return
         }
         let turn = feed.turn(options.max_message) catch { e => fail .Protocol(e) }
         match turn {

@@ -165,7 +165,7 @@ test "sim: an upload that waits for room notices that the method has ended" {
             let refused = scope {
                 let waiting = fork { (try c.push(to, num(1))).err() }
                 std.tasks.sleep(std.time.millis(5)) ?? ()
-                arrived(c, .Completion { id: "1", result: .Json(.Null), error: .None })
+                arrived(c, .Completion { id: "1", result: .Json(.Null), error: .None }, 0) ?? ()
                 let _ = next_batch(c, false)
                 std.tasks.Task.join(move waiting) is .Ok(.Some(.Invalid(.Finished)))
             }

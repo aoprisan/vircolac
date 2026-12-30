@@ -24,7 +24,7 @@ app.MapPost("/away/negotiate", (HttpContext context) => new
     url = $"{context.Request.Scheme}://{context.Request.Host}/secret?from=away",
     accessToken = "let-me-in",
 });
-app.MapHub<CheckHub>("/check");
+app.MapHub<CheckHub>("/check", o => o.AllowStatefulReconnects = true);
 app.MapHub<CheckHub>("/secret");
 app.Run();
 
@@ -130,6 +130,8 @@ class CheckHub : Hub
     public Task<string> Ask(string text) => Clients.Caller.InvokeAsync<string>("Answer", text, Context.ConnectionAborted);
 
     public void HangUp() => Context.Abort();
+    /// Cuts the connection without a word, as a broken network does.
+    public void Cut() => Context.GetHttpContext()!.Abort();
 }
 
 public record Place(string Name, int X, double[] Marks);

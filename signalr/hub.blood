@@ -21,6 +21,10 @@ priv enum HubMessage {
     Cancel { id: str }
     Ping
     Close { reason: str, again: bool }
+    /// Whoever sent it has all our messages up to this one.
+    Ack { last: u64 }
+    /// Whoever sent it starts again with this one.
+    Sequence { first: u64 }
     /// Of a kind that a later version may bring.
     Unknown
 }
@@ -52,8 +56,20 @@ priv fn read_message(raw: [u8]) -> HubMessage fails { ProtocolError } {
             let again = if member(v, "allowReconnect") is .Some(a) { a.as_bool() ?? { fail .Message } } else { false }
             .Close { reason: read_text(v, "error")? ?? "", again }
         }
+        8 => .Ack { last: read_number(v)? },
+        9 => .Sequence { first: read_number(v)? },
         _ => .Unknown,
     }
+}
+
+priv fn read_number(v: std.json.Value) -> u64 fails { ProtocolError } {
+    let .Some(n) = member(v, "sequenceId") else { fail .Message }
+    n.as_u64() ?? { fail .Message }
+}
+
+/// Whether a message belongs to a call. Only those are counted.
+priv fn counts(m: HubMessage) -> bool {
+    match m { .Call { .. } | .Item { .. } | .Completion { .. } | .Cancel { .. } => true, _ => false }
 }
 
 priv fn read_call(v: std.json.Value, stream: bool) -> HubMessage fails { ProtocolError } {
@@ -150,11 +166,22 @@ priv fn write_hub_close(mut out: std.bytes.Bytes) {
     out.push_byte(END)
 }
 
+priv fn write_ack(mut out: std.bytes.Bytes, last: u64) {
+    out.push_str("{\"type\":8,\"sequenceId\":$last}")
+    out.push_byte(END)
+}
+
+priv fn write_sequence(mut out: std.bytes.Bytes, first: u64) {
+    out.push_str("{\"type\":9,\"sequenceId\":$first}")
+    out.push_byte(END)
+}
+
 /// What the server makes of the wish to connect.
 @derive(Eq, Show)
 priv enum Negotiated {
     /// `token` goes into the URL of the WebSocket. `id` is how others know this connection.
-    Here { id: str, token: str }
+    /// `resumes` says that the server would keep the connection for a while after a break.
+    Here { id: str, token: str, resumes: bool }
     /// Ask over there, with this token if there is one.
     Elsewhere { url: str, token: Option<str> }
 }
@@ -168,7 +195,8 @@ priv fn read_negotiation(raw: [u8], format: str) -> Negotiated fails { Error } {
     let .Some(all) = member(v, "availableTransports") else { fail .Protocol(.Negotiation) }
     if !offers(all, format) { fail .NoWebSockets }
     // Servers before version 1 have only the one name.
-    .Here { id: id.clone(), token: named(v, "connectionToken")? ?? id }
+    let resumes = if member(v, "useStatefulReconnect") is .Some(r) { r.as_bool() ?? false } else { false }
+    .Here { id: id.clone(), token: named(v, "connectionToken")? ?? id, resumes }
 }
 
 priv fn named(v: std.json.Value, name: str) -> Option<str> fails { Error } { read_text(v, name) catch { _ => fail .Protocol(.Negotiation) } }

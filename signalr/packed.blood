@@ -116,6 +116,12 @@ priv fn read_fields(raw: [u8], max: u64) -> HubMessage fails { ProtocolError, ms
             }
             .Close { reason, again }
         }
+        8 | 9 => {
+            if count < 2 { fail ProtocolError.Message }
+            used = 2
+            let n = r.read_uint64()?
+            if kind == 8 { .Ack { last: n } } else { .Sequence { first: n } }
+        }
         _ => .Unknown,
     }
     // Later versions may add more.
@@ -191,6 +197,15 @@ priv fn pack_failure(mut out: std.bytes.Bytes, id: str, reason: str) {
 
 priv fn pack_cancel(mut out: std.bytes.Bytes, id: str) {
     let w = start(3, 5, .Some(id.clone()))
+    push_record(mut out, msgpack.Writer.finish(move w))
+}
+
+/// `kind` is 8 for an `Ack` and 9 for a `Sequence`.
+priv fn pack_number(mut out: std.bytes.Bytes, kind: u8, n: u64) {
+    let w = msgpack.Writer.new()
+    w.write_array_len(2)
+    w.write_uint8(kind)
+    w.write_uint64(n)
     push_record(mut out, msgpack.Writer.finish(move w))
 }
 

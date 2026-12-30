@@ -1,0 +1,340 @@
+/// Connections that survive a break.
+namespace vircolac.signalr
+
+const BRIEF: std.time.Duration = std.time.Duration { ns: 40_000_000 }
+
+priv fn resuming(protocol: Protocol) -> Options { Options { protocol, reconnect: SOON, resume: .Some(HALF) } }
+
+test "a ledger keeps what isn't confirmed" {
+    let l = Ledger.new()
+    for b in 1u8..5 { l.add([b], false) }
+    assert l.unsent() == [[1u8], [2u8], [3u8], [4u8]] && l.unsent().is_empty() && l.bytes == 4
+    l.confirmed(2)?
+    l.add([5], false)
+    assert l.bytes == 3 && l.resume() == 3 && l.unsent() == [[3u8], [4u8], [5u8]]
+    // Old news, then something that never went out.
+    l.confirmed(1)?
+    l.add([6], false)
+    assert (try l.confirmed(6)) == .Err(.Message) && l.bytes == 4
+    l.confirmed(5)?
+    assert l.resume() == 6
+}
+
+test "a confirmation may come before anything is sent again" {
+    let l = Ledger.new()
+    for b in 1u8..5 { l.add([b], false) }
+    let _ = l.unsent()
+    assert l.resume() == 1
+    l.confirmed(3)?
+    assert l.unsent() == [[4u8]] && l.bytes == 1
+    l.confirmed(4)?
+    assert l.bytes == 0 && l.resume() == 5
+}
+
+test "a ledger isn't sure of the count after an item until all is confirmed" {
+    let l = Ledger.new()
+    l.add([1], false)
+    let _ = l.unsent()
+    l.add([2], true)
+    // It isn't out yet.
+    assert l.is_sure() && l.unsent() == [[2u8]] && !l.is_sure() && l.bytes == 0
+    l.add([3], false)
+    assert l.unsent() == [[3u8]] && l.unsent().is_empty() && l.bytes == 0
+    // The other side has left one out, or isn't there yet.
+    l.confirmed(2)?
+    assert !l.is_sure()
+    l.add([4], false)
+    l.confirmed(3)?
+    assert l.is_sure() && l.unsent() == [[4u8]] && l.is_sure() && l.bytes == 1 && l.resume() == 4
+}
+
+test "a ledger knows what came before" {
+    let l = Ledger.new()
+    assert l.confirm() is .None && !l.tick()
+    assert l.takes(10)? && l.takes(10)? && !l.is_due() && l.tick()
+    assert l.confirm() == .Some(2) && l.confirm() is .None && !l.tick()
+    let _ = l.resume()
+    assert l.confirm() == .Some(2)
+    // Nothing counts before we know the number.
+    assert (try l.takes(1)) == .Err(.Message)
+    assert (try l.starts(0)) == .Err(.Message) && (try l.starts(4)) == .Err(.Message)
+    l.starts(2)?
+    assert !l.takes(1)? && l.takes(1)? && l.takes(CONFIRM_AFTER)? && l.is_due() && l.confirm() == .Some(4)
+    // The other side repeats all four, but the connection breaks again after the first. By then it
+    // may know that we have them.
+    l.starts(1)?
+    assert !l.takes(1)?
+    l.starts(5)?
+    assert l.takes(1)?
+}
+
+test "a ledger knows large messages on the way" {
+    let l = Ledger.new()
+    l.add([1], false)
+    assert !l.large_on_the_way()
+    l.add(std.Vec.filled(2_000, 1u8), false)
+    l.add([1], false)
+    let _ = l.unsent()
+    l.confirmed(1)?
+    assert l.large_on_the_way()
+    l.confirmed(2)?
+    assert !l.large_on_the_way()
+}
+
+test "two ledgers get everything across once and in order, wherever it breaks" {
+    verify.property(seed: 7, trials: 300) { mut t =>
+        let from = Ledger.new()
+        let to = Ledger.new()
+        let queued: u64 = 0
+        let arrived: Vec<u8> = []
+        for _round in 0..t.uint_span(1, 8) {
+            for _i in 0..t.uint_span(0, 6) {
+                from.add([queued.to_u8()], false)
+                queued += 1
+            }
+            let line = from.unsent()
+            for i in 0..t.uint_span(0, line.len()) {
+                let new = (try to.takes(1)).ok() ?? { return false }
+                if new { arrived.push(line[i][0]) }
+                let _ = to.tick()
+                let lost = t.draw<bool>()
+                if to.confirm() is .Some(n) && !lost { if (try from.confirmed(n)) is .Err(_) { return false } }
+            }
+            let first = from.resume()
+            let _ = to.resume()
+            if (try to.starts(first)) is .Err(_) { return false }
+        }
+        for m in from.unsent() { if (try to.takes(1)).ok() ?? { return false } { arrived.push(m[0]) } }
+        if arrived.len() != queued { return false }
+        for i in 0..arrived.len() { if arrived[i].to_u64() != i { return false } }
+        true
+    }
+}
+
+/// Breaks in both directions, and streams that were open all along.
+priv fn breaks(c: Client) fails { Error } {
+    let sum = c.start("Sum", [], 1)?
+    defer c.forget(move sum)
+    let s = c.stream("Endless", [num(3)], 5)?
+    defer c.end(move s)
+    assert s.next()? == .Some(num(0))
+    assert (try c.invoke(SWALLOW, [num(5)], HALF)) == .Ok(num(5))
+    assert s.next()? == .Some(num(1))
+    assert (try c.invoke(MISS, [num(6)], HALF)) == .Ok(num(6))
+    assert s.next()? == .Some(num(2))
+    for i in 1u64..4 { c.push(sum.uploads[0], num(i))? }
+    c.finish(sum.uploads[0])?
+    assert sum.result(HALF)? == num(6) && echo(c, 7)
+    assert c.resumes() == 2 && c.reconnects() == 0 && c.connection_id() == "id0" && c.status() is .Connected
+    // Nobody has to know.
+    assert (try c.next_within(std.time.millis(5))) == .Err(.Conn(.Timeout))
+}
+
+test "sim: a break loses nothing and repeats nothing" {
+    provide { Sim } {
+        for silent in [false, true] {
+            let w = with_client<Error>(World { resumes: true, silent }, resuming(.Json)) { c => breaks(c)? }?
+            assert w.rejoined == 2 && w.connections == 1 && w.goodbye
+            assert calls(w, SWALLOW) == 1 && calls(w, MISS) == 1 && calls(w, "Sum") == 1 && calls(w, "Echo") == 1
+            assert w.requests[0] == "POST /hub/negotiate?negotiateVersion=1&useStatefulReconnect=true HTTP/1.1"
+            assert w.requests[2] == "GET /hub?id=to%2Fken HTTP/1.1" && w.requests.len() == 4
+        }
+    }
+}
+
+test "sim: a break loses nothing in MessagePack either" {
+    provide { Sim } {
+        let w = with_client<Error>(World { resumes: true }, resuming(.MessagePack)) { c => breaks(c)? }?
+        assert w.rejoined == 2 && w.connections == 1 && calls(w, SWALLOW) == 1 && calls(w, MISS) == 1
+    }
+}
+
+/// Items of streams make the count uncertain until the server has confirmed everything.
+priv fn after_items(c: Client, wait: bool) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let sum = c.start("Sum", [], 1)?
+    defer c.forget(move sum)
+    c.push(sum.uploads[0], num(1))?
+    if wait { std.tasks.sleep(std.time.millis(20)) ?? () }
+    let end = try c.invoke(SWALLOW, [num(5)], HALF)
+    assert end == (if wait { .Ok(num(5)) } else { .Err(.Conn(.Closed)) })
+    c.resumes()
+}
+
+test "sim: doesn't resume while the count is uncertain" {
+    provide { Sim } {
+        let _ = with_client<Error>(World { resumes: true }, resuming(.Json)) { c => assert after_items(c, true)? == 1 }?
+        let w = with_client<Error>(World { resumes: true, silent: true }, resuming(.Json)) { c => assert after_items(c, false)? == 0 }?
+        assert w.rejoined == 0
+    }
+}
+
+/// Calls something that breaks the connection, and waits until the client has noticed.
+priv fn cut(c: Client) needs { std.tasks.Tasks } fails { Error } {
+    c.send(QUIT, [])?
+    for _i in 0..100 {
+        if !(c.status() is .Connected) { return }
+        std.tasks.sleep(std.time.millis(1)) ?? ()
+    }
+    assert false
+}
+
+test "sim: calls wait while the server can't be reached" {
+    provide { Sim } {
+        let w = with_client<Error>(World { resumes: true, blocked: 3 }, resuming(.Json)) { c =>
+            cut(c)?
+            assert c.stopped() is .None && echo(c, 1) && c.resumes() == 1
+        }?
+        assert w.rejoined == 1 && w.connections == 1 && w.requests.len() == 6
+    }
+}
+
+/// What waits fails, and the client connects anew.
+priv fn starts_over(c: Client) fails { Error } {
+    let s = c.start("Sum", [], 1)?
+    defer c.forget(move s)
+    c.send(QUIT, [])?
+    assert (try s.result(HALF)) == .Err(.Conn(.Closed))
+    assert c.next_within(HALF)? == .Some(.Back { id: "id1" }) && echo(c, 1)
+    assert c.resumes() == 0 && c.reconnects() == 1
+    assert (try c.push(s.uploads[0], num(1))) == .Err(.Conn(.Closed))
+}
+
+test "sim: connects anew if the server has forgotten us" {
+    provide { Sim } {
+        let w = with_client<Error>(World { resumes: true, forgets: true }, resuming(.Json)) { c => starts_over(c)? }?
+        assert w.connections == 2 && w.rejoined == 0
+    }
+}
+
+test "sim: connects anew when the time to resume is up" {
+    provide { Sim } {
+        // Slow enough that the attempts don't run out first.
+        let slow = vircolac.Reconnect { first: std.time.millis(20), most: std.time.millis(20), attempts: 5 }
+        let w = with_client<Error>(World { resumes: true, blocked: 1_000 }, Options { reconnect: slow, resume: .Some(BRIEF) }) { c => starts_over(c)? }?
+        assert w.connections == 2 && w.rejoined == 0
+    }
+}
+
+test "sim: a server that can't resume gets the usual connection" {
+    provide { Sim } {
+        let w = with_client<Error>(World {}, resuming(.Json)) { c => starts_over(c)? }?
+        assert w.connections == 2 && w.rejoined == 0
+        // And one that could isn't asked to, unless the user wants it.
+        let w = with_client<Error>(World { resumes: true }, Options { reconnect: SOON }) { c => starts_over(c)? }?
+        assert w.connections == 2 && w.rejoined == 0
+    }
+}
+
+test "sim: numbers that can't be end the connection for good" {
+    provide { Sim } {
+        let w = with_client<Error>(World { resumes: true }, resuming(.Json)) { c =>
+            c.send(MISCOUNT, [])?
+            assert c.next_within(HALF)? == .Some(.Back { id: "id1" }) && c.resumes() == 0 && echo(c, 1)
+        }?
+        assert w.connections == 2 && w.rejoined == 0
+    }
+}
+
+test "sim: large packed messages on the way rule out resuming" {
+    provide { Sim } {
+        let large = "x".repeat(2_000)
+        let w = with_client<Error>(World { resumes: true, silent: true }, resuming(.MessagePack)) { c =>
+            c.send("Note", [.Str(large.clone())])?
+            c.send(QUIT, [])?
+            assert c.next_within(HALF)? == .Some(.Back { id: "id1" }) && c.resumes() == 0
+        }?
+        assert w.rejoined == 0
+        // In JSON, half a message can't pass for a whole one.
+        let w = with_client<Error>(World { resumes: true, silent: true }, resuming(.Json)) { c =>
+            c.send("Note", [.Str(large)])?
+            assert (try c.invoke(SWALLOW, [num(1)], HALF)) == .Ok(num(1)) && c.resumes() == 1
+        }?
+        assert w.rejoined == 1 && calls(w, "Note") == 1
+    }
+}
+
+priv fn too_full(c: Client) -> bool needs { std.tasks.Tasks } fails { Error } {
+    try {
+        with_timeout(BRIEF) { c.send("Note", [])? }
+        false
+    } catch {
+        std.tasks.Timeout { .. } => true
+        // Waiting can end like this too when the time is up.
+        Error.Conn(_) => true
+        _ => ?
+    }
+}
+
+test "sim: what isn't confirmed counts as queued" {
+    provide { Sim } {
+        let options = Options { reconnect: SOON, resume: .Some(HALF), max_pending: 100 }
+        let _ = with_client<Error>(World { resumes: true, silent: true }, options) { c =>
+            c.send("Note", [.Str("x".repeat(100))])?
+            assert too_full(c)?
+        }?
+        let _ = with_client<Error>(World { resumes: true }, options) { c =>
+            for _i in 0..5 { c.send("Note", [.Str("x".repeat(100))])? }
+            assert echo(c, 1)
+        }?
+    }
+}
+
+test "sim: confirms what came" {
+    provide { Sim } {
+        // At once if it is much.
+        let w = with_client<Error>(World { resumes: true }, resuming(.Json)) { c =>
+            for _i in 0..2 { let _ = c.invoke("Echo", [.Str("x".repeat(20_000))], HALF)? }
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+            // Closing would do it too.
+            let due = c.state.with { mut s => s.ledger.is_due() }
+            assert !due
+        }?
+        assert w.confirmed == 2
+    }
+    provide { Sim } {
+        // And otherwise soon.
+        let w = with_client<Error>(World { resumes: true }, resuming(.Json)) { c =>
+            assert echo(c, 1)
+            std.tasks.sleep(std.time.millis(1_050)) ?? ()
+        }?
+        assert w.confirmed == 1
+    }
+}
+
+test "sim: closing doesn't wait for a connection that broke" {
+    provide { Sim } {
+        let w = with_client<Error>(World { resumes: true, blocked: 1_000 }, resuming(.Json)) { c =>
+            cut(c)?
+            c.send("Note", [])?
+        }?
+        assert !w.goodbye && calls(w, "Note") == 0
+        let w = with_client<Error>(World { resumes: true, slow: true }, resuming(.Json)) { c => cut(c)? }?
+        assert !w.waited
+    }
+}
+
+test "sim: the token of the day is used to resume" {
+    provide { Sim } {
+        let options = Options { token: .Some("a"), reconnect: SOON, resume: .Some(HALF) }
+        let w = with_client<Error>(World { token: "a", resumes: true }, options) { c =>
+            c.login(.Some("b"))?
+            cut(c)?
+            // The hub knows only the old one.
+            let _ = try c.next_within(BRIEF)
+        }?
+        assert w.requests[2] == "GET /hub?id=to%2Fken HTTP/1.1 b"
+    }
+}
+
+test "sim: resumes with the token that came with a redirect" {
+    provide { Sim } {
+        let away = "{\"url\":\"$URL\",\"accessToken\":\"a\"}"
+        let options = Options { token: .Some("a"), reconnect: SOON, resume: .Some(HALF) }
+        let w = with_client<Error>(World { token: "a", resumes: true, negotiation: away }, options) { c =>
+            c.login(.Some("b"))?
+            cut(c)?
+            assert echo(c, 1) && c.resumes() == 1
+        }?
+        assert w.rejoined == 1 && w.requests[3] == "GET /hub?id=to%2Fken HTTP/1.1 a"
+    }
+}

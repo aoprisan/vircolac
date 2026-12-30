@@ -6,13 +6,13 @@ priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
 test "reads the URL of a hub" {
     let a = read_address("https://Example.org/chat?tenant=a%20b")?
     assert a.to.host == "example.org" && a.to.port == 443 && a.to.tls && a.host() == "example.org"
-    assert a.negotiation() == "/chat/negotiate?tenant=a%20b&negotiateVersion=1"
+    assert a.negotiation(false) == "/chat/negotiate?tenant=a%20b&negotiateVersion=1"
     assert a.socket("x+/=") == "/chat?tenant=a%20b&id=x%2B%2F%3D"
     assert a.socket("") == "/chat?tenant=a%20b"
     let b = read_address("http://[::1]:5000")?
     assert b.to.host == "::1" && b.to.port == 5000 && !b.to.tls && b.host() == "[::1]:5000"
-    assert b.negotiation() == "/negotiate?negotiateVersion=1" && b.socket("") == "/"
-    assert read_address("http://h/a/")?.negotiation() == "/a/negotiate?negotiateVersion=1"
+    assert b.negotiation(false) == "/negotiate?negotiateVersion=1" && b.socket("") == "/"
+    assert read_address("http://h/a/")?.negotiation(false) == "/a/negotiate?negotiateVersion=1"
     assert !a.same_server(b) && b.same_server(b)
 }
 
@@ -123,7 +123,10 @@ test "reads the examples of the specification" {
     assert message("{\"type\": 6}")? == .Ping
     assert message("{\"type\": 7}")? == .Close { reason: "", again: false }
     assert message("{\"type\": 7, \"error\": \"x\", \"allowReconnect\": true}")? == .Close { reason: "x", again: true }
-    assert message("{\"type\": 8, \"sequenceId\": 1394}")? == .Unknown
+    assert message("{\"type\": 8, \"sequenceId\": 1394}")? == .Ack { last: 1_394 }
+    assert message("{\"type\": 9, \"sequenceId\": 1234}")? == .Sequence { first: 1_234 }
+    assert message("{\"type\": 10}")? == .Unknown
+    assert (try message("{\"type\": 8}")) is .Err(.Message) && (try message("{\"type\": 9, \"sequenceId\": -1}")) is .Err(.Message)
 }
 
 test "refuses what the specification forbids" {
@@ -175,8 +178,8 @@ test "nothing from outside makes the decoders trap" {
 
 test "reads the server's answers to the negotiation" {
     let ways = "\"availableTransports\":[{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\"]},{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]"
-    assert read_negotiation(bytes("{\"negotiateVersion\":1,\"connectionId\":\"me\",\"connectionToken\":\"tok\",$ways}"), "Text")? == .Here { id: "me", token: "tok" }
-    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Text")? == .Here { id: "me", token: "me" }
+    assert read_negotiation(bytes("{\"negotiateVersion\":1,\"connectionId\":\"me\",\"connectionToken\":\"tok\",$ways}"), "Text")? == .Here { id: "me", token: "tok", resumes: false }
+    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Text")? == .Here { id: "me", token: "me", resumes: false }
     assert read_negotiation(bytes("{\"url\":\"https://x/y\",\"accessToken\":\"t\"}"), "Text")? == .Elsewhere { url: "https://x/y", token: .Some("t") }
     assert read_negotiation(bytes("{\"url\":\"https://x/y\"}"), "Text")? == .Elsewhere { url: "https://x/y", token: .None }
     assert (try read_negotiation(bytes("{\"error\":\"go away\"}"), "Text")) == .Err(.Rejected { reason: "go away" })

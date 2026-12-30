@@ -36,11 +36,11 @@ priv fn bad_url(url: str) -> vircolac.ConnError {
 /// What goes into the header `Host`.
 fn Address.host(a: Address) -> str { a.to.http_host() }
 
-/// The path and query of the negotiation.
-fn Address.negotiation(a: Address) -> str {
+/// The path and query of the negotiation. `resume` asks for a connection that survives a break.
+fn Address.negotiation(a: Address, resume: bool) -> str {
     let slash = if a.path.ends_with("/") { "" } else { "/" }
     let more = if a.query.is_empty() { "" } else { "${a.query}&" }
-    "${a.path}${slash}negotiate?${more}negotiateVersion=1"
+    "${a.path}${slash}negotiate?${more}negotiateVersion=1${if resume { "&useStatefulReconnect=true" } else { "" }}"
 }
 
 /// The path and query of the WebSocket. `token` is empty if there was no negotiation.

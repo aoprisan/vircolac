@@ -22,7 +22,8 @@ test "reads the examples of the specification in MessagePack" {
     // Headers, no list of streams, an empty id, a kind of message and a field from the future.
     assert packed_message(b"\x95\x01\x81\xA1a\xA1b\xA3xyz\xA6method\x91\x2A")? == call
     assert packed_message(b"\x95\x01\x80\xA0\xA1m\x90")? is .Call { id: .None, .. }
-    assert packed_message(b"\x92\x08\x05")? == .Unknown
+    assert packed_message(b"\x92\x08\x05")? == .Ack { last: 5 } && packed_message(b"\x92\x09\xCD\x03\xE8")? == .Sequence { first: 1_000 }
+    assert packed_message(b"\x92\x0A\x05")? == .Unknown
     assert packed_message(b"\x92\x06\x92\x01\x02")? == .Ping
 }
 

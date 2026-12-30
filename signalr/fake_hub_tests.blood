@@ -35,6 +35,13 @@ const BYTES: str = "Bytes"
 /// It pings over the WebSocket.
 const PING: str = "Ping"
 
+/// It handles the call as an `Echo`, but the connection breaks before the answer is out.
+const SWALLOW: str = "Swallow"
+/// The connection breaks before the hub has seen the call. The next time it is an `Echo`.
+const MISS: str = "Miss"
+/// It confirms or starts with a number that can't be.
+const MISCOUNT: str = "Miscount"
+
 /// How the hub behaves. The defaults are a healthy one.
 priv struct World {
     /// What the token has to be, if anything.
@@ -54,12 +61,30 @@ priv struct World {
     /// Accepts connections, then never says a word.
     mute: bool = false
 
+    /// Keeps connections after a break.
+    resumes: bool = false
+    /// Answers those who come back with 404.
+    forgets: bool = false
+    /// Answers those who come back with 503 and 409 in turn, this many times.
+    blocked: u64 = 0
+    /// Lets those who come back wait for a second.
+    slow: bool = false
+    /// Confirms nothing.
+    silent: bool = false
+
     /// The first line of every request, its token and its header `X-Who`.
     requests: Vec<str> = []
     /// What arrived over WebSockets, handshakes excluded.
     messages: Vec<HubMessage> = []
     pongs: u64 = 0
     connections: u64 = 0
+    /// How often a client came back to its connection.
+    rejoined: u64 = 0
+    /// The last of our messages that the client confirmed.
+    confirmed: u64 = 0
+    missed: bool = false
+    /// Someone has waited for that second.
+    waited: bool = false
     /// How the client closed the last connection.
     goodbye: bool = false
     /// What the client did that it must not do.
@@ -82,8 +107,28 @@ priv fn hub_close(move h: Hub) needs { std.sys.Net } {
     let _ = std.sync.Mutex.into_inner(move world)
 }
 
+/// What the hub remembers of a connection.
+priv struct Memory {
+    known: bool
+    protocol: Protocol
+    flows: Vec<Inflow>
+    /// The client asked for a connection that can be resumed, and the hub agreed.
+    agreed: bool
+    /// All that it ever sent, and how many of them the client has confirmed.
+    sent: Vec<Vec<u8>>
+    confirmed: u64
+    /// The number of the next message to come, and the last one handled.
+    next: u64
+    done: u64
+}
+
+priv fn no_memory() -> Memory {
+    Memory { known: false, protocol: .Json, flows: [], agreed: false, sent: [], confirmed: 0, next: 1, done: 0 }
+}
+
 /// Serves one connection after the other.
 priv fn serve(listener: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.Net, std.tasks.Tasks } {
+    let memory = no_memory()
     loop {
         let fd = loop {
             match move (try std.sys.Net.accept_nonblocking(listener)) {
@@ -92,12 +137,12 @@ priv fn serve(listener: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys
             }
             if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
         }
-        let _done: Option<()> = try serve_one(fd, world)
+        let _done: Option<()> = try serve_one(fd, world, mut memory)
         std.sys.Net.close_quiet(move fd)
     }
 }
 
-priv fn serve_one(fd: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
+priv fn serve_one(fd: std.os.Fd, world: std.sync.Mutex<World>, mut memory: Memory) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
     let raw = std.bytes.Bytes.new()
     while std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") == raw.len() { if !hear(fd, mut raw)? { return } }
     let w = world.with { mut w => w.clone() }
@@ -121,8 +166,11 @@ priv fn serve_one(fd: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.N
     }
     if lines[0].starts_with("POST ") {
         let number = world.with { mut w => w.connections }
+        memory = no_memory()
+        memory.agreed = w.resumes && lines[0].contains("useStatefulReconnect=true")
+        let extra: str = if memory.agreed { "\"useStatefulReconnect\":true," } else { "" }
         let body: str = if w.negotiation.is_empty() {
-            "{\"negotiateVersion\":1,\"connectionId\":\"id$number\",\"connectionToken\":\"to/ken\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
+            "{${extra}\"negotiateVersion\":1,\"connectionId\":\"id$number\",\"connectionToken\":\"to/ken\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]}"
         } else {
             w.negotiation.clone()
         }
@@ -140,18 +188,37 @@ priv fn serve_one(fd: std.os.Fd, world: std.sync.Mutex<World>) needs { std.sys.N
         say(fd, w, std.bytes.of_str("HTTP/1.1 ${w.status} No\r\nContent-Length: 0\r\n\r\n"))?
         return
     }
-    world.with { mut w => w.connections += 1 }
+    if memory.known {
+        if w.slow {
+            std.tasks.sleep(std.time.seconds(1))?
+            world.with { mut w => w.waited = true }
+            return
+        }
+        if w.blocked > 0 { world.with { mut w => w.blocked -= 1 } }
+        if w.forgets || w.blocked > 0 {
+            say(fd, w, std.bytes.of_str("HTTP/1.1 ${if w.forgets { "404" } else if w.blocked % 2 == 0 { "409" } else { "503" }} No\r\nContent-Length: 0\r\n\r\n"))?
+            return
+        }
+    }
+    world.with { mut w => if memory.known { w.rejoined += 1 } else { w.connections += 1 } }
     say(fd, w, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${vircolac.accept_key(key)}\r\n\r\n"))?
-    talk(fd, world, w)?
+    talk(fd, world, w, mut memory)?
 }
 
-priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
+priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World, mut memory: Memory) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
     let frames = vircolac.FrameBuffer.new()
     let records = vircolac.FrameBuffer.new()
-    let greeted = false
-    let protocol: Protocol = .Json
+    let greeted = memory.known
+    let protocol = memory.protocol
     let hushed = false
-    let flows: Vec<Inflow> = []
+    // Whoever comes back has to say first where they start.
+    let waiting = memory.known
+    if memory.known {
+        let again = std.bytes.Bytes.new()
+        protocol.write_sequence(mut again, memory.confirmed + 1)
+        for i in memory.confirmed..memory.sent.len() { again.push_bytes(memory.sent[i]) }
+        speak(fd, w, again)?
+    }
     loop {
         let raw = std.bytes.Bytes.new()
         if !hear(fd, mut raw)? { return }
@@ -183,18 +250,42 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                 let out = std.bytes.Bytes.new()
                 if !greeted {
                     if f.kind == .Binary { protocol = .MessagePack }
-                    if "${std.text.from_utf8_lossy(record)}\u{1E}" != protocol.handshake() { fault(world, "handshake") }
+                    memory.protocol = protocol
+                    if "${std.text.from_utf8_lossy(record)}\u{1E}" != protocol.handshake(memory.agreed) { fault(world, "handshake") }
                     greeted = true
                     out.push_str(w.handshake)
                     out.push_byte(END)
                     speak(fd, w, out)?
                     if w.handshake != "{}" { return }
+                    memory.known = memory.agreed
                     continue
                 }
                 let m = protocol.read(record, 32_768)?
+                if m is .Sequence { first } {
+                    if !waiting || first == 0 || first > memory.next { fault(world, "sequence") }
+                    memory.next = first
+                    waiting = false
+                    continue
+                }
+                if m is .Ack { last } {
+                    if !memory.agreed || last < memory.confirmed || last > memory.sent.len() { fault(world, "confirmation") }
+                    memory.confirmed = last
+                    world.with { mut w => w.confirmed = last }
+                    continue
+                }
+                if memory.agreed && counts(m) {
+                    if waiting { fault(world, "no sequence") }
+                    if m is .Call { target, .. } && target == MISS {
+                        let before = world.with { mut w => std.mem.replace(mut w.missed, true) }
+                        if !before { return }
+                    }
+                    memory.next += 1
+                    if memory.next - 1 <= memory.done { continue }
+                    memory.done = memory.next - 1
+                }
                 world.with { mut w => w.messages.push(m.clone()) }
                 if hushed { continue }
-                take_uploads(world, protocol, mut flows, m, mut out)
+                take_uploads(world, protocol, mut memory.flows, m, mut out)
                 if m is .Call { id, target, arguments, packed, uploads, stream } {
                     if target == QUIT { return }
                     if target == HUSH { hushed = true }
@@ -204,6 +295,14 @@ priv fn talk(fd: std.os.Fd, world: std.sync.Mutex<World>, w: World) needs { std.
                         say(fd, w, ping)?
                     }
                     if uploads.is_empty() { respond(protocol, mut out, id, target, arguments, packed, stream) }
+                }
+                if memory.agreed {
+                    keep(protocol, mut memory, out)?
+                    if m is .Call { target, .. } {
+                        if target == SWALLOW { return }
+                        if target == MISCOUNT { protocol.write_ack(mut out, 1_000) }
+                    }
+                    if counts(m) && !w.silent { protocol.write_ack(mut out, memory.done) }
                 }
                 speak(fd, w, out)?
             }
@@ -229,11 +328,28 @@ priv fn respond(p: Protocol, mut out: std.bytes.Bytes, id: Option<str>, target: 
             p.write_item(mut out, i, p.value(num(n)) ?? [])
         }
         if target == "Broken" { p.write_failure(mut out, i, "broken") } else if target != "Endless" { p.write_result(mut out, i, p.value(.Null) ?? []) }
-    } else if target == "Echo" {
+    } else if target == "Echo" || target == SWALLOW || target == MISS {
         // The same bytes again, not what we make of them.
         p.write_result(mut out, i, if packed is .Some(all) { p.packed_value(all[0]) ?? [] } else { p.value(arguments[0]) ?? [] })
     } else if target == "Fail" {
         p.write_failure(mut out, i, "on purpose")
+    }
+}
+
+/// Remembers what is about to be sent, message by message.
+priv fn keep(p: Protocol, mut memory: Memory, out: std.bytes.Bytes) fails { ProtocolError } {
+    let all = vircolac.FrameBuffer.new()
+    all.push(out)
+    while all.next<Vec<u8>, ProtocolError>({ b => p.divide(b, 32_768)? })? is .Some(record) {
+        if !counts(p.read(record, 32_768)?) { continue }
+        let whole = std.bytes.Bytes.new()
+        if p == .Json {
+            whole.push_bytes(record)
+            whole.push_byte(END)
+        } else {
+            push_record(mut whole, record)
+        }
+        memory.sent.push(std.bytes.Bytes.into_vec(move whole))
     }
 }
 

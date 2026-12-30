@@ -186,6 +186,36 @@ priv fn values(c: vircolac.signalr.Client, protocol: vircolac.signalr.Protocol) 
     if packed { assert call.packed() == [.Bin(std.Vec.filled(100_000, 0u8)), .Timestamp(msgpack.Timestamp.from_secs(0))] }
 }
 
+/// Has the server cut the connection, and goes on as if nothing had happened.
+priv fn resumed(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { vircolac.signalr.Error } {
+    let id = c.connection_id()
+    c.invoke("Join", [s("cut")], limit())?
+    let before = c.invoke("Noted", [], limit())?.as_u64() ?? 0
+    let numbers = c.stream("Count", [n(100), n(5)], 100)?
+    defer c.end(move numbers)
+    for round in 1u64..6 {
+        c.send("Cut", [])?
+        for _i in 0..100 { c.send("Note", [])? }
+        assert c.invoke("Echo", [s("$round")], limit())? == s("$round")
+        while c.resumes() < round { std.tasks.sleep(std.time.millis(5)) ?? () }
+    }
+    for i in 0u64..100 { assert numbers.next()? == .Some(n(i)) }
+    assert numbers.next()? is .None
+    // Calls can overtake each other on the server.
+    while (c.invoke("Noted", [], limit())?.as_u64() ?? 0) < before + 500 { std.tasks.sleep(std.time.millis(5)) ?? () }
+    assert c.invoke("Noted", [], limit())? == n(before + 500)
+    // The server still knows our group.
+    c.send("Say", [s("cut"), s("still here")])?
+    assert c.next_within(limit())? is .Some(.Call(call)) && call.arguments == [s("still here")]
+    // After a stream to the server, it first has to confirm everything. It does so every second.
+    summed(c, 0, 100)?
+    std.tasks.sleep(std.time.millis(2_500)) ?? ()
+    c.send("Cut", [])?
+    assert c.invoke("Add", [n(1), n(1)], limit())? == n(2)
+    while c.resumes() < 6 { std.tasks.sleep(std.time.millis(5)) ?? () }
+    assert c.reconnects() == 0 && c.connection_id() == id && c.invoke("Id", [], limit())? == s(id)
+}
+
 priv fn run(base: str, protocol: vircolac.signalr.Protocol) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.signalr.Error } {
     let hub = "$base/check"
     with_client<vircolac.signalr.Error>(hub, vircolac.signalr.Options { protocol }) { c =>
@@ -237,6 +267,9 @@ priv fn run(base: str, protocol: vircolac.signalr.Protocol) needs { vircolac.Tra
         assert (try c.invoke("HangUp", [], limit())) is .Err(.Ended { .. })
         assert c.next_within(limit())? is .None && c.stopped() is .Some(.Ended { .. })
     }?
+
+    with_client<vircolac.signalr.Error>(hub, vircolac.signalr.Options { protocol, resume: .Some(std.time.seconds(10)) }) { c => resumed(c)? }?
+    std.sys.Stdio.eprintln("going on after the connection was cut: ok")
 
     let secret = "$base/secret"
     assert why_not(secret, protocol) == .Some(.Refused { status: 401 })
