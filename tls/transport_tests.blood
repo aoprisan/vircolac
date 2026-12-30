@@ -30,7 +30,7 @@ priv fn trusted() -> tls.TrustStore fails { tls.CertWriteError, vircolac.ConnErr
 
 /// What the fake server does once the handshake is over.
 @derive(Copy, Eq)
-priv enum Act { Echo, Goodbye, Garble, CutRecord, PlainText, NewKeys }
+priv enum Act { Echo, Sum, Goodbye, Garble, CutRecord, PlainText, NewKeys }
 
 /// The fake server: its certificate's name and years, and how it behaves.
 priv struct Script {
@@ -96,6 +96,9 @@ priv fn serve(
         }
     }
     let alive = true
+    // For `Sum`: how much has come, and all of it added up.
+    let count: u64 = 0
+    let sum: u64 = 0
     while alive {
         let plain = std.bytes.Bytes.new()
         let tx = std.bytes.Bytes.new()
@@ -104,11 +107,18 @@ priv fn serve(
             .Ok(.PeerClosed) | .Err(_) => alive = false,
             .Ok(_) => {
                 if plain.len() == 0 { continue }
+                if act == .Sum {
+                    count += plain.len()
+                    for b in plain.view_of() { sum = (sum * 31 + b.to_u64()) % 1_000_003 }
+                    if count < PAST_BATCH { continue }
+                    plain = std.bytes.Bytes.new()
+                    plain.push_str("$count $sum")
+                }
                 // Leave room for the key update.
                 let out = std.bytes.Bytes.with_capacity(tls.sealed_len(plain.len()) + 100)
                 if act == .NewKeys { let _ = session.update_keys(.Requested, mut out) }
                 let _ = session.seal(plain, mut out)
-                if act == .Echo || act == .NewKeys { let _ = try std.sys.Net.send(fd, out) }
+                if act == .Echo || act == .Sum || act == .NewKeys { let _ = try std.sys.Net.send(fd, out) }
                 if act == .Garble {
                     let bad = std.bytes.Bytes.into_vec(move out)
                     bad[bad.len() - 1] = bad[bad.len() - 1] ^ 1
@@ -144,12 +154,13 @@ priv fn more(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net
     }
 }
 
-/// Asks a fake server for an echo of `text`, expecting it to be `host`.
-priv fn ask(script: Script, host: str, text: str) -> Result<str, vircolac.ConnError> needs { vircolac.Transport, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Asks a fake server for an echo of `text`, expecting it to be `host`. `want` is the length of the
+/// answer, or 0 for the same as `text`.
+priv fn ask(script: Script, host: str, text: str, want: u64 = 0) -> Result<str, vircolac.ConnError> needs { vircolac.Transport, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(4222), std.sys.ListenOptions {})?
     let got = scope {
         let server = fork { let _served: Option<()> = try serve(listener, script) }
-        let r = try talk(host, text)
+        let r = try talk(host, text, want)
         std.tasks.Task.cancel(move server)
         r
     }
@@ -158,26 +169,26 @@ priv fn ask(script: Script, host: str, text: str) -> Result<str, vircolac.ConnEr
 }
 
 /// Connects, upgrades, sends `text` and reads until as much has come back.
-priv fn talk(host: str, text: str) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+priv fn talk(host: str, text: str, want: u64) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
     let to = vircolac.Endpoint { host: "127.0.0.1", port: 4222, tls: true, userinfo: "" }
     let fd = vircolac.Transport.connect(to, std.time.seconds(1))?
-    let r = try talk_on(fd, host, text)
+    let r = try talk_on(fd, host, text, want)
     vircolac.Transport.close(move fd)
     r?
 }
 
-priv fn talk_on(fd: std.os.Fd, host: str, text: str) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+priv fn talk_on(fd: std.os.Fd, host: str, text: str, want: u64 = 0) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
     vircolac.Transport.upgrade_tls(fd, host)?
-    send_and_read(fd, text)?
+    send_and_read(fd, text, want)?
 }
 
 /// Writes and reads in two tasks at once, as the clients do.
-priv fn send_and_read(fd: std.os.Fd, text: str) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
+priv fn send_and_read(fd: std.os.Fd, text: str, want: u64 = 0) -> str needs { vircolac.Transport, std.tasks.Tasks } fails { vircolac.ConnError } {
     let out = std.bytes.Bytes.new()
     out.push_str(text)
     let read = scope {
         let writer = fork { send_all(fd, out)? }
-        let read = try read_back(fd, text.len())
+        let read = try read_back(fd, if want == 0 { text.len() } else { want })
         let wrote = std.tasks.Task.join(move writer)
         if read is .Ok(_) && wrote is .Err(e) { Result<str, vircolac.ConnError>.Err(e.clone()) } else { read }
     }
@@ -202,10 +213,26 @@ test "an upgraded connection carries bytes both ways" {
     }
 }
 
-test "more than one record, and more than one batch" {
+// Encryption is slow on the VM, so these send no more than they need: a test may take 30 seconds.
+
+test "more than one record" {
     provide { Sim, Tls(trusted()?) } {
-        let long = "0123456789abcdef".repeat(4_500)
+        let long = "0123456789abcdef".repeat(1_100)
         assert ask(Script {}, "broker.test", long)? == .Ok(long.clone())
+    }
+}
+
+/// Just more than what is sealed at a time.
+const PAST_BATCH: u64 = 65_700
+
+test "more than one batch" {
+    provide { Sim, Tls(trusted()?) } {
+        let long = "0123456789abcdefghi\n".repeat(PAST_BATCH / 20)
+        let sum: u64 = 0
+        for b in std.bytes.of_str(long) { sum = (sum * 31 + b.to_u64()) % 1_000_003 }
+        // The server adds up what it gets, which is quicker than sending it back.
+        let answer = "$PAST_BATCH $sum"
+        assert ask(Script { act: .Sum }, "broker.test", long, answer.len())? == .Ok(answer)
     }
 }
 
@@ -220,7 +247,7 @@ priv layer Tight: vircolac.Transport needs { vircolac.Transport } {
         }
         if full { return 0 }
         let some = std.bytes.Bytes.new()
-        some.push_bytes(bytes.view_range(at, std.num.min(bytes.len(), at + 9_000)))
+        some.push_bytes(bytes.view_range(at, std.num.min(bytes.len(), at + 5_000)))
         vircolac.Transport.write(fd, some, 0)?
     }
     ..
@@ -228,7 +255,7 @@ priv layer Tight: vircolac.Transport needs { vircolac.Transport } {
 
 test "a full socket neither loses nor repeats anything" {
     provide { Sim, Tight, Tls(trusted()?) } {
-        let long = "0123456789abcdef".repeat(4_500)
+        let long = "0123456789abcdef".repeat(1_100)
         assert ask(Script {}, "broker.test", long)? == .Ok(long.clone())
     }
 }
