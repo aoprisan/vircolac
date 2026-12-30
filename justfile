@@ -1,4 +1,4 @@
-# Needs Blood 0.0.26 on PATH. Only the examples and self-checks at the end need a server.
+# Needs Blood 0.0.27 on PATH. Only the examples and self-checks at the end need a server.
 
 default: check test lint
 

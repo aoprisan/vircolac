@@ -16,7 +16,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 
 The packages share plumbing, not an interface: each client keeps its protocol's own API.
 
-Blood is pre-alpha and so is this. It is pinned to Blood 0.0.26.
+Blood is pre-alpha and so is this. It is pinned to Blood 0.0.27.
 
 > **Not for production.** TLS here is Blood's own TLS and cryptography, which are unaudited.
 
@@ -455,7 +455,7 @@ Not supported: MessagePack, streams from the client to the server, resuming a co
 Core uses Blood's own `schedule` package, which needs the clock. Allow that in your `package.blood`:
 
 ```
-grants: [Grant { via: ["vircolac", "schedule"], caps: [.Clock] }]
+grants: [Grant { source: .Blood, via: ["vircolac", "schedule"], caps: [.Clock] }]
 ```
 
 Then add core first and the protocol after it. In the other order Blood asks for more grants:
@@ -476,8 +476,8 @@ For TLS, add a second grant, because Blood's `tls` package needs file access, an
 
 ```
 grants: [
-    Grant { via: ["vircolac", "schedule"], caps: [.Clock] }
-    Grant { via: ["vircolac.tls", "tls"], caps: [.Fs] }
+    Grant { source: .Blood, via: ["vircolac", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["vircolac.tls", "tls"], caps: [.Fs] }
 ]
 ```
 

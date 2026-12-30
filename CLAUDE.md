@@ -4,7 +4,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 
 ## Ground rules for Blood
 
-- Blood is pre-alpha and changes every release. Don't write it from memory. The pin is in `workspace.blood`; the docs that match it are in `~/.blood/toolchains/v0.0.26/share/skill/` (`SKILL.md`, `references/`).
+- Blood is pre-alpha and changes every release. Don't write it from memory. The pin is in `workspace.blood`; the docs that match it are in `~/.blood/toolchains/v0.0.27/share/skill/` (`SKILL.md`, `references/`).
 - Look up every signature first: `blood map --sig 'std.sys.*'`, `blood show --docs SYMBOL`, or grep `std.sig` and `pkg.sig`. Never read those two files whole.
 - After each batch of edits run `blood test` and fix the first diagnostic first. Finish with `blood check --all-errors && blood test && blood lint`.
 - Nothing is done until it compiles and its tests pass. Report from the summary line (`passed=`, `failed=`, `refused=`).
@@ -52,7 +52,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - A test ends after 30 seconds, and TLS on the VM manages only some kilobytes per second. On a slow machine that was too little for 72 KB there and back.
 - One simulated TLS handshake takes much of a test's 64 MiB. Do one or two per test. A test that ends with "byte cap spent" may also be waiting for a fake server that never started.
 - `tls.cert_leaf_p256` refuses wildcard names.
-- Every dependency of core that needs a capability costs each user a `Grant` line. Recheck the README's install steps from an outside project after adding one.
+- Every dependency of core that needs a capability costs each user a `Grant` line. Recheck the README's install steps from an outside project after adding one. Since 0.0.27 a `Grant` needs a `source`, which 0.0.26 refuses.
 - `mut` methods on a `priv struct` can't be called from other files of the namespace. Leave `priv` off and say in a comment that it is internal.
 - `verify` liveness doesn't assume that the environment may stop: without an always-enabled `Idle` action, an unused budget counts as something that must still happen, and stuck states pass.
 - Change `link.blood` and its model together, then plant a mistake and see the model catch it.
@@ -69,7 +69,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - An answer about metadata only covers the topics that were asked for. What comes up meanwhile has to stay marked as stale.
 - `with_timeout` counts as parallel code: nothing outside may be changed in it, and what it uses can't be `linear`.
 - `std.sync.WaitFlag.wait_timeout` doesn't let other tasks run on the VM, so simulated tests can't see what a client does while `close` waits. To see values from a test on the VM, use `std.test.assert_eq_str`; `dbg` is refused there.
-- IoT Hub's classic address only speaks TLS 1.2 and Blood only 1.3, so devices need `HUB.device.azure-devices.net`. Blood's handshake doesn't negotiate P-384 either.
+- IoT Hub's classic address only speaks TLS 1.2 and Blood only 1.3, so devices need `HUB.device.azure-devices.net`. Blood's handshake offers P-384 only if `ClientConfig.groups` names it (new in 0.0.27), and we don't.
 - IoT Hub hangs up on what it doesn't like, and the MQTT client would send that again for ever. Refuse it before sending.
 - Microsoft's documentation is in the public repository `MicrosoftDocs/azure-docs`, under `articles/iot-hub`, when learn.microsoft.com is out of reach.
 - `Transport.read` can come back with nothing. That isn't a sign of life from the other side.
