@@ -1,4 +1,4 @@
-/// Manual: iothub_device [CA.pem]. A device that sends a reading every ten seconds, answers calls,
+/// Manual: iothub_device [--web] [CA.pem]. With --web over port 443 instead of 8883. A device that sends a reading every ten seconds, answers calls,
 /// and prints what else the hub has for it. Its connection string, the one of the device endpoint,
 /// comes from the variable IOTHUB_DEVICE_CONNECTION_STRING, so that the key doesn't end up in the
 /// shell's history.
@@ -17,9 +17,9 @@ priv fn send_readings(device: vircolac.iothub.Device) needs { std.tasks.Tasks, s
     }
 }
 
-priv fn run(text: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.iothub.Error } {
+priv fn run(text: str, web: bool) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.iothub.Error } {
     let account = vircolac.iothub.Account.parse(text)?
-    let device = vircolac.iothub.Device.open(account, vircolac.iothub.Options {})?
+    let device = vircolac.iothub.Device.open(account, vircolac.iothub.Options { web })?
     defer vircolac.iothub.Device.release(move device)
     std.sys.Stdio.eprintln("connected to ${account.host()} as ${account.device()}")
     scope {
@@ -55,8 +55,10 @@ pub fn main() -> u8 {
             return 2
         }
         try {
-            let trusted = roots(std.os.args()) catch { e => fail vircolac.iothub.Error.Mqtt(.Conn(e)) }
-            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted) } { run(text)? }
+            let args = std.os.args()
+            let web = !args.is_empty() && args[0] == "--web"
+            let trusted = roots(if web { args[1..].to_vec() } else { args }) catch { e => fail vircolac.iothub.Error.Mqtt(.Conn(e)) }
+            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted), vircolac.WebSockets } { run(text, web)? }
             0
         } catch {
             e => {

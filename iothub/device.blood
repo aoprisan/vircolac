@@ -28,6 +28,9 @@ pub struct Options {
     /// Receive messages, calls and the twin. They need a hub of the standard tier or the free one;
     /// switch this off on one of the basic tier, or if the device only sends.
     pub listen: bool = true
+    /// Use a WebSocket on port 443, for networks that block port 8883. This needs the layer
+    /// `vircolac.WebSockets` on top of the one for TLS.
+    pub web: bool = false
     /// How long a token is good for. The hub ends the connection then, and the client comes back.
     pub token_life: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
     /// Sent on by the hub, like any message of the device, if we vanish without closing.
@@ -111,10 +114,14 @@ priv struct Answer { status: u32, version: Option<u64>, body: Vec<u8> }
 /// }
 /// ```
 ///
-/// This always uses TLS, on port 8883, so it needs a transport that has it, such as `vircolac.tls.Tls`.
+/// This always uses TLS, on port 8883 or, with `Options.web`, 443. So it needs a transport that has
+/// it, such as `vircolac.tls.Tls`.
 pub fn Device.open(account: Account, options: Options) -> Device needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {
-    open_at("mqtts://${account.host}", account, options)?
+    open_at(address(account.host, options.web), account, options)?
 }
+
+/// Where Microsoft's own clients connect to.
+priv fn address(host: str, web: bool) -> str { if web { "wss://$host/$$iothub/websocket" } else { "mqtts://$host" } }
 
 /// Tests use this to go without TLS.
 priv fn open_at(url: str, account: Account, options: Options) -> Device needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {

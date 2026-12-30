@@ -225,3 +225,15 @@ test "sim: no change comes before the twin that it belongs to" {
         }?
     }
 }
+
+test "sim: uses port 8883, or a WebSocket on port 443" {
+    assert address("h.device.azure-devices.net", false) == "mqtts://h.device.azure-devices.net"
+    assert address("h.device.azure-devices.net", true) == "wss://h.device.azure-devices.net/$$iothub/websocket"
+    provide { Sim } {
+        // Without the layer it says so, instead of trying something else.
+        match move (try Device.open(me()?, Options { web: true, reconnect: vircolac.Reconnect { attempts: 0 } })) {
+            .Ok(d) => { Device.release(move d); assert false }
+            .Err(e) => assert e is .Mqtt(.Conn(.WebSocketFailed { .. })),
+        }
+    }
+}

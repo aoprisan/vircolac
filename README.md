@@ -400,6 +400,8 @@ priv fn run(connection_string: str) needs { vircolac.Transport, std.tasks.Tasks,
 
 This always runs over TLS, so `main` needs the TLS layer: `examples/iothub_device.blood` is a whole program.
 
+- **Where port 8883 is blocked**, set `Options.web` to `true`. The client then uses a WebSocket on port 443, and `main` needs the layer `vircolac.WebSockets` on top of the one for TLS.
+
 - **Use the connection string of the device endpoint**, `HUB.device.azure-devices.net`. The portal and `az iot hub device-identity connection-string show --hostname-type device` give it. The classic address, `HUB.azure-devices.net`, only speaks TLS 1.2, which Blood doesn't.
 - The hub needs the classic connection profile, which is the usual one. The preview for MQTT 5 takes certificates only, and those aren't supported here.
 - `next` brings the whole twin first, and again after every reconnect, because the hub doesn't repeat changes that were missed. In between come the changes, in order and without gaps.
@@ -410,7 +412,7 @@ This always runs over TLS, so `main` needs the TLS layer: `examples/iothub_devic
 - On a hub of the basic tier, set `Options.listen` to `false`: it has no twin, calls or messages to devices.
 - Run one program per device. Two with the same identity push each other out, over and over.
 
-Not supported: certificates as a login, provisioning (DPS), uploading files, MQTT over WebSocket, inputs and outputs of IoT Edge modules, and the back end's side.
+Not supported: certificates as a login, provisioning (DPS), uploading files, web proxies, inputs and outputs of IoT Edge modules, and the back end's side.
 
 ## SignalR quick start
 

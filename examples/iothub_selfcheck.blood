@@ -1,5 +1,6 @@
 /// Manual: iothub_selfcheck [CA.pem]. Checks the device client against a real hub, as far as that
-/// works without its back end. It sends 200 messages and reports a property, which it deletes
+/// works without its back end, on port 8883 and then over a WebSocket on port 443. Each time it sends
+/// 200 messages and reports a property, which it deletes
 /// again. The connection string comes from IOTHUB_DEVICE_CONNECTION_STRING: take a device made for
 /// this, since another program with the same identity would get in the way.
 namespace vircolac.examples.iothub_selfcheck
@@ -10,13 +11,13 @@ priv fn limit() -> std.time.Duration { std.time.seconds(20) }
 
 priv fn json(text: str) -> std.json.Value { (try std.json.Value.parse(text)).ok() ?? .Null }
 
-priv fn run(text: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.iothub.Error } {
-    let device = vircolac.iothub.Device.open(vircolac.iothub.Account.parse(text)?, vircolac.iothub.Options {})?
+priv fn run(text: str, web: bool) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.iothub.Error } {
+    let device = vircolac.iothub.Device.open(vircolac.iothub.Account.parse(text)?, vircolac.iothub.Options { web })?
     defer vircolac.iothub.Device.release(move device)
     scope {
         let io = fork { device.run() }
         defer device.close(move io)
-        std.sys.Stdio.eprintln("connected: ok")
+        std.sys.Stdio.eprintln("connected on port ${if web { "443" } else { "8883" }}: ok")
 
         let whole = vircolac.iothub.Message {
             body: b"{\"n\":0}"
@@ -66,7 +67,10 @@ pub fn main() -> u8 {
         }
         try {
             let trusted = roots(std.os.args()) catch { e => fail vircolac.iothub.Error.Mqtt(.Conn(e)) }
-            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted) } { run(text)? }
+            provide { vircolac.Transport.Tcp, vircolac.tls.Tls(trusted), vircolac.WebSockets } {
+                run(text, false)?
+                run(text, true)?
+            }
             0
         } catch {
             e => {

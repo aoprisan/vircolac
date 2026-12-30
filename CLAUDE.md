@@ -49,6 +49,7 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - `std.test.assert_eq_str` takes a label first, then the two texts.
 - A filter with wildcards must not go into the subject of `CONSUMER.CREATE`; the body is enough.
 - Core NATS ignores a second `SUB` with a known number, checked on 2.10.22. Subscribing again relies on it.
+- A test ends after 30 seconds, and TLS on the VM manages only some kilobytes per second. On a slow machine that was too little for 72 KB there and back.
 - One simulated TLS handshake takes much of a test's 64 MiB. Do one or two per test. A test that ends with "byte cap spent" may also be waiting for a fake server that never started.
 - `tls.cert_leaf_p256` refuses wildcard names.
 - Every dependency of core that needs a capability costs each user a `Grant` line. Recheck the README's install steps from an outside project after adding one.
@@ -76,7 +77,6 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - .NET 10 refuses a `CancellationToken` in hub methods that don't stream: the call just fails.
 - In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.
 - Don't run two `blood build`s of this workspace at the same time, nor `lint` beside `check`: one is refused as superseded.
-
 - Only whoever has claimed a WebSocket (`Web.busy`) may send on it: a pong in the middle of a frame breaks the connection. Never mask while holding the lock: a slow reader gets cut off by the server.
 - A layer that gets a write of `0` from below has to keep what it framed or sealed already, and must not frame it again (`owed` in `core/web_transport.blood` and `tls/transport.blood`).
 - In `INFO`, `tls_required` is about the plain port, also when it comes over a WebSocket.

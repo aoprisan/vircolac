@@ -39,6 +39,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 21. **MQTT over WebSocket.** The layer from milestone 20, which now also asks for a subprotocol and checks the answer. Checked with the MQTT self-check against Mosquitto 2.0.18, over `ws://` and `wss://`.
 
+22. **IoT Hub over WebSocket.** `Options.web` connects to `wss://HUB/$iothub/websocket` on port 443, as Microsoft's Python and Node clients do. Checked by hand against the stand-in, with a strict WebSocket server in front of it that Microsoft's own client works with unchanged. Ours kept 29,100 messages through some 230 cut connections, with tokens of three seconds. `just iothub-selfcheck` now tries both ports. **Not checked: a real hub.**
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.
