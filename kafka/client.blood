@@ -594,7 +594,7 @@ const REFRESH: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
 /// Between two looks, when the first didn't settle it.
 const AGAIN: std.time.Duration = std.time.Duration { ns: 100_000_000 }
 
-priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     let delays = vircolac.Backoff.new(c.options.reconnect, c.seed)
     let conn = c.first.with { mut f => std.mem.replace(mut f, .None) }
     let due = true
@@ -649,7 +649,7 @@ priv fn rest_for(c: Client, d: std.time.Duration) -> bool needs { std.tasks.Task
 }
 
 /// Does what there is to do. Returns whether everything is settled.
-priv fn tend(c: Client, mut conn: Option<Connection>, due: bool) -> bool needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+priv fn tend(c: Client, mut conn: Option<Connection>, due: bool) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Clock } fails { Error } {
     loop {
         let .Some(a) = c.state.with { mut s => s.asks.pop_front() } else { break }
         let got = try call_on(mut conn, a.api, a.body, a.limit, c.options.max_response)
@@ -679,7 +679,7 @@ priv fn tend(c: Client, mut conn: Option<Connection>, due: bool) -> bool needs {
     learn(c, l)
 }
 
-priv fn learn(c: Client, l: Layout) -> bool {
+priv fn learn(c: Client, l: Layout) -> bool needs { std.sys.Clock } {
     let urls: Vec<str> = []
     for n in l.nodes { urls.push(url_of(n)) }
     let home = c.servers.with { mut s =>
@@ -689,7 +689,7 @@ priv fn learn(c: Client, l: Layout) -> bool {
     let settled = c.state.with { mut s =>
         s.down = .None
         for n in l.nodes { if (try home.peer(url_of(n), SCHEME)) is .Ok(e) { s.nodes.insert(n.id, e.clone()) } }
-        s.out.learn(l.topics)
+        s.out.learn(l.topics, std.sys.Clock.now())
         s.in.learn(l.topics)
         pass_on(c, mut s)
         for w in s.fetchers { let _ = w.sink.try_send(()) }
@@ -1152,7 +1152,7 @@ priv fn offer(c: Client, id: str, group: str, node: i32, mut conn: Option<Connec
 /// Tells everyone concerned. Every change to the outbox ends with this.
 priv fn pass_on(c: Client, mut s: State) {
     for n in s.out.busy_nodes() { ring_for(s.senders, slot(n)) }
-    if s.out.stale || s.out.nameless() { ring(c.look) }
+    if s.out.urgent || s.out.nameless() { ring(c.look) }
     let saves = std.mem.replace(mut s.saves, [])
     std.Vec.drain_with(move saves) { move w => if s.in.saved >= w.number { answer_to(move w, ()) } else { s.saves.push(move w) } }
     if s.txn.stage != .Off {

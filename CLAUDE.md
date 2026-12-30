@@ -69,6 +69,8 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - A partition can go away and come back within one Kafka transaction. Its messages then come again, so `Txn.mark` compares tickets, or the transaction would do them twice.
 - A Kafka client that reads and writes keeps up to seven connections to one broker. The fake one needs a server task for each.
 - A task that changes the state with `pass_on` rings its own bell. `keep_transactions` takes that ring back, or it spins. Only tests on the VM showed it (`step_budget_exceeded`).
+- The same trap, found later: `learn` rang `look` through `pass_on`, so 100 answers that were meant to take ten seconds took less than one. Only `Outbox.urgent` rings now. Count time, not answers.
+- A Kafka broker can hear of a new topic half a second after the others (seen on 4.0.0). Test on a cluster where several clients create topics at once.
 - A proxy that cuts connections after a number of bytes stops Kafka for good once a single answer is larger than that. Cut by time.
 - An answer about metadata only covers the topics that were asked for. What comes up meanwhile has to stay marked as stale.
 - `with_timeout` counts as parallel code: nothing outside may be changed in it, and what it uses can't be `linear`.

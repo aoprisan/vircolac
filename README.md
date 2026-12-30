@@ -390,7 +390,9 @@ priv fn bill(client: vircolac.kafka.Client) needs { std.sys.Clock } fails { virc
 - A transaction costs a few round trips, about 30 ms on our test cluster of three brokers. Put many messages into one: `examples/kafka_copy.blood` shows how.
 - Other readers only leave out what was taken back if they ask for committed messages: `isolation.level=read_committed` in most clients.
 
-When a broker goes away, the client finds the new leaders by itself. It gives up only when no broker answers for as long as `Options.reconnect` says, or when a broker is too old. Groups use the protocol of KIP-848, which needs Kafka 4.0. Everything else was made for 3.1 or later, but is only tested with 4.3.
+When a broker goes away, the client finds the new leaders by itself. It gives up only when no broker answers for as long as `Options.reconnect` says, or when a broker is too old. Groups use the protocol of KIP-848, which needs Kafka 4.0; on an older broker the client stops and says so. Everything else works from 3.1 on. Checked with 3.1.2, 3.9.1, 4.0.0, 4.1.1 and 4.3.2; CI uses 4.0.0 and 4.3.2.
+
+A topic that no broker knows is refused after about ten seconds. Until then it may just be too new: brokers hear of a topic at different times.
 
 For a login, put the user and password into the URL or the options, and choose `Options.login`: `.Plain`, `.ScramSha256` or `.ScramSha512`.
 

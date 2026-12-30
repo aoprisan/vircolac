@@ -15,6 +15,9 @@ env:
   NATS_SHA256: db0b3ccbe4cbdd3872ae7486ec4f6b0f85824632a0789f4da2e0a8518390483e
   KAFKA_VERSION: 4.3.2
   KAFKA_SHA256: 023a48609152d9ca621709448e2db71ca080b96258447a7d39d2798c262a8526
+  # The oldest one that has groups as we use them.
+  KAFKA_OLD_VERSION: 4.0.0
+  KAFKA_OLD_SHA256: 7b852e938bc09de10cd96eca3755258c7d25fb89dbdd76305717607e1835e2aa
 
 jobs:
   test:
@@ -73,31 +76,44 @@ jobs:
         id: kafka
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/kafka.tgz
-          key: kafka-${{ env.KAFKA_SHA256 }}
+          path: ${{ runner.temp }}/kafka-*.tgz
+          key: kafka-${{ env.KAFKA_SHA256 }}-${{ env.KAFKA_OLD_SHA256 }}
       - name: Download Kafka
         if: steps.kafka.outputs.cache-hit != 'true'
         run: |
           # The archive has every version, but is often slow. The first address has only current ones.
           # Each attempt goes on where the last one stopped.
-          for _ in 1 2 3; do
-            for from in https://downloads.apache.org https://archive.apache.org/dist; do
-              curl -fsSL -C - --connect-timeout 20 --max-time 120 -o "$RUNNER_TEMP/kafka.tgz" "$from/kafka/$KAFKA_VERSION/kafka_2.13-$KAFKA_VERSION.tgz" && exit 0
-              sleep 5
+          fetch() {
+            for _ in 1 2 3; do
+              for from in https://downloads.apache.org https://archive.apache.org/dist; do
+                curl -fsSL -C - --connect-timeout 20 --max-time 120 -o "$RUNNER_TEMP/kafka-$1.tgz" "$from/kafka/$1/kafka_2.13-$1.tgz" && return
+                sleep 5
+              done
             done
-          done
-          exit 1
+            return 1
+          }
+          fetch "$KAFKA_VERSION"
+          fetch "$KAFKA_OLD_VERSION"
       - name: Against Kafka
         run: |
           # The runner's own Java will do.
-          echo "$KAFKA_SHA256  $RUNNER_TEMP/kafka.tgz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/kafka.tgz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/kafka_2.13-$KAFKA_VERSION"
-          bin/kafka-storage.sh format --standalone -t "$(bin/kafka-storage.sh random-uuid)" -c config/server.properties
-          bin/kafka-server-start.sh -daemon config/server.properties
-          for _ in $(seq 60); do bin/kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1 && break; sleep 1; done
-          cd "$GITHUB_WORKSPACE"
-          blood run vircolac.examples.kafka_selfcheck.main -- kafka://127.0.0.1
+          against() {
+            echo "Kafka $1"
+            echo "$2  $RUNNER_TEMP/kafka-$1.tgz" | sha256sum --check
+            tar -xzf "$RUNNER_TEMP/kafka-$1.tgz" -C "$RUNNER_TEMP"
+            cd "$RUNNER_TEMP/kafka_2.13-$1"
+            sed -i "s#^log.dirs=.*#log.dirs=$RUNNER_TEMP/kafka-data-$1#" config/server.properties
+            bin/kafka-storage.sh format --standalone -t "$(bin/kafka-storage.sh random-uuid)" -c config/server.properties
+            bin/kafka-server-start.sh config/server.properties > "$RUNNER_TEMP/kafka-$1.log" 2>&1 &
+            local broker=$!
+            for _ in $(seq 60); do bin/kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1 && break; sleep 1; done
+            cd "$GITHUB_WORKSPACE"
+            blood run vircolac.examples.kafka_selfcheck.main -- kafka://127.0.0.1
+            kill "$broker"
+            wait "$broker" || true
+          }
+          against "$KAFKA_OLD_VERSION" "$KAFKA_OLD_SHA256"
+          against "$KAFKA_VERSION" "$KAFKA_SHA256"
       - name: Against SignalR
         run: |
           # The runner's own .NET will do.

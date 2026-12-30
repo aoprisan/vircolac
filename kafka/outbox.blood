@@ -31,6 +31,8 @@ pub struct Outbox {
     stored: u64 = 0
     /// Something needs a fresh look at who leads what.
     stale: bool = false
+    /// The same, and nobody has asked since. What an answer left open can wait, see `AGAIN`.
+    urgent: bool = false
     /// Final answers the client has to pass on.
     events: Vec<Sent> = []
 }
@@ -40,8 +42,9 @@ pub struct TopicLane {
     partitions: u64 = 0
     /// Waiting for the number of partitions.
     waiting: Vec<Queued> = []
-    /// How often in a row the brokers didn't know this topic.
+    /// How often in a row the brokers didn't know this topic, and when that last counted.
     strikes: u64 = 0
+    struck: u64 = 0
     /// Where messages without a key go for now, and how many bytes went there.
     current: u64 = 0
     filled: u64 = 0
@@ -78,7 +81,8 @@ pub struct Sent { number: u64, result: Result<Position, Error> }
 @derive(Copy, Eq, Show)
 pub struct Position { pub partition: u32, pub offset: i64 }
 
-/// About ten seconds of asking, see `AGAIN`. Until then, the topic may just be too new.
+/// About ten seconds of asking, see `AGAIN`. Until then, the topic may just be too new: brokers
+/// hear of one at different times.
 const STRIKES: u64 = 100
 
 /// Messages without a key change the partition after this many bytes.
@@ -97,12 +101,17 @@ pub fn Outbox.publish(mut o: Outbox, move message: Message) -> u64 {
     let topic = message.topic.clone()
     if !o.topics.contains(topic) {
         o.topics.insert(topic.clone(), TopicLane {})
-        o.stale = true
+        look_again(mut o)
     }
     let q = Queued { number: o.last, size, message }
     let known = match o.topics.get_view(topic) { .Some(t) => t.partitions > 0, .None => false }
     if known { place(mut o, topic, q) } else { let _ = o.topics.modify(topic) { mut t => t.waiting.push(q.clone()) } }
     o.last
+}
+
+priv fn look_again(mut o: Outbox) {
+    o.stale = true
+    o.urgent = true
 }
 
 /// Puts a message in line for a partition.
@@ -143,15 +152,20 @@ pub fn Outbox.settled(o: Outbox, number: u64) -> bool { o.low > number }
 /// The topics we need to know about.
 pub fn Outbox.wanted(o: Outbox) -> Vec<str> { o.topics.keys() }
 
-/// Takes in who leads what.
-pub fn Outbox.learn(mut o: Outbox, topics: Vec<TopicInfo>) {
+/// Takes in who leads what. `now` is in nanoseconds.
+pub fn Outbox.learn(mut o: Outbox, topics: Vec<TopicInfo>, now: u64) {
     o.stale = false
+    o.urgent = false
     for t in topics {
         if !o.topics.contains(t.name) { continue }
         if t.code != 0 {
             let strikes: u64 = 0
             let _ = o.topics.modify(t.name) { mut x =>
-                x.strikes += 1
+                // Answers can come much faster than that.
+                if x.strikes == 0 || now >= x.struck + AGAIN.ns.to_u64() {
+                    x.strikes += 1
+                    x.struck = now
+                }
                 strikes = x.strikes
             }
             // There's no hope, or not any more.
@@ -178,7 +192,11 @@ pub fn Outbox.learn(mut o: Outbox, topics: Vec<TopicInfo>) {
         for p in t.partitions { if p.leader < 0 && has_work(o, Place { topic: t.name.clone(), partition: p.index }) { o.stale = true } }
     }
     // A topic that came up after we asked isn't in the answer.
-    o.topics.for_each { _name, t => if t.partitions == 0 { o.stale = true } }
+    for name in o.topics.keys() {
+        let known = match o.topics.get_view(name) { .Some(t) => t.partitions > 0, .None => true }
+        if known { continue }
+        if topics.any({ t => t.name == name }) { o.stale = true } else { look_again(mut o) }
+    }
 }
 
 priv fn has_work(o: Outbox, at: Place) -> bool {
@@ -270,7 +288,7 @@ priv fn again(mut l: Lane) {
 
 /// The request with these is gone, and nobody knows how far it got.
 pub fn Outbox.lose(mut o: Outbox, places: Vec<Place>) {
-    o.stale = true
+    look_again(mut o)
     for at in places { let _ = o.lanes.modify(at) { mut l => rest(mut l, true) } }
 }
 
@@ -316,7 +334,7 @@ priv fn one_answer(mut o: Outbox, r: Outcome) -> bool {
         return true
     }
     if passes(r.code) {
-        o.stale = true
+        look_again(mut o)
         let unsure = r.code == TIMED_OUT || r.code == APPEND_UNSURE
         let doubtful = unsure || b.doubtful
         let _ = o.lanes.modify(r.place) { mut x => rest(mut x, doubtful) }

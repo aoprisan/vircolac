@@ -51,6 +51,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 27. **Kafka transactions.** `kafka/transaction.blood` decides what the coordinator is told next (pure), and `keep_transactions` in `kafka/client.blood` tells it. It uses the older kind of requests, which brokers from 3.1 to 4.x understand, and asks for a new epoch after each transaction that was taken back, so that no late message gets into the next one. Tested against a model of the coordinator and the group, and against three brokers of Kafka 4.3 with `examples/kafka_copy.blood`: copiers killed or frozen, connections cut, brokers killed, and each message copied exactly once.
 
+28. **Older Kafka brokers.** The self-check passes against 4.0.0, 4.1.1 and 4.3.2, and without groups against 3.9.1 and 3.1.2. The storms with `examples/kafka_copy.blood` pass on 4.0.0, too. This found a bug: the client gave up on a new topic after a fraction of a second, not ten.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

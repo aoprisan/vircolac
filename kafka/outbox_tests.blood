@@ -139,7 +139,7 @@ pub fn World.settle(mut w: World, mut o: Outbox) {
             o.name(w.given, 0)
         }
         // Like the client: only look if there is a reason to.
-        if o.stale { o.learn(w.layout(o.wanted())) }
+        if o.stale { o.learn(w.layout(o.wanted()), 0) }
         w.hear(mut o)
         for node in 0..NODES { w.serve(mut o, node.to_i32(), 9) }
     }
@@ -174,7 +174,7 @@ priv fn storm(mut t: std.Tape, forgetful: bool) -> bool {
         } else if what == 10 && news is .None {
             news = .Some(w.layout(o.wanted()))
         } else {
-            if news is .Some(n) { o.learn(n) }
+            if news is .Some(n) { o.learn(n, 0) }
             news = .None
             if forgetful {
                 let at = Place { topic: ["a", "b"][t.uint_span(0, 1)].clone(), partition: t.uint_span(0, 2).to_u32() }
@@ -238,28 +238,30 @@ test "a topic that comes up while we ask for others is looked up too" {
     let o = Outbox.new(1000, .None, false)
     let early = w.layout(o.wanted())
     let _ = o.publish(one("a"))
-    o.learn(early)
-    assert o.stale
+    o.learn(early, 0)
+    assert o.stale && o.urgent
 }
 
 test "an unknown topic fails in the end, and can be tried again" {
     let w = World.new()
     let o = Outbox.new(1000, .None, false)
     let _ = o.publish(one("nowhere"))
-    for _i in 1..STRIKES { o.learn(w.layout(o.wanted())) }
-    assert o.events.is_empty() && o.stale
-    o.learn(w.layout(o.wanted()))
+    // However fast the answers come, it takes ten seconds.
+    for _i in 0u64..1000 { o.learn(w.layout(o.wanted()), 5) }
+    for i in 1..STRIKES - 1 { o.learn(w.layout(o.wanted()), 5 + i * 100_000_000) }
+    assert o.events.is_empty() && o.stale && !o.urgent
+    o.learn(w.layout(o.wanted()), 11_000_000_000)
     assert o.events.len() == 1 && o.events[0].result == .Err(.Refused(refusal(UNKNOWN_TOPIC, .None)))
     assert o.settled(1) && o.wanted().is_empty()
     assert o.publish(one("nowhere")) == 2
-    assert o.stale && !o.settled(2)
+    assert o.stale && o.urgent && !o.settled(2)
 }
 
 test "a partition that isn't there" {
     let w = World.new()
     let o = Outbox.new(1000, .None, false)
     let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(3) })
-    o.learn(w.layout(o.wanted()))
+    o.learn(w.layout(o.wanted()), 0)
     assert o.events[0].result == .Err(.Invalid(.Partition))
 }
 
@@ -267,7 +269,7 @@ test "the count wraps around like the brokers' own" {
     let w = World.new()
     let o = Outbox.new(1000, .None, false)
     let _ = o.publish(Message { topic: "a", value: .None, partition: .Some(0) })
-    o.learn(w.layout(o.wanted()))
+    o.learn(w.layout(o.wanted()), 0)
     o.name(1, 0)
     let at = Place { topic: "a", partition: 0 }
     let _ = o.lanes.modify(at) { mut l => l.sequence = std.i32.MAX }
@@ -282,7 +284,7 @@ test "messages without a key share a batch, and move on after a while" {
     let o = Outbox.new(1_000_000, .None, false)
     o.name(1, 0)
     for _i in 0u64..3 { let _ = o.publish(one("a")) }
-    o.learn(w.layout(o.wanted()))
+    o.learn(w.layout(o.wanted()), 0)
     assert o.collect(1, 0).0.is_empty()
     assert o.collect(0, 0).0.len() == 1
     let _ = o.publish(Message { topic: "a", value: .Some(std.Vec.filled(STICKY, 1u8)) })

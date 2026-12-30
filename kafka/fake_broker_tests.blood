@@ -55,6 +55,8 @@ priv struct Broker {
     offered: Vec<i64> = [-1, -1, -1]
     /// Never answers a request to end a transaction.
     endless: bool = false
+    /// Knows no topics yet.
+    young: bool = false
     /// Of the group's only member.
     epoch: i32 = 0
 }
@@ -76,10 +78,10 @@ priv fn listing(b: Broker) -> std.bytes.Bytes {
     put_tags(mut out)
     put_null(mut out)
     put_i32(mut out, 1)
-    let topics = b.world.layout(["a", "b"])
+    let topics = if b.young { World.layout(World { logs: Map.new(), ..World.new() }, ["a", "b"]) } else { b.world.layout(["a", "b"]) }
     put_count(mut out, topics.len())
     for i in 0..topics.len() {
-        put_i16(mut out, 0)
+        put_i16(mut out, topics[i].code)
         put_text(mut out, topics[i].name)
         put_uuid(mut out, Uuid { high: 0, low: i + 1 })
         put_i8(mut out, 0)
@@ -458,6 +460,19 @@ test "sim: an answer that is lost doesn't double the message" {
         }?
         let .Some(l) = b.world.logs.get_view(Place { topic: "a", partition: 0 }) else { return assert false }
         assert l.values == [b"1".to_vec(), std.bytes.of_str(QUIT), b"2".to_vec(), std.bytes.of_str(HUSH), b"3".to_vec()]
+    }
+}
+
+test "sim: a topic that the broker hasn't heard of yet gets time" {
+    provide { Sim } {
+        let b = with_client<Error>(Broker { young: true, ..broker() }, URL, Options {}) { c =>
+            for i in 0u64..20 { c.send(to(0, "$i"))? }
+            assert (try c.flush(std.time.millis(350))) is .Err(.Conn(.Timeout))
+            assert c.refused() == (0, .None)
+        }?
+        // It keeps asking, but not all the time.
+        let asked = b.log.count({ k => k == METADATA.key })
+        assert asked >= 3 && asked <= 6
     }
 }
 
