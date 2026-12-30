@@ -502,13 +502,13 @@ grants: [Grant { source: .Blood, via: ["vircolac", "schedule"], caps: [.Clock] }
 Then add core first and the protocol after it. In the other order Blood asks for more grants:
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path iothub --name vircolac.iothub --caps Clock,Net,Random,Scheduler
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path signalr --name vircolac.signalr --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path core --name vircolac --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path nats --name vircolac.nats --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path mqtt --name vircolac.mqtt --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path amqp --name vircolac.amqp --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path kafka --name vircolac.kafka --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path iothub --name vircolac.iothub --caps Clock,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path signalr --name vircolac.signalr --caps Clock,Net,Random,Scheduler
 ```
 
 Take only the protocols you need. `iothub` needs `mqtt` before it, and always `tls`, too.
@@ -523,7 +523,7 @@ grants: [
 ```
 
 ```sh
-blood pkg add github:aoprisan/vircolac@v0.12.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
+blood pkg add github:aoprisan/vircolac@v0.13.0 --path tls --name vircolac.tls --caps Clock,Fs,Net,Random,Scheduler
 ```
 
 ## Working on it
