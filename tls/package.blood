@@ -2,7 +2,7 @@
 /// only those who use TLS should have to grant that.
 Package {
     name: "vircolac.tls"
-    version: "0.15.0"
+    version: "0.16.0"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "vircolac", caps: [.Clock, .Net, .Random, .Scheduler] }
