@@ -216,57 +216,75 @@ priv fn resumed(c: vircolac.signalr.Client) needs { std.tasks.Tasks } fails { vi
     assert c.reconnects() == 0 && c.connection_id() == id && c.invoke("Id", [], limit())? == s(id)
 }
 
+/// All that a connection can do, whichever way it takes.
+priv fn everything(c: vircolac.signalr.Client, protocol: vircolac.signalr.Protocol) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { vircolac.signalr.Error } {
+    assert !c.connection_id().is_empty() && c.invoke("Id", [], limit())? == s(c.connection_id())
+    assert c.invoke("Add", [n(40), n(2)], limit())? == n(42)
+    assert c.invoke("Nothing", [], limit())? == .Null
+    let odd = "jö \u{1E} \"\\ \n \u{1F980}"
+    assert c.invoke("Echo", [s(odd)], limit())? == s(odd)
+    for size in [90u64, 125, 126, 127, 30_000] {
+        let long = "x".repeat(size)
+        assert c.invoke("Echo", [s(long)], limit())? == s(long)
+    }
+    assert (try c.invoke("Fail", [], limit())) is .Err(.Failed { reason }) && reason.contains("on purpose")
+    assert (try c.invoke("Nothing", [n(1)], limit())) is .Err(.Failed { .. })
+    assert (try c.invoke("NoSuchThing", [], limit())) is .Err(.Failed { .. })
+    assert (try c.invoke("Slow", [], std.time.millis(50))) == .Err(.Conn(.Timeout))
+    std.sys.Stdio.eprintln("calls, results and failures: ok")
+
+    values(c, protocol)?
+    std.sys.Stdio.eprintln("bytes, dates, numbers and records: ok")
+
+    streams(c)?
+    std.sys.Stdio.eprintln("streams, whole, broken, ended early and too slow: ok")
+
+    summed(c, 5, 20_000)?
+    summed(c, 0, 1)?
+    paired(c)?
+    cut_short(c)?
+    failing(c)?
+    both_ways(c, protocol)?
+    std.sys.Stdio.eprintln("streams to the server, whole, cut short, failed and both ways: ok")
+
+    c.invoke("Join", [s("us")], limit())?
+    c.send("Say", [s("us"), s("hello")])?
+    let heard = c.next_within(limit())?
+    assert heard is .Some(.Call(call)) && call.target == "Said" && call.arguments == [s("hello")] && !call.wants_answer()
+    asked(c)?
+    std.sys.Stdio.eprintln("being called, and answering: ok")
+
+    let before = c.invoke("Noted", [], limit())?.as_u64() ?? 0
+    let from = std.sys.Clock.now()
+    for _i in 0..COUNT { c.send("Note", [])? }
+    // Calls can overtake each other on the server.
+    while (c.invoke("Noted", [], limit())?.as_u64() ?? 0) < before + COUNT { std.tasks.sleep(std.time.millis(5)) ?? () }
+    std.sys.Stdio.eprintln("$COUNT calls without an answer in ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+    assert c.reconnects() == 0 && c.stopped() is .None && c.dropped() == 0
+
+    // The server hangs up without asking us to come back.
+    assert (try c.invoke("HangUp", [], limit())) is .Err(.Ended { .. })
+    assert c.next_within(limit())? is .None && c.stopped() is .Some(.Ended { .. })
+}
+
 priv fn run(base: str, protocol: vircolac.signalr.Protocol) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.signalr.Error } {
     let hub = "$base/check"
-    with_client<vircolac.signalr.Error>(hub, vircolac.signalr.Options { protocol }) { c =>
-        assert !c.connection_id().is_empty() && c.invoke("Id", [], limit())? == s(c.connection_id())
-        assert c.invoke("Add", [n(40), n(2)], limit())? == n(42)
-        assert c.invoke("Nothing", [], limit())? == .Null
-        let odd = "jö \u{1E} \"\\ \n \u{1F980}"
-        assert c.invoke("Echo", [s(odd)], limit())? == s(odd)
-        for size in [90u64, 125, 126, 127, 30_000] {
-            let long = "x".repeat(size)
-            assert c.invoke("Echo", [s(long)], limit())? == s(long)
-        }
-        assert (try c.invoke("Fail", [], limit())) is .Err(.Failed { reason }) && reason.contains("on purpose")
-        assert (try c.invoke("Nothing", [n(1)], limit())) is .Err(.Failed { .. })
-        assert (try c.invoke("NoSuchThing", [], limit())) is .Err(.Failed { .. })
-        assert (try c.invoke("Slow", [], std.time.millis(50))) == .Err(.Conn(.Timeout))
-        std.sys.Stdio.eprintln("calls, results and failures: ok")
-
-        values(c, protocol)?
-        std.sys.Stdio.eprintln("bytes, dates, numbers and records: ok")
-
-        streams(c)?
-        std.sys.Stdio.eprintln("streams, whole, broken, ended early and too slow: ok")
-
-        summed(c, 5, 20_000)?
-        summed(c, 0, 1)?
-        paired(c)?
-        cut_short(c)?
-        failing(c)?
-        both_ways(c, protocol)?
-        std.sys.Stdio.eprintln("streams to the server, whole, cut short, failed and both ways: ok")
-
-        c.invoke("Join", [s("us")], limit())?
-        c.send("Say", [s("us"), s("hello")])?
-        let heard = c.next_within(limit())?
-        assert heard is .Some(.Call(call)) && call.target == "Said" && call.arguments == [s("hello")] && !call.wants_answer()
-        asked(c)?
-        std.sys.Stdio.eprintln("being called, and answering: ok")
-
-        let before = c.invoke("Noted", [], limit())?.as_u64() ?? 0
-        let from = std.sys.Clock.now()
-        for _i in 0..COUNT { c.send("Note", [])? }
-        // Calls can overtake each other on the server.
-        while (c.invoke("Noted", [], limit())?.as_u64() ?? 0) < before + COUNT { std.tasks.sleep(std.time.millis(5)) ?? () }
-        std.sys.Stdio.eprintln("$COUNT calls without an answer in ${(std.sys.Clock.now() - from) / 1_000_000} ms")
-        assert c.reconnects() == 0 && c.stopped() is .None && c.dropped() == 0
-
-        // The server hangs up without asking us to come back.
-        assert (try c.invoke("HangUp", [], limit())) is .Err(.Ended { .. })
-        assert c.next_within(limit())? is .None && c.stopped() is .Some(.Ended { .. })
-    }?
+    let ways: Vec<vircolac.signalr.Way> = if protocol == .Json { [.WebSockets, .ServerSentEvents, .LongPolling] } else { [.WebSockets, .LongPolling] }
+    for way in ways {
+        let options = vircolac.signalr.Options { protocol, ways: [way] }
+        std.sys.Stdio.eprintln("$way")
+        with_client<vircolac.signalr.Error>(hub, options) { c =>
+            assert c.way() == way
+            everything(c, protocol)?
+        }?
+    }
+    // Something in between doesn't let WebSockets through, and the hub knows only one way.
+    for (path, way) in [("blocked", if protocol == .Json { vircolac.signalr.Way.ServerSentEvents } else { vircolac.signalr.Way.LongPolling }), ("polls", vircolac.signalr.Way.LongPolling)] {
+        with_client<vircolac.signalr.Error>("$base/$path", vircolac.signalr.Options { protocol, resume: .Some(std.time.seconds(5)) }) { c =>
+            assert c.way() == way && c.invoke("Add", [n(1), n(2)], limit())? == n(3)
+        }?
+    }
+    std.sys.Stdio.eprintln("the next way if one doesn't work: ok")
 
     with_client<vircolac.signalr.Error>(hub, vircolac.signalr.Options { protocol, resume: .Some(std.time.seconds(10)) }) { c => resumed(c)? }?
     std.sys.Stdio.eprintln("going on after the connection was cut: ok")
@@ -275,10 +293,12 @@ priv fn run(base: str, protocol: vircolac.signalr.Protocol) needs { vircolac.Tra
     assert why_not(secret, protocol) == .Some(.Refused { status: 401 })
     assert why_not("$base/nowhere", protocol) == .Some(.Refused { status: 404 })
     let extra: Vec<vircolac.signalr.Header> = [vircolac.signalr.Header { name: "X-Who", value: "me" }]
-    with_client<vircolac.signalr.Error>("$secret?room=a%20b", vircolac.signalr.Options { protocol, token: .Some("let-me-in"), headers: extra }) { c =>
-        assert c.invoke("Query", [s("room")], limit())? == s("a b")
-        assert c.invoke("Header", [s("X-Who")], limit())? == s("me")
-    }?
+    for way in ways {
+        with_client<vircolac.signalr.Error>("$secret?room=a%20b", vircolac.signalr.Options { protocol, token: .Some("let-me-in"), headers: extra.clone(), ways: [way] }) { c =>
+            assert c.invoke("Query", [s("room")], limit())? == s("a b")
+            assert c.invoke("Header", [s("X-Who")], limit())? == s("me")
+        }?
+    }
     with_client<vircolac.signalr.Error>(secret, vircolac.signalr.Options { protocol, token: .Some("let-me-in"), skip_negotiation: true }) { c =>
         assert c.invoke("Add", [n(1), n(2)], limit())? == n(3)
     }?

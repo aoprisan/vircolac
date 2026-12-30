@@ -1,4 +1,4 @@
-/// The HTTP/1.1 for the negotiation, beyond what core has for WebSockets.
+/// The HTTP/1.1 for the negotiation and for connections without a WebSocket, beyond what core has.
 namespace vircolac.signalr
 
 const MOST_BODY: u64 = 1_048_576
@@ -22,7 +22,7 @@ priv fn check_headers(headers: Vec<Header>) fails { Invalid } {
 
 priv fn check_token(token: str) fails { Invalid } { if token.is_empty() || !vircolac.is_visible(token) { fail .Token } }
 
-/// A request without a body. The parts were checked before.
+/// The start of a request. The parts were checked before.
 priv fn write_request(mut out: std.bytes.Bytes, method: str, target: str, host: str, token: Option<str>, headers: Vec<Header>, last: str) {
     out.push_str("$method $target HTTP/1.1\r\nHost: $host\r\n")
     if token is .Some(t) { out.push_str("Authorization: Bearer $t\r\n") }
@@ -30,47 +30,127 @@ priv fn write_request(mut out: std.bytes.Bytes, method: str, target: str, host: 
     out.push_str("$last\r\n")
 }
 
-/// The body, once all of it is there. `ended` says that nothing more will come.
-priv fn whole_body(h: vircolac.HttpHead, raw: [u8], ended: bool) -> Option<Vec<u8>> fails { ProtocolError } {
-    if raw.len() > MOST_BODY { fail .Http }
-    if !(h.get("transfer-encoding") is .None) {
-        if !h.lists("transfer-encoding", "chunked") { fail .Http }
-        return unchunk(raw)?
+/// The cookies of an answer, ready to be sent back. A server behind a load balancer may be found
+/// again only with them.
+priv fn cookies(h: vircolac.HttpHead) -> str {
+    let all = ""
+    for x in h.headers {
+        if x.name != "set-cookie" { continue }
+        let pair = x.value.split(";")[0].trim()
+        if !vircolac.is_visible(pair) || !pair.contains("=") || pair.starts_with("=") || pair.ends_with("=") { continue }
+        if !all.is_empty() { all.push("; ") }
+        all.push(pair)
     }
-    if h.get("content-length") is .Some(text) {
-        let size = std.num.parse_u64(text) catch { _ => fail .Http }
-        if size > MOST_BODY { fail .Http }
-        if raw.len() >= size { return .Some(raw[..size].to_vec()) }
-        return .None
-    }
-    if ended { .Some(raw.to_vec()) } else { .None }
+    all
 }
 
-priv fn unchunk(raw: [u8]) -> Option<Vec<u8>> fails { ProtocolError } {
-    let body: Vec<u8> = []
-    let at: u64 = 0
+/// Adds cookies to those that the user sends. There may only be one such header.
+priv fn with_cookies(headers: Vec<Header>, more: str) -> Vec<Header> {
+    let all = headers.clone()
+    if more.is_empty() { return all }
+    for i in 0..all.len() {
+        if std.text.lower(all[i].name) == "cookie" {
+            all[i].value.push("; $more")
+            return all
+        }
+    }
+    all.push(Header { name: "Cookie", value: more.clone() })
+    all
+}
+
+/// How far the body of an answer has got. Internal, though not `priv`.
+@derive(Copy)
+struct Body {
+    at: Part
+    /// Bytes until the end of the chunk, or of a body with a known length.
+    left: u64
+}
+
+@derive(Copy, Eq)
+enum Part {
+    /// Everything until the server hangs up.
+    Open
+    Sized
+    /// The line with the size of a chunk.
+    Size
+    Chunk
+    /// The end of the line after a chunk.
+    Gap
+    /// The lines after the last chunk.
+    Trailer
+    Over
+}
+
+fn Body.new(h: vircolac.HttpHead) -> Body fails { ProtocolError } {
+    if h.status == 204 || h.status == 304 { return Body { at: .Over, left: 0 } }
+    if !(h.get("transfer-encoding") is .None) {
+        if !h.lists("transfer-encoding", "chunked") { fail .Http }
+        return Body { at: .Size, left: 0 }
+    }
+    if h.get("content-length") is .Some(text) {
+        let left = std.num.parse_u64(text) catch { _ => fail .Http }
+        return Body { at: if left == 0 { .Over } else { .Sized }, left }
+    }
+    Body { at: .Open, left: 0 }
+}
+
+/// Moves on by one step: the bytes it brings, how many it took, and where that leaves us. `.None`
+/// means that more bytes are needed.
+fn Body.step(b: Body, raw: [u8]) -> Option<(Vec<u8>, u64, Body)> fails { ProtocolError } {
+    match b.at {
+        .Over => .None,
+        .Open => if raw.is_empty() { .None } else { .Some((raw.to_vec(), raw.len(), b)) },
+        .Sized | .Chunk => {
+            if raw.is_empty() { return .None }
+            let n = std.num.min(raw.len(), b.left)
+            let then: Part = if n < b.left { b.at } else if b.at == .Sized { .Over } else { .Gap }
+            .Some((raw[..n].to_vec(), n, Body { at: then, left: b.left - n }))
+        }
+        .Gap => {
+            if raw.len() < 2 { return .None }
+            if raw[0] != 13 || raw[1] != 10 { fail .Http }
+            .Some(([], 2, Body { at: .Size, left: 0 }))
+        }
+        .Size => {
+            let .Some(end) = http_line(raw)? else { return .None }
+            let size: u64 = 0
+            let digits: u64 = 0
+            for c in raw[..end] {
+                let digit = hex_digit(c) ?? { break }
+                digits += 1
+                if digits > 8 { fail .Http }
+                size = size * 16 + digit
+            }
+            if digits == 0 { fail .Http }
+            .Some(([], end + 2, Body { at: if size == 0 { .Trailer } else { .Chunk }, left: size }))
+        }
+        .Trailer => {
+            let .Some(end) = http_line(raw)? else { return .None }
+            .Some(([], end + 2, Body { at: if end == 0 { .Over } else { .Trailer }, left: 0 }))
+        }
+    }
+}
+
+/// Where the first line ends.
+priv fn http_line(raw: [u8]) -> Option<u64> fails { ProtocolError } {
+    let end = std.bytes.find(raw, 0, raw.len(), b"\r\n")
+    if end > 1024 { fail .Http }
+    if end == raw.len() { .None } else { .Some(end) }
+}
+
+/// Moves all that has arrived of the body to `out`.
+fn Body.take(mut b: Body, mut from: vircolac.FrameBuffer, mut out: vircolac.FrameBuffer) fails { ProtocolError } {
     loop {
-        let end = std.bytes.find(raw, at, raw.len(), b"\r\n")
-        if end == raw.len() {
-            if end - at > 1024 { fail .Http }
-            return .None
-        }
-        let size: u64 = 0
-        let digits: u64 = 0
-        for b in raw[at..end] {
-            let digit = hex_digit(b) ?? { break }
-            digits += 1
-            if digits > 8 { fail .Http }
-            size = size * 16 + digit
-        }
-        if digits == 0 || size > MOST_BODY { fail .Http }
-        at = end + 2
-        // Trailers may follow the last chunk. They don't matter: the connection ends here.
-        if size == 0 { return .Some(body) }
-        if raw.len() < at + size + 2 { return .None }
-        if raw[at + size] != 13 || raw[at + size + 1] != 10 { fail .Http }
-        for b in raw[at..at + size] { body.push(b) }
-        at += size + 2
+        let now = b
+        let got = from.next<(Vec<u8>, Body), ProtocolError>({ raw =>
+            match now.step(raw)? {
+                .Some((bytes, used, then)) => vircolac.Step.Frame { value: (bytes.clone(), then), used },
+                .None => vircolac.Step.More,
+            }
+        })?
+        let .Some((bytes, then)) = got else { return }
+        out.push(bytes)
+        b = then
     }
 }
 
@@ -78,4 +158,37 @@ priv fn hex_digit(b: u8) -> Option<u64> {
     if b >= 0x30 && b <= 0x39 { return .Some(b.to_u64() - 0x30) }
     let lower = b | 0x20
     if lower >= 0x61 && lower <= 0x66 { .Some(lower.to_u64() - 0x57) } else { .None }
+}
+
+/// Takes out all that is there.
+priv fn drain(mut b: vircolac.FrameBuffer) -> Vec<u8> {
+    let all: Option<Vec<u8>> = b.next<Vec<u8>, std.tasks.NoError>({ raw => vircolac.Step.Frame { value: raw.to_vec(), used: raw.len() } })
+    all ?? []
+}
+
+/// Moves the data of server-sent events from `lines` to `out`. `begun` says whether the event has
+/// already had data, and so does the answer.
+///
+/// Events don't matter otherwise: a hub message can take several, and brings its own end mark.
+priv fn take_events(mut lines: vircolac.FrameBuffer, mut out: vircolac.FrameBuffer, begun: bool, max: u64) -> bool fails { ProtocolError } {
+    let inside = begun
+    loop {
+        let got = lines.next<Vec<u8>, ProtocolError>({ raw =>
+            let end = std.bytes.find(raw, 0, raw.len(), b"\n")
+            if end > max + 1024 { fail .TooLarge }
+            if end == raw.len() { return .More }
+            let cut = if end > 0 && raw[end - 1] == 13 { end - 1 } else { end }
+            vircolac.Step.Frame { value: raw[..cut].to_vec(), used: end + 1 }
+        })?
+        let .Some(line) = got else { return inside }
+        if line.is_empty() {
+            inside = false
+        } else if line == b"data" || line.len() > 4 && line[..5] == b"data:" {
+            // A line break inside the data. JSON doesn't mind.
+            if inside { out.push([10u8]) }
+            inside = true
+            let from = std.num.min(line.len(), if line.len() > 5 && line[5] == 0x20 { 6 } else { 5 })
+            out.push(line[from..])
+        }
+    }
 }

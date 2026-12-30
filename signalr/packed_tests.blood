@@ -194,7 +194,7 @@ test "sim: packed bytes may come one at a time" {
 test "sim: says why MessagePack isn't possible" {
     provide { Sim } {
         let text_only = "{\"connectionId\":\"a\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"
-        assert refusal(World { negotiation: text_only }, PACKED)?.0 == .Some(.NoWebSockets)
+        assert refusal(World { negotiation: text_only }, PACKED)?.0 == .Some(.NoWay)
         let unknown = "The protocol 'messagepack' is not supported."
         assert refusal(World { handshake: "{\"error\":\"$unknown\"}" }, PACKED)?.0 == .Some(.Rejected { reason: unknown })
     }

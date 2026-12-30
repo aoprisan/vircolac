@@ -1,8 +1,10 @@
 // The server that signalr_selfcheck talks to: `dotnet run --project examples/signalr-server`.
 // It speaks JSON and MessagePack.
+// /blocked refuses WebSockets, and /polls only knows long polling.
 // Hubs: /check for everyone, /secret for the token "let-me-in", /away sends clients on to /secret.
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -12,6 +14,12 @@ var app = builder.Build();
 
 app.Use(async (context, next) =>
 {
+    // Like a proxy that knows nothing of WebSockets.
+    if (context.Request.Path.StartsWithSegments("/blocked") && context.Request.Headers.Upgrade == "websocket")
+    {
+        context.Response.StatusCode = 403;
+        return;
+    }
     if (context.Request.Path.StartsWithSegments("/secret") && context.Request.Headers.Authorization != "Bearer let-me-in")
     {
         context.Response.StatusCode = 401;
@@ -26,6 +34,8 @@ app.MapPost("/away/negotiate", (HttpContext context) => new
 });
 app.MapHub<CheckHub>("/check", o => o.AllowStatefulReconnects = true);
 app.MapHub<CheckHub>("/secret");
+app.MapHub<CheckHub>("/blocked", o => o.AllowStatefulReconnects = true);
+app.MapHub<CheckHub>("/polls", o => o.Transports = HttpTransportType.LongPolling);
 app.Run();
 
 class CheckHub : Hub

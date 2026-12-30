@@ -179,9 +179,9 @@ priv fn write_sequence(mut out: std.bytes.Bytes, first: u64) {
 /// What the server makes of the wish to connect.
 @derive(Eq, Show)
 priv enum Negotiated {
-    /// `token` goes into the URL of the WebSocket. `id` is how others know this connection.
-    /// `resumes` says that the server would keep the connection for a while after a break.
-    Here { id: str, token: str, resumes: bool }
+    /// `token` goes into the URL. `id` is how others know this connection. `resumes` says that the
+    /// server would keep the connection for a while after a break. `ways` can be empty.
+    Here { id: str, token: str, resumes: bool, ways: Vec<Way> }
     /// Ask over there, with this token if there is one.
     Elsewhere { url: str, token: Option<str> }
 }
@@ -193,21 +193,24 @@ priv fn read_negotiation(raw: [u8], format: str) -> Negotiated fails { Error } {
     if named(v, "url")? is .Some(url) { return .Elsewhere { url: url.clone(), token: named(v, "accessToken")? } }
     let .Some(id) = named(v, "connectionId")? else { fail .Protocol(.Negotiation) }
     let .Some(all) = member(v, "availableTransports") else { fail .Protocol(.Negotiation) }
-    if !offers(all, format) { fail .NoWebSockets }
     // Servers before version 1 have only the one name.
     let resumes = if member(v, "useStatefulReconnect") is .Some(r) { r.as_bool() ?? false } else { false }
-    .Here { id: id.clone(), token: named(v, "connectionToken")? ?? id, resumes }
+    .Here { id: id.clone(), token: named(v, "connectionToken")? ?? id, resumes, ways: ways_in(all, format) }
 }
 
 priv fn named(v: std.json.Value, name: str) -> Option<str> fails { Error } { read_text(v, name) catch { _ => fail .Protocol(.Negotiation) } }
 
-priv fn offers(transports: std.json.Value, format: str) -> bool {
+/// The ways that the server offers with this format.
+priv fn ways_in(transports: std.json.Value, format: str) -> Vec<Way> {
+    let found: Vec<Way> = []
     for i in 0..transports.len() {
         let .Ok(t) = try transports.at(i) else { continue }
-        let .Some(way) = member(t, "transport") else { continue }
+        let .Some(name) = member(t, "transport") else { continue }
         let .Some(formats) = member(t, "transferFormats") else { continue }
-        if way.as_str() != .Some("WebSockets") { continue }
-        for j in 0..formats.len() { if (try formats.at(j)) is .Ok(f) && f.as_str() is .Some(name) && name == format { return true } }
+        for way in [Way.WebSockets, Way.ServerSentEvents, Way.LongPolling] {
+            if name.as_str() != .Some(way.name()) { continue }
+            for j in 0..formats.len() { if (try formats.at(j)) is .Ok(f) && f.as_str() is .Some(x) && x == format { found.push(way) } }
+        }
     }
-    false
+    found
 }

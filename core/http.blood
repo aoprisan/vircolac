@@ -1,4 +1,4 @@
-/// The little HTTP/1.1 that it takes to open a WebSocket.
+/// The little HTTP/1.1 that it takes to open a WebSocket and to talk to a hub without one.
 namespace vircolac
 
 const MOST_HEAD: u64 = 65_536
@@ -14,6 +14,8 @@ pub struct HttpHead {
     pub status: u16
     /// With names in lower case.
     pub headers: Vec<HttpHeader>
+    /// HTTP/1.0.
+    pub old: bool
 }
 
 /// Whether this can be the name of a header.
@@ -60,7 +62,7 @@ pub fn decode_http_head(raw: [u8]) -> Step<HttpHead> fails { WebFault } {
         if colon == 0 || !is_http_name(line[..colon]) { fail .Http }
         headers.push(HttpHeader { name: std.text.lower(line[..colon]), value: line[colon + 1..].trim().clone() })
     }
-    .Frame { value: HttpHead { status: status.to_u16(), headers }, used: end + 4 }
+    .Frame { value: HttpHead { status: status.to_u16(), headers, old: parts[0] == "HTTP/1.0" }, used: end + 4 }
 }
 
 /// The first header with this name, given in lower case.
@@ -76,6 +78,11 @@ pub fn HttpHead.lists(h: HttpHead, name: str, word: str) -> bool {
         for part in x.value.split(",") { if std.text.lower(part.trim()) == word { return true } }
     }
     false
+}
+
+/// Whether the server takes another request on this connection, once the body is over.
+pub fn HttpHead.stays(h: HttpHead) -> bool {
+    if h.old { h.lists("connection", "keep-alive") } else { !h.lists("connection", "close") }
 }
 
 /// The headers that ask for a WebSocket. `key` is 16 random bytes in base64, and `protocol` what to

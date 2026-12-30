@@ -82,6 +82,9 @@ Message-broker clients for the Blood language, and a SignalR client: one reposit
 - ASP.NET Core answers 409 while it is still busy with the last attempt to resume. Try again.
 - With `AllowStatefulReconnects`, sending to a group waits for members whose connection is broken. Load tests need a group per client.
 - To test resuming, cut connections after a time, not after a number of bytes: the server confirms once a second, and what is unconfirmed has to fit through one connection.
+- When a client leaves, ASP.NET Core drops the calls it hasn't started, over every way and with or without a goodbye. A check that counts calls has to end with an `invoke`.
+- In a request pipeline before `MapHub`, `context.WebSockets.IsWebSocketRequest` is false. Look at the header `Upgrade`.
+- Over long polling the hub sends no pings, and an answer to a `POST` waits while the hub is too busy to read. So `State.posting` stops the count of silent spells, and `State.quiet` watches the other direction.
 - `std.json.Value` holds its lists in a `buf`, not a `Vec`: build them with `std.buf.new()` and read them with `get`.
 - .NET 10 refuses a `CancellationToken` in hub methods that don't stream: the call just fails.
 - In byte strings (`b"..."`) a `$` stands for itself; in text it is `$$`.

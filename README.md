@@ -10,7 +10,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
 | `vircolac.iothub` (`iothub/`) | Device client for Azure IoT Hub, on top of `vircolac.mqtt` | Messages both ways, direct methods, device twin, reconnect. **Never tried on a real hub** |
-| `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams both ways, JSON and MessagePack, tokens, redirects, reconnect, resuming a connection |
+| `vircolac.signalr` (`signalr/`) | Client for ASP.NET Core SignalR | Calls both ways, streams both ways, JSON and MessagePack, tokens, redirects, reconnect, resuming a connection, WebSockets, server-sent events and long polling |
 | `vircolac.tls` (`tls/`) | TLS 1.3 for any of the clients | In use by all |
 | `vircolac.examples` (`examples/`) | Programs to run by hand | |
 
@@ -441,12 +441,13 @@ priv fn run() needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.s
 `main` looks as in the quick start for NATS. Over `https://` it needs the TLS layer too.
 
 - `invoke` waits for the result of a method. `send` doesn't, and never says if the method failed or doesn't exist.
+- **Closing right after `send` can lose calls.** All of them go out, but ASP.NET Core drops those that it hasn't started when a client leaves. End with an `invoke`, which waits its turn.
 - `stream` calls a method that has a stream of results: read them with `next`, then give it back with `client.end`. The server can't be slowed down, so a stream whose reader falls behind by more than `capacity` results ends with `.Slow`.
 - `client.next()` brings what the server calls. If `call.wants_answer()`, the server waits for `client.answer` or `client.refuse`. Beyond `Options.inbox` unread calls, new ones are dropped, counted in `client.dropped()`, and refused if the server waits.
 - **Nothing is repeated or kept when a connection breaks**, unless it can be resumed: see below. What waits fails with `.Conn`, and the method may have run or not. Until the client is back, `send` and `invoke` fail at once. `Event.Back` says that it is: the server sees a new client with a new `connection_id()`, so join groups again and fetch what may have been missed.
 - When the server ends the connection for good, the client stops with `.Ended`. ASP.NET Core also does that when a hub calls `Context.Abort()`.
 - **Servers accept messages of up to 32 KiB** unless `MaximumReceiveMessageSize` is set, and hang up on larger ones. The reason they give is the same for every mistake.
-- `Options.token` is sent as `Authorization: Bearer`. `client.login` sets another one for the next connection. If the server sends the client on to another, as Azure SignalR Service does, that one gets neither your token nor your headers, only the token that came with the redirect. That service itself was never tried.
+- `Options.token` is sent as `Authorization: Bearer`. `client.login` sets another one for the next connection, and without a WebSocket for the next request. If the server sends the client on to another, as Azure SignalR Service does, that one gets neither your token nor your headers, only the token that came with the redirect. That service itself was never tried.
 
 ### Streams to the server
 
@@ -471,6 +472,21 @@ priv fn sum(client: vircolac.signalr.Client, numbers: Vec<u64>) -> std.json.Valu
 - **A slow method holds up the whole connection.** ASP.NET Core keeps 10 unread items of a stream (`StreamBufferCapacity`) and then reads nothing more from this client until the method goes on. Other calls wait meanwhile, so use a second client for them.
 - A stream ends with its connection: `push` then fails with `.Conn`, and so does `result`.
 
+### Without WebSockets
+
+Some networks don't let WebSockets through. The client then goes on with server-sent events, and if that fails too, with long polling. `client.way()` tells which one it took, and `Options.ways` which ones to try, in order:
+
+```blood
+vircolac.signalr.Options { ways: [.WebSockets, .LongPolling] }
+```
+
+- Every new connection starts with the first way again. A way that gets no answer costs `connect_timeout`, so leave out what you know doesn't work.
+- Everything works as over a WebSocket, except resuming a connection. A message whose request got no answer isn't sent again, because the server may have it: calls fail with `.Conn`.
+- Server-sent events can't carry MessagePack.
+- Both send each batch as an HTTP request of its own, and wait for the answer before the next. On a slow network that shows.
+- For long polling, a proxy in between has to allow requests that take 90 seconds, or `LongPolling.PollTimeout` on the server has to be shorter. More than 2 minutes there is too long for the client.
+- With several servers behind a load balancer, all requests of a connection have to reach the same one. The client sends the cookies of the negotiation back, which is how most balancers do it. We didn't try that with a real one.
+
 ### Resuming a connection
 
 `Options { resume: .Some(std.time.seconds(15)) }` lets the client go on with the same connection after a short break. The server has to allow it (.NET 8 or later):
@@ -485,7 +501,7 @@ app.MapHub<ChatHub>("/chat", o => o.AllowStatefulReconnects = true);
 - **In MessagePack, not while a message of more than 1 KiB is unconfirmed.** If the break falls into its middle, the server could fill it up with bytes of the next one. In JSON it notices, and the client connects anew.
 - **On the server, whoever sends to a group may wait for members whose connection is broken**, for some seconds. We saw that hold up other clients with much traffic in a common group.
 - Messages count towards `max_pending` until the server confirms them.
-- With `skip_negotiation` there is nothing to resume.
+- Only WebSockets can be resumed, and not with `skip_negotiation`.
 
 ### MessagePack
 
@@ -506,7 +522,7 @@ priv fn picture(client: vircolac.signalr.Client, move bytes: Vec<u8>) -> Option<
 - **Nothing is translated from text to bytes or dates.** With MessagePack, .NET refuses a date as text. For a `byte[]` it takes the letters of a text as the bytes, base64 or not, and says nothing.
 - **Names are written as in C#**: `Name`, not `name`. .NET ignores a name in the wrong case without a word.
 
-Not supported: server-sent events and long polling, and HTTP redirects (status 3xx).
+Not supported: HTTP redirects (status 3xx) and web proxies.
 
 ## Adding it to a project
 

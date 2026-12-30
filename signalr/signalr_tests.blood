@@ -7,11 +7,11 @@ test "reads the URL of a hub" {
     let a = read_address("https://Example.org/chat?tenant=a%20b")?
     assert a.to.host == "example.org" && a.to.port == 443 && a.to.tls && a.host() == "example.org"
     assert a.negotiation(false) == "/chat/negotiate?tenant=a%20b&negotiateVersion=1"
-    assert a.socket("x+/=") == "/chat?tenant=a%20b&id=x%2B%2F%3D"
-    assert a.socket("") == "/chat?tenant=a%20b"
+    assert a.connection("x+/=") == "/chat?tenant=a%20b&id=x%2B%2F%3D"
+    assert a.connection("") == "/chat?tenant=a%20b"
     let b = read_address("http://[::1]:5000")?
     assert b.to.host == "::1" && b.to.port == 5000 && !b.to.tls && b.host() == "[::1]:5000"
-    assert b.negotiation(false) == "/negotiate?negotiateVersion=1" && b.socket("") == "/"
+    assert b.negotiation(false) == "/negotiate?negotiateVersion=1" && b.connection("") == "/"
     assert read_address("http://h/a/")?.negotiation(false) == "/a/negotiate?negotiateVersion=1"
     assert !a.same_server(b) && b.same_server(b)
 }
@@ -21,8 +21,8 @@ test "refuses URLs that make no sense, and keeps secrets out of the error" {
         assert (try read_address(bad)) is .Err(.BadUrl { .. })
     }
     // These can't end a line of the request early.
-    assert read_address("http://h/a b?c d")?.socket("") == "/a%20b?c%20d"
-    assert vircolac.is_visible(read_address("http://h/\r\nX: y?\r\nZ: ö")?.socket(""))
+    assert read_address("http://h/a b?c d")?.connection("") == "/a%20b?c%20d"
+    assert vircolac.is_visible(read_address("http://h/\r\nX: y?\r\nZ: ö")?.connection(""))
     assert (try read_address("ftp://h/x?access_token=secret")) == .Err(.BadUrl { url: "ftp://h/x" })
     assert (try read_address("http://me:secret@h/x")) == .Err(.BadUrl { url: "***" })
 }
@@ -36,24 +36,102 @@ test "headers and tokens can't smuggle anything in" {
     for bad in ["", "a b", "a\r\nX: y", "ö"] { assert (try check_token(bad)) == .Err(.Token) }
 }
 
-priv fn head(name: str, value: str) -> vircolac.HttpHead { vircolac.HttpHead { status: 200, headers: [vircolac.HttpHeader { name: name.clone(), value: value.clone() }] } }
+priv fn head(name: str, value: str) -> vircolac.HttpHead { vircolac.HttpHead { status: 200, headers: [vircolac.HttpHeader { name: name.clone(), value: value.clone() }], old: false } }
+
+/// What a body gives when `raw` has arrived, and whether it is over.
+priv fn body_of(h: vircolac.HttpHead, raw: [u8]) -> (Vec<u8>, bool) fails { ProtocolError } {
+    let from = vircolac.FrameBuffer.new()
+    let out = vircolac.FrameBuffer.new()
+    from.push(raw)
+    let b = Body.new(h)?
+    b.take(mut from, mut out)?
+    (drain(mut out), b.at == .Over)
+}
 
 test "reads bodies of every kind" {
     let sized = head("content-length", "3")
-    assert whole_body(sized, b"ab", false)? is .None
-    assert whole_body(sized, b"abcd", false)? == .Some(b"abc".to_vec())
-    assert whole_body(sized, b"ab", true)? is .None
-    let open = head("x", "y")
-    assert whole_body(open, b"ab", false)? is .None && whole_body(open, b"ab", true)? == .Some(b"ab".to_vec())
+    assert body_of(sized, b"ab")? == (b"ab".to_vec(), false) && body_of(sized, b"abcd")? == (b"abc".to_vec(), true)
+    assert body_of(head("content-length", "0"), b"x")? == ([], true)
+    assert body_of(head("x", "y"), b"ab")? == (b"ab".to_vec(), false)
+    let empty = head("x", "y")
+    empty.status = 204
+    assert body_of(empty, b"")? == ([], true)
     let chunked = head("transfer-encoding", "chunked")
-    let raw = bytes("4\r\nWiki\r\nA;x=y\r\n0123456789\r\n0\r\n\r\n")
-    assert whole_body(chunked, raw, false)? == .Some(b"Wiki0123456789".to_vec())
-    for i in 0..raw.len() - 4 { assert whole_body(chunked, raw[..i], false)? is .None }
-    assert whole_body(chunked, raw[..9], true)? is .None
-    for bad in ["x\r\n", "\r\n", "FFFFFFFFFFFFFFFFFF\r\n", "200000\r\n", "1\r\nabc\r\n"] { assert (try whole_body(chunked, bytes(bad), false)) is .Err(.Http) }
-    assert (try whole_body(head("content-length", "-1"), b"", false)) is .Err(.Http)
-    assert (try whole_body(head("content-length", "99999999999"), b"", false)) is .Err(.Http)
-    assert (try whole_body(head("transfer-encoding", "gzip"), b"", false)) is .Err(.Http)
+    let raw = bytes("4\r\nWiki\r\nA;x=y\r\n0123456789\r\n0\r\nmore: y\r\n\r\n")
+    assert body_of(chunked, raw)? == (b"Wiki0123456789".to_vec(), true)
+    for i in 0..raw.len() { assert !body_of(chunked, raw[..i])?.1 }
+    assert body_of(chunked, bytes("1a\r\n${std.text.repeat("x", 26)}\r\n0\r\n\r\n"))?.0.len() == 26
+    for bad in ["x\r\n", "\r\n", "FFFFFFFFFFFFFFFFFF\r\n", "1\r\nabc\r\n"] { assert (try body_of(chunked, bytes(bad))) is .Err(.Http) }
+    assert (try Body.new(head("content-length", "-1"))) is .Err(.Http)
+    assert (try Body.new(head("transfer-encoding", "gzip"))) is .Err(.Http)
+}
+
+test "knows whether a connection takes another request" {
+    let h = head("connection", "Close")
+    assert !h.stays() && head("x", "y").stays() && head("connection", "keep-alive").stays()
+    let old = head("x", "y")
+    old.old = true
+    assert !old.stays()
+    old.headers[0] = vircolac.HttpHeader { name: "connection", value: "Keep-Alive" }
+    assert old.stays()
+}
+
+test "sends cookies back" {
+    let h = head("set-cookie", "lb=a1; Path=/; HttpOnly")
+    h.headers.push(vircolac.HttpHeader { name: "set-cookie", value: "b=c=d" })
+    for bad in ["x", "=y", "gone=; Max-Age=0", "a=b c", "a=\u{7}"] { h.headers.push(vircolac.HttpHeader { name: "set-cookie", value: bad.clone() }) }
+    assert_cookie(with_cookies([], cookies(h)), "lb=a1; b=c=d")
+    assert_cookie(with_cookies([Header { name: "cookie", value: "mine=1" }], cookies(h)), "mine=1; lb=a1; b=c=d")
+    assert with_cookies([], cookies(head("x", "y"))).is_empty()
+}
+
+priv fn assert_cookie(headers: Vec<Header>, value: str) { assert headers.len() == 1 && headers[0].value == value }
+
+test "events come out the same however they are cut" {
+    verify.property(seed: 5, trials: 80) { mut t =>
+        let wire = std.bytes.Bytes.new()
+        wire.push_str(":\r\n")
+        let want = std.bytes.Bytes.new()
+        for _i in 0..t.uint_span(1, 6) {
+            let text: str = ["{\"type\":6}\u{1E}", "{", "}\u{1E}{}\u{1E}", " x"][t.uint_span(0, 3)].clone()
+            let end = if t.draw<bool>() { "\r\n" } else { "\n" }
+            wire.push_str("${if t.draw<bool>() { "id: 7$end" } else { "" }}data: $text$end")
+            want.push_str(text)
+            // The same event goes on.
+            if t.draw<bool>() {
+                wire.push_str("data:more$end")
+                want.push_str("\nmore")
+            }
+            wire.push_str(end)
+        }
+        let events = t.draw<bool>()
+        let feed = Feed.new()
+        feed.body = Body { at: .Size, left: 0 }
+        let sent = if events { wire.clone() } else { want.clone() }
+        let http = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < sent.len() {
+            let to = std.num.min(at + t.uint_span(1, 15), sent.len())
+            http.push_str("0123456789abcdef"[to - at..to - at + 1])
+            http.push_str("\r\n")
+            http.push_bytes(sent.view_range(at, to))
+            http.push_str("\r\n")
+            at = to
+        }
+        http.push_str("0\r\n\r\n")
+        at = 0
+        while at < http.len() {
+            let to = std.num.min(at + t.uint_span(1, 30), http.len())
+            feed.frames.push(http.view_range(at, to))
+            let _ = try feed.pour(if events { .ServerSentEvents } else { .LongPolling }, 1_000)
+            at = to
+        }
+        feed.body.at == .Over && drain(mut feed.records) == std.bytes.Bytes.into_vec(move want)
+    }
+    let endless = Feed.new()
+    endless.body = Body { at: .Open, left: 0 }
+    endless.frames.push(std.bytes.of_str("data: ${std.text.repeat("x", 3_000)}"))
+    assert (try endless.pour(.ServerSentEvents, 1_000)) == .Err(.TooLarge)
 }
 
 test "messages come out the same however they are cut" {
@@ -171,21 +249,25 @@ test "nothing from outside makes the decoders trap" {
         let _ = try read_message(raw)
         let _ = try read_handshake(raw)
         let _ = try read_negotiation(raw, "Text")
-        let _ = try whole_body(head("transfer-encoding", "chunked"), raw, t.draw<bool>())
+        let _ = try body_of(head("transfer-encoding", "chunked"), raw)
+        let feed = Feed.new()
+        feed.body = Body { at: .Open, left: 0 }
+        feed.frames.push(raw)
+        let _ = try feed.pour(.ServerSentEvents, 10)
         true
     }
 }
 
 test "reads the server's answers to the negotiation" {
     let ways = "\"availableTransports\":[{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\"]},{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]}]"
-    assert read_negotiation(bytes("{\"negotiateVersion\":1,\"connectionId\":\"me\",\"connectionToken\":\"tok\",$ways}"), "Text")? == .Here { id: "me", token: "tok", resumes: false }
-    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Text")? == .Here { id: "me", token: "me", resumes: false }
+    assert read_negotiation(bytes("{\"negotiateVersion\":1,\"connectionId\":\"me\",\"connectionToken\":\"tok\",$ways}"), "Text")? == .Here { id: "me", token: "tok", resumes: false, ways: [.LongPolling, .WebSockets] }
+    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Text")? == .Here { id: "me", token: "me", resumes: false, ways: [.LongPolling, .WebSockets] }
     assert read_negotiation(bytes("{\"url\":\"https://x/y\",\"accessToken\":\"t\"}"), "Text")? == .Elsewhere { url: "https://x/y", token: .Some("t") }
     assert read_negotiation(bytes("{\"url\":\"https://x/y\"}"), "Text")? == .Elsewhere { url: "https://x/y", token: .None }
     assert (try read_negotiation(bytes("{\"error\":\"go away\"}"), "Text")) == .Err(.Rejected { reason: "go away" })
-    assert (try read_negotiation(bytes("{\"connectionId\":\"me\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Binary\"]}]}"), "Text")) == .Err(.NoWebSockets)
-    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Binary")? is .Here { .. }
-    assert (try read_negotiation(bytes("{\"connectionId\":\"me\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"), "Binary")) == .Err(.NoWebSockets)
+    assert (try read_negotiation(bytes("{\"connectionId\":\"me\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Binary\"]}]}"), "Text")) is .Ok(.Here { ways: none, .. }) && none.is_empty()
+    assert read_negotiation(bytes("{\"connectionId\":\"me\",$ways}"), "Binary")? is .Here { ways, .. } && ways == [.WebSockets]
+    assert (try read_negotiation(bytes("{\"connectionId\":\"me\",\"availableTransports\":[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\"]}]}"), "Binary")) is .Ok(.Here { ways: none, .. }) && none.is_empty()
     for bad in ["", "[]", "{}", "{\"connectionId\":1}", "{\"connectionId\":\"a\"}", "<html>"] { assert (try read_negotiation(bytes(bad), "Text")) == .Err(.Protocol(.Negotiation)) }
     assert read_handshake(b"{}")? is .None
     assert read_handshake(b"{\"error\":\"no\"}")? == .Some("no")

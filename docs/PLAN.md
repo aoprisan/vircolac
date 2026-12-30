@@ -47,6 +47,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 25. **Resuming connections in SignalR.** `signalr/ledger.blood` (pure) counts and keeps the messages, and is checked with random breaks. `resume` in `signalr/client.blood` goes back to the connection. Checked with the self-check in both protocols against ASP.NET Core 10.0, and under load: through 184 cut connections no call was broken off, and none of 74,455 numbered calls was lost or run twice. The first version ran calls twice, because the server doesn't count some items of streams; hence `Ledger.is_sure`.
 
+26. **Server-sent events and long polling in SignalR.** `signalr/requests.blood` has the requests, and `plain_session` in `signalr/client.blood` the tasks. The client takes the first of `Options.ways` that works. Checked with the self-check over each way against ASP.NET Core 10.0, under load with connections cut and servers killed (nothing wrong and nothing run twice), idle for longer than a poll lasts, and with a hub that is busy for longer than the keep-alive.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

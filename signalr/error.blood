@@ -43,9 +43,9 @@ pub enum Error {
     Refused { status: u16 }
     /// The server declined the connection and said why.
     Rejected { reason: str }
-    /// The server doesn't offer WebSockets, the only transport this client has, or not with the
-    /// format of the protocol: text for JSON, binary for MessagePack.
-    NoWebSockets
+    /// The server offers none of `Options.ways`, or not with the format of the protocol: text for
+    /// JSON, binary for MessagePack.
+    NoWay
     /// The method failed. The reason is what the server cares to tell.
     Failed { reason: str }
     /// The server ended the connection. The reason can be empty. It does that, for example, with

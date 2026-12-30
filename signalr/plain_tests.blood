@@ -1,0 +1,498 @@
+/// Server-sent events and long polling, against a hub that serves several connections at once.
+namespace vircolac.signalr
+
+/// How the hub without WebSockets behaves. The defaults are a healthy one.
+priv struct Shop {
+    ways: str = "[{\"transport\":\"WebSockets\",\"transferFormats\":[\"Text\",\"Binary\"]},{\"transport\":\"ServerSentEvents\",\"transferFormats\":[\"Text\"]},{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\",\"Binary\"]}]"
+    /// Answers upgrades with this status.
+    web: str = "403"
+    /// Answers requests for events with this status, and holds events back.
+    events: str = "200"
+    holds: bool = false
+    /// Answers the handshake with this.
+    handshake: str = "{}"
+    /// Ends the connection after every answer.
+    closes: bool = false
+    /// Writes one byte at a time.
+    drip: bool = false
+    /// Answers a poll with nothing after this many milliseconds.
+    patience: u64 = 300
+    /// Reads the next message, and hangs up instead of answering.
+    drops: bool = false
+    /// Answers messages with this status.
+    post: str = "200"
+    /// Never answers messages.
+    stuck: bool = false
+    /// Has forgotten the connection.
+    forgets: bool = false
+
+    // What it has seen.
+    requests: Vec<str> = []
+    tokens: Vec<str> = []
+    messages: Vec<HubMessage> = []
+    faults: Vec<str> = []
+    sockets: u64 = 0
+    largest: u64 = 0
+
+    // The connection.
+    number: u64 = 0
+    /// The client wants to resume it.
+    kept: bool = false
+    polled: bool = false
+    greeted: bool = false
+    over: bool = false
+    protocol: Protocol = .Json
+    out: Vec<u8> = []
+    inbox: Vec<u8> = []
+    flows: Vec<Inflow> = []
+}
+
+priv struct Counter {
+    listener: std.os.Fd
+    shop: std.sync.Mutex<Shop>
+}
+
+/// Runs a client against a fresh hub and returns what the hub has seen.
+@inline
+priv fn with_plain<E>(s: Shop, options: Options, body: Client -> () from { body } fails E) -> Shop needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error, std.sys.IoError, E } {
+    let h = Counter { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(80), std.sys.ListenOptions {})?, shop: std.sync.Mutex.new(s.clone()) }
+    defer close_counter(move h)
+    scope {
+        let clerks = fork { all { attend(h), attend(h), attend(h), attend(h) } }
+        defer std.tasks.Task.cancel(move clerks)
+        let c = Client.open(URL, options)?
+        defer Client.release(move c)
+        scope {
+            let io = fork { c.run() }
+            defer c.close(move io)
+            body(c)?
+        }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    let seen = h.shop.with { mut s => s.clone() }
+    assert seen.faults.is_empty()
+    seen
+}
+
+priv fn plain_refusal(s: Shop, options: Options) -> Option<Error> needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { std.sys.IoError } {
+    let h = Counter { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(80), std.sys.ListenOptions {})?, shop: std.sync.Mutex.new(s.clone()) }
+    defer close_counter(move h)
+    scope {
+        let clerks = fork { all { attend(h), attend(h), attend(h), attend(h) } }
+        defer std.tasks.Task.cancel(move clerks)
+        match move (try Client.open(URL, options)) {
+            .Ok(c) => {
+                Client.release(move c)
+                .None
+            }
+            .Err(e) => .Some(e),
+        }
+    }
+}
+
+priv fn close_counter(move h: Counter) needs { std.sys.Net } {
+    let Counter { listener, shop } = move h
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move shop)
+}
+
+/// Serves one connection after the other.
+priv fn attend(h: Counter) needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let fd = loop {
+            match move (try std.sys.Net.accept_nonblocking(h.listener)) {
+                .Ok(found) => break found,
+                .Err(_) => {}
+            }
+            if (try std.tasks.sleep(std.time.millis(1))) is .Err(_) { return }
+        }
+        h.shop.with { mut s => s.sockets += 1 }
+        let _done: Option<()> = try serve_requests(fd, h.shop)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn serve_requests(fd: std.os.Fd, shop: std.sync.Mutex<Shop>) needs { std.sys.Net, std.tasks.Tasks } fails { ProtocolError, std.sys.IoError, std.tasks.Cancelled } {
+    loop {
+        let raw = std.bytes.Bytes.new()
+        while std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") == raw.len() { if !hear(fd, mut raw)? { return } }
+        let head = std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n")
+        let lines = std.text.from_utf8_lossy(raw.view_range(0, head)).split("\r\n")
+        let size: u64 = 0
+        let cookie = ""
+        let accept = ""
+        let token = ""
+        for l in lines {
+            if l.starts_with("Content-Length: ") { size = (try std.num.parse_u64(l[16..])).ok() ?? 0 }
+            if l.starts_with("Cookie: ") { cookie = l[8..].clone() }
+            if l.starts_with("Accept: ") { accept = l[8..].clone() }
+            if l.starts_with("Authorization: Bearer ") { token = l[22..].clone() }
+        }
+        while raw.len() < head + 4 + size { if !hear(fd, mut raw)? { return } }
+        let body: Vec<u8> = raw.view_range(head + 4, head + 4 + size).to_vec()
+        let first = lines[0]
+        let s = shop.with { mut s =>
+            // Polls are too many to list.
+            if !first.starts_with("GET /hub?id=") || accept == "text/event-stream" { s.requests.push(first.split(" HTTP")[0].clone()) }
+            if s.tokens.is_empty() || s.tokens[s.tokens.len() - 1] != token { s.tokens.push(token.clone()) }
+            s.clone()
+        }
+        if first.starts_with("POST /hub/negotiate") {
+            let answer = shop.with { mut s =>
+                s.number += 1
+                s.kept = first.contains("useStatefulReconnect=true")
+                s.polled = false
+                s.greeted = false
+                s.over = false
+                s.forgets = false
+                s.protocol = .Json
+                s.out = []
+                s.inbox = []
+                s.flows = []
+                "{${if s.kept { "\"useStatefulReconnect\":true," } else { "" }}\"negotiateVersion\":1,\"connectionId\":\"id${s.number}\",\"connectionToken\":\"t${s.number}\",\"availableTransports\":${s.ways}}"
+            }
+            reply(fd, s, "200 OK\r\nSet-Cookie: lb=a1; Path=/", std.bytes.of_str(answer))?
+            return
+        }
+        if cookie != "lb=a1" { wrong(shop, "cookie") }
+        if !first.contains("/hub?id=t${s.number} ") || s.forgets {
+            reply(fd, s, "404 Not Found", [])?
+            if s.closes { return }
+            continue
+        }
+        if std.text.from_utf8_lossy(raw).contains("Upgrade: websocket") {
+            reply(fd, s, "${s.web} No", [])?
+            return
+        }
+        if s.kept { wrong(shop, "can't be resumed") }
+        if first.starts_with("POST ") {
+            if !s.polled { wrong(shop, "message before the first poll") }
+            if s.stuck && s.greeted {
+                std.tasks.sleep(std.time.seconds(5))?
+                return
+            }
+            let answers = shop.with { mut s =>
+                s.largest = std.num.max(s.largest, size)
+                take_post(mut s, body)
+            }
+            if answers is .Err(e) { fail e }
+            if s.drops && s.greeted {
+                shop.with { mut s => s.drops = false }
+                return
+            }
+            reply(fd, s, "${if s.greeted { s.post } else { "200" }} OK", [])?
+        } else if accept == "text/event-stream" {
+            if s.events != "200" {
+                reply(fd, s, "${s.events} No", [])?
+                return
+            }
+            shop.with { mut s => s.polled = true }
+            send_events(fd, shop, s)?
+            return
+        } else {
+            let was = shop.with { mut s => std.mem.replace(mut s.polled, true) }
+            let left = s.patience
+            let got: Vec<u8> = []
+            let over = false
+            while was && got.is_empty() && !over && left > 0 {
+                shop.with { mut s =>
+                    got = std.mem.replace(mut s.out, [])
+                    over = s.over && got.is_empty()
+                }
+                if got.is_empty() && !over { std.tasks.sleep(std.time.millis(1))? }
+                left -= 1
+            }
+            reply(fd, s, if over { "204 No Content" } else { "200 OK" }, got)?
+        }
+        if s.closes { return }
+    }
+}
+
+/// One stream of events, until the client leaves or the connection is over.
+priv fn send_events(fd: std.os.Fd, shop: std.sync.Mutex<Shop>, s: Shop) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let mine = s.number
+    let world = World { drip: s.drip }
+    say(fd, world, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n:\r\n\r\n"))?
+    loop {
+        let (next, over) = shop.with { mut s =>
+            let next: Vec<u8> = if s.holds || s.number != mine { [] } else { std.mem.replace(mut s.out, []) }
+            (next, s.over || s.number != mine)
+        }
+        // A message can take two events.
+        for piece in [next[..next.len() / 2].to_vec(), next[next.len() / 2..].to_vec()] {
+            if piece.is_empty() { continue }
+            let event = std.bytes.Bytes.new()
+            event.push_str("data: ")
+            event.push_bytes(piece)
+            event.push_str("\r\n\r\n")
+            let chunk = std.bytes.Bytes.new()
+            chunk.push_str("${hex(event.len())}\r\n")
+            chunk.push_bytes(event)
+            chunk.push_str("\r\n")
+            say(fd, world, chunk)?
+        }
+        if over {
+            say(fd, world, b"0\r\n\r\n")?
+            return
+        }
+        std.tasks.sleep(std.time.millis(1))?
+    }
+}
+
+priv fn hex(n: u64) -> str {
+    let text = ""
+    let left = n
+    while left > 0 {
+        text = "${"0123456789abcdef"[left % 16..left % 16 + 1]}$text"
+        left = left / 16
+    }
+    if text.is_empty() { "0" } else { text }
+}
+
+priv fn reply(fd: std.os.Fd, s: Shop, status: str, body: [u8]) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let out = std.bytes.Bytes.new()
+    let length = if status.starts_with("204") { "" } else { "Content-Length: ${body.len()}\r\n" }
+    out.push_str("HTTP/1.1 $status\r\n$length${if s.closes { "Connection: close\r\n" } else { "" }}\r\n")
+    out.push_bytes(body)
+    say(fd, World { drip: s.drip }, out)?
+}
+
+priv fn wrong(shop: std.sync.Mutex<Shop>, what: str) { shop.with { mut s => s.faults.push(what.clone()) } }
+
+/// Handles what a request carried. Messages may be cut anywhere.
+priv fn take_post(mut s: Shop, body: [u8]) -> Result<(), ProtocolError> {
+    try {
+        for b in body { s.inbox.push(b) }
+        let all = vircolac.FrameBuffer.new()
+        all.push(s.inbox)
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(s.out)
+        if !s.greeted {
+            let .Some(hello) = all.next<Vec<u8>, ProtocolError>({ b => decode_record(b, 1_000)? })? else { return .Ok(()) }
+            let text = std.text.from_utf8_lossy(hello)
+            if text.contains("messagepack") { s.protocol = .MessagePack }
+            if "$text\u{1E}" != s.protocol.handshake(false) { s.faults.push("handshake") }
+            s.greeted = true
+            out.push_str(s.handshake)
+            out.push_byte(END)
+        }
+        let p = s.protocol
+        let got: Vec<HubMessage> = []
+        while all.next<Vec<u8>, ProtocolError>({ b => p.divide(b, 2_000_000)? })? is .Some(record) { got.push(p.read(record, 2_000_000)?) }
+        let world = std.sync.Mutex.new(World {})
+        for m in got {
+            s.messages.push(m.clone())
+            take_uploads(world, p, mut s.flows, m, mut out)
+            if m is .Close { .. } { s.over = true }
+            if m is .Call { id, target, arguments, packed, uploads, stream } {
+                if target == QUIT { s.over = true }
+                if uploads.is_empty() { respond(p, mut out, id, target, arguments, packed, stream) }
+            }
+        }
+        let seen = std.sync.Mutex.into_inner(move world)
+        for f in seen.faults { s.faults.push(f.clone()) }
+        s.inbox = drain(mut all)
+        s.out = std.bytes.Bytes.into_vec(move out)
+        .Ok(())
+    } catch { e => .Err(e) }
+}
+
+const PLAIN: Vec<Way> = [.ServerSentEvents, .LongPolling]
+
+priv fn plainly(way: Way) -> Options { Options { ways: [way], reconnect: SOON } }
+
+/// Everything a connection carries, both ways.
+priv fn talks(c: Client, large: str) fails { Error } {
+    for i in 0u64..5 { assert echo(c, i) }
+    assert c.invoke("Echo", [.Str(large.clone())], HALF)? == .Str(large.clone())
+    let numbers = c.stream("Count", [num(20)], 100)?
+    defer c.end(move numbers)
+    for i in 0u64..20 { assert numbers.next()? == .Some(num(i)) }
+    assert numbers.next()? is .None
+    let sum = c.start("Sum", [], 1)?
+    defer c.forget(move sum)
+    for i in 0u64..10 { c.push(sum.uploads[0], num(i))? }
+    c.finish(sum.uploads[0])?
+    assert sum.result(HALF)? == num(45)
+    c.send("Call", [])?
+    for i in 0u64..3 { assert c.next_within(HALF)? is .Some(.Call(call)) && call.arguments == [num(i)] }
+}
+
+test "sim: talks over events and polls" {
+    provide { Sim } {
+        for way in PLAIN {
+            let s = with_plain<Error>(Shop {}, plainly(way)) { c =>
+                assert c.way() == way && c.connection_id() == "id1"
+                talks(c, "a\nb \u{1F980}")?
+            }?
+            assert s.messages[s.messages.len() - 1] is .Close { .. } && s.number == 1
+            assert s.requests.contains("GET /hub?id=t1") == (way == .ServerSentEvents)
+        }
+        let s = with_plain<Error>(Shop {}, Options { ways: PLAIN.clone(), protocol: .MessagePack }) { c =>
+            assert c.way() == .LongPolling
+            talks(c, "x")?
+        }?
+        assert s.protocol == .MessagePack
+    }
+}
+
+test "sim: servers that end every connection, and answers cut anywhere" {
+    provide { Sim } {
+        for way in PLAIN { let _ = with_plain<Error>(Shop { closes: true }, plainly(way)) { c => talks(c, "x")? }? }
+        for way in PLAIN { let _ = with_plain<Error>(Shop { drip: true }, plainly(way)) { c => assert echo(c, 1) && echo(c, 2) }? }
+    }
+}
+
+test "sim: takes the next way if one doesn't work" {
+    provide { Sim } {
+        let soon = Options { connect_timeout: std.time.millis(50), reconnect: SOON }
+        let s = with_plain<Error>(Shop {}, soon) { c => assert c.way() == .ServerSentEvents && echo(c, 1) }?
+        assert s.number == 2
+        let s = with_plain<Error>(Shop { events: "500" }, soon) { c => assert c.way() == .LongPolling && echo(c, 1) }?
+        assert s.number == 3
+        // Something in between keeps the events.
+        let s = with_plain<Error>(Shop { holds: true }, soon) { c => assert c.way() == .LongPolling && echo(c, 1) }?
+        assert s.number == 3
+        let polls = "[{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\"]}]"
+        let s = with_plain<Error>(Shop { ways: polls }, soon) { c => assert c.way() == .LongPolling }?
+        assert s.number == 1
+    }
+}
+
+test "sim: only asks for resuming where that is possible" {
+    provide { Sim } {
+        let s = with_plain<Error>(Shop {}, Options { resume: .Some(HALF) }) { c => assert c.way() == .ServerSentEvents && echo(c, 1) }?
+        assert s.number == 2 && s.requests[0].contains("useStatefulReconnect")
+        let polls = "[{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\"]}]"
+        let other = with_plain<Error>(Shop { ways: polls }, Options { resume: .Some(HALF) }) { c => assert c.way() == .LongPolling && echo(c, 1) }?
+        assert other.number == 2
+    }
+}
+
+test "sim: says why no way works" {
+    provide { Sim } {
+        let soon = Options { connect_timeout: std.time.millis(50) }
+        let polls = "[{\"transport\":\"LongPolling\",\"transferFormats\":[\"Text\"]}]"
+        assert plain_refusal(Shop { ways: polls }, Options { ways: [.WebSockets, .ServerSentEvents] })? == .Some(.NoWay)
+        assert plain_refusal(Shop {}, Options { ways: [] })? == .Some(.NoWay)
+        assert plain_refusal(Shop {}, Options { ways: [.WebSockets] })? == .Some(.Refused { status: 403 })
+        assert plain_refusal(Shop { events: "500" }, Options { ways: [.WebSockets, .ServerSentEvents] })? == .Some(.Refused { status: 403 })
+        // The hub's no counts for all ways.
+        assert plain_refusal(Shop { handshake: "{\"error\":\"no\"}" }, soon)? == .Some(.Rejected { reason: "no" })
+    }
+}
+
+test "sim: a message without an answer isn't sent again" {
+    provide { Sim } {
+        for way in PLAIN {
+            let s = with_plain<Error>(Shop { drops: true }, plainly(way)) { c =>
+                // Its result can still come with the events.
+                let _ = try c.invoke("Echo", [num(1)], HALF)
+                assert c.next_within(HALF)? is .Some(.Back { id }) && id == "id2"
+                assert echo(c, 2) && c.reconnects() == 1
+            }?
+            let n: u64 = 0
+            for m in s.messages { if m is .Call { arguments, .. } && arguments == [num(1)] { n += 1 } }
+            assert n == 1
+        }
+    }
+}
+
+priv fn comes_back(c: Client) fails { Error } {
+    let _ = try c.invoke("Echo", [num(1)], HALF)
+    assert c.next_within(HALF)? is .Some(.Back { .. }) && echo(c, 2)
+}
+
+test "sim: comes back when the server has ended or forgotten the connection" {
+    provide { Sim } {
+        for way in PLAIN {
+            let _ = with_plain<Error>(Shop {}, plainly(way)) { c =>
+                c.send(QUIT, [])?
+                assert c.next_within(HALF)? is .Some(.Back { .. }) && echo(c, 1)
+            }?
+            let _ = with_plain<Error>(Shop { post: "500", }, Options { ways: [way], reconnect: vircolac.Reconnect { attempts: 0 } }) { c =>
+                let _ = try c.invoke("Echo", [num(1)], HALF)
+                let _ = c.next()
+                assert c.stopped() == .Some(.Refused { status: 500 })
+            }?
+        }
+    }
+}
+
+test "sim: many bytes go out in several requests" {
+    provide { Sim } {
+        let s = with_plain<Error>(Shop {}, plainly(.LongPolling)) { c =>
+            c.send("Note", [.Str("x".repeat(300_000))])?
+            assert echo(c, 1)
+        }?
+        assert s.largest == MOST_POST
+    }
+}
+
+test "sim: polls that bring nothing are repeated, and pings go on" {
+    provide { Sim } {
+        let options = Options { ways: [.LongPolling], keep_alive: vircolac.KeepAlive { every: std.time.millis(20), misses: 2 } }
+        let s = with_plain<Error>(Shop { patience: 30 }, options) { c =>
+            std.tasks.sleep(std.time.millis(200)) ?? ()
+            assert echo(c, 1) && c.reconnects() == 0
+        }?
+        let pings: u64 = 0
+        for m in s.messages { if m is .Ping { pings += 1 } }
+        assert pings > 5
+    }
+}
+
+test "sim: notices a server that takes pings but doesn't answer them" {
+    provide { Sim } {
+        for way in PLAIN {
+            let options = Options { ways: [way], reconnect: vircolac.Reconnect { attempts: 0 }, close_timeout: std.time.millis(10), keep_alive: vircolac.KeepAlive { every: std.time.millis(20), misses: 2 } }
+            let _ = with_plain<Error>(Shop { stuck: true }, options) { c =>
+                let _ = c.next()
+                assert c.stopped() == .Some(.Conn(.Timeout))
+            }?
+        }
+    }
+}
+
+test "sim: waits for a hub that is busy with a message" {
+    provide { Sim } {
+        let options = Options { ways: [.LongPolling], reconnect: vircolac.Reconnect { attempts: 0 }, close_timeout: std.time.millis(10), keep_alive: vircolac.KeepAlive { every: std.time.millis(20), misses: 2 } }
+        let _ = with_plain<Error>(Shop { stuck: true }, options) { c =>
+            c.send("Note", [])?
+            std.tasks.sleep(std.time.millis(150)) ?? ()
+            assert c.stopped() is .None
+        }?
+    }
+}
+
+test "sim: shows the token of the day in every request" {
+    provide { Sim } {
+        let options = Options { ways: [.LongPolling], token: .Some("a") }
+        let s = with_plain<Error>(Shop {}, options) { c =>
+            assert echo(c, 1)
+            c.login(.Some("b"))?
+            assert echo(c, 2) && echo(c, 3)
+        }?
+        assert s.tokens.contains("a") && s.tokens[s.tokens.len() - 1] == "b"
+    }
+}
+
+test "sim: notices that nothing comes any more, though pings are answered" {
+    provide { Sim } {
+        for way in PLAIN {
+            let options = Options { ways: [way], reconnect: vircolac.Reconnect { attempts: 0 }, keep_alive: vircolac.KeepAlive { every: std.time.millis(20), misses: 2 } }
+            let _ = with_plain<Error>(Shop { patience: 10_000 }, options) { c =>
+                std.tasks.sleep(std.time.millis(100)) ?? ()
+                assert c.stopped() is .None
+                // Almost there, but then something comes.
+                c.state.with { mut s => s.quiet = quiet_limit(way) - 1 }
+                assert echo(c, 1)
+                std.tasks.sleep(std.time.millis(50)) ?? ()
+                assert c.stopped() is .None
+                c.state.with { mut s => s.quiet = quiet_limit(way) - 1 }
+                let _ = c.next()
+                assert c.stopped() == .Some(.Conn(.Timeout))
+            }?
+        }
+    }
+}

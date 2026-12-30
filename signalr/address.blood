@@ -43,8 +43,8 @@ fn Address.negotiation(a: Address, resume: bool) -> str {
     "${a.path}${slash}negotiate?${more}negotiateVersion=1${if resume { "&useStatefulReconnect=true" } else { "" }}"
 }
 
-/// The path and query of the WebSocket. `token` is empty if there was no negotiation.
-fn Address.socket(a: Address, token: str) -> str {
+/// The path and query of a connection. `token` is empty if there was no negotiation.
+fn Address.connection(a: Address, token: str) -> str {
     let query: str = a.query.clone()
     if !token.is_empty() {
         if !query.is_empty() { query.push("&") }

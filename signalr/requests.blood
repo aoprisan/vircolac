@@ -1,0 +1,174 @@
+/// Connections without a WebSocket: we send with requests, and the server with its answers.
+namespace vircolac.signalr
+
+/// How many requests the handshake may take. Three are usual.
+const MOST_POLLS: u64 = 10
+
+/// What came back for a request.
+priv struct Answer {
+    status: u16
+    body: Vec<u8>
+    cookies: str
+    /// The connection can take another request.
+    stays: bool
+}
+
+/// Sends a request and reads the whole answer.
+priv fn fetch(fd: std.os.Fd, request: std.bytes.Bytes, max: u64) -> Answer needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    vircolac.write_all(fd, request) catch { e => fail .Conn(e) }
+    let from = vircolac.FrameBuffer.new()
+    let head = read_answer_head(fd, mut from)?
+    let body = Body.new(head) catch { e => fail .Protocol(e) }
+    let out = vircolac.FrameBuffer.new()
+    let stays = head.stays() && body.at != .Open
+    loop {
+        body.take(mut from, mut out) catch { e => fail .Protocol(e) }
+        if out.pending() > max { fail .Protocol(.TooLarge) }
+        if body.at == .Over { break }
+        if !more(fd, mut from, body)? { break }
+    }
+    // Nobody asked for more, so this connection has lost its way.
+    Answer { status: head.status, body: drain(mut out), cookies: cookies(head), stays: stays && from.pending() == 0 }
+}
+
+/// Reads on. `false` if the body ends here, because the server hung up.
+priv fn more(fd: std.os.Fd, mut from: vircolac.FrameBuffer, body: Body) -> bool needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    from.read_more(fd) catch {
+        vircolac.ConnError.Closed => {
+            // Any other body was cut off.
+            if body.at != .Open { fail .Conn(.Closed) }
+            return false
+        }
+        e => fail .Conn(e)
+    }
+    true
+}
+
+/// Skips answers that only say that the real one is on its way.
+priv fn read_answer_head(fd: std.os.Fd, mut from: vircolac.FrameBuffer) -> vircolac.HttpHead needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    loop {
+        let head = read_head(fd, mut from)?
+        if head.status >= 200 { return head }
+        if head.status == 101 { fail .Protocol(.Http) }
+    }
+}
+
+priv fn fetch_in_time(fd: std.os.Fd, request: std.bytes.Bytes, max: u64, options: Options) -> Answer needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let got: Result<Answer, Error> = try {
+        with_timeout(options.connect_timeout) { .Ok(fetch(fd, request, max)?) }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    match move got { .Ok(a) => a, .Err(e) => fail e }
+}
+
+/// The same on a connection of its own.
+priv fn fetch_once(at: Address, request: std.bytes.Bytes, max: u64, options: Options) -> Answer needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let fd = dial(at, options)?
+    let got = try fetch_in_time(fd, request, max, options)
+    vircolac.Transport.close(move fd)
+    match move got { .Ok(a) => a, .Err(e) => fail e }
+}
+
+/// Asks for messages. With `events`, the answer has no end.
+fn Ticket.poll(t: Ticket, token: Option<str>, events: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_request(mut out, "GET", t.at.connection(t.token), t.at.host(), token, t.headers, if events { "Accept: text/event-stream\r\n" } else { "" })
+    out
+}
+
+/// Carries messages to the server. They may be cut anywhere: it puts them together again.
+fn Ticket.post(t: Ticket, token: Option<str>, bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_request(mut out, "POST", t.at.connection(t.token), t.at.host(), token, t.headers, "Content-Type: application/octet-stream\r\nContent-Length: ${bytes.len()}\r\n")
+    out.push_bytes(bytes)
+    out
+}
+
+/// Checks the answer to a request that belongs to a connection.
+priv fn check_status(status: u16) fails { Error } {
+    // It is over, or the server has forgotten it.
+    if status == 204 || status == 404 { fail .Conn(.Closed) }
+    if status != 200 && status != 202 { fail .Refused { status } }
+}
+
+priv fn open_events(t: Ticket, id: str, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let fd = dial(t.at, options)?
+    let made: Result<Feed, Error> = try {
+        with_timeout(options.connect_timeout) {
+            let feed = listen(fd, t)?
+            let a = fetch_once(t.at, t.post(t.pass, std.bytes.of_str(options.protocol.handshake(false))), MOST_BODY, options)?
+            check_status(a.status)?
+            // A proxy that holds events back shows here.
+            let on = true
+            while !greeted(mut feed, options)? {
+                if !on || feed.body.at == .Over { fail .Conn(.Closed) }
+                on = more(fd, mut feed.frames, feed.body)?
+                feed.pour(.ServerSentEvents, options.max_message) catch { e => fail .Protocol(e) }
+            }
+            .Ok(feed)
+        }
+    } catch {
+        std.tasks.Timeout { .. } => .Err(.Conn(.Timeout))
+        e => .Err(e)
+    }
+    match move made {
+        .Ok(feed) => Connection { fd, feed, id: id.clone(), ticket: t.clone(), resumes: false, way: .ServerSentEvents },
+        .Err(e) => {
+            vircolac.Transport.close(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn listen(fd: std.os.Fd, t: Ticket) -> Feed needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    vircolac.write_all(fd, t.poll(t.pass, true)) catch { e => fail .Conn(e) }
+    let feed = Feed.new()
+    let head = read_answer_head(fd, mut feed.frames)?
+    if head.status != 200 { fail .Refused { status: head.status } }
+    if !std.text.lower(head.get("content-type") ?? "").starts_with("text/event-stream") { fail .Protocol(.Http) }
+    feed.body = Body.new(head) catch { e => fail .Protocol(e) }
+    feed
+}
+
+priv fn open_polls(t: Ticket, id: str, options: Options) -> Connection needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let feed = Feed.new()
+    let fd = dial(t.at, options)?
+    // The server answers the first poll at once. Only then does it take messages.
+    for step in 0..MOST_POLLS {
+        let request = if step == 1 { t.post(t.pass, std.bytes.of_str(options.protocol.handshake(false))) } else { t.poll(t.pass, false) }
+        let went = try advance(fd, request, step != 1, mut feed, options)
+        if went is .Err(e) {
+            vircolac.Transport.close(move fd)
+            fail e.clone()
+        }
+        // Whoever polls next needs one that works.
+        fd = renew(move fd, went is .Ok(Went { stays: true, .. }), t.at, options)?
+        if went is .Ok(Went { ready: true, .. }) { return Connection { fd, feed, id: id.clone(), ticket: t.clone(), resumes: false, way: .LongPolling } }
+    }
+    vircolac.Transport.close(move fd)
+    fail .Conn(.Timeout)
+}
+
+@derive(Copy)
+priv struct Went {
+    /// The hub has accepted us.
+    ready: bool
+    /// The connection can take another request.
+    stays: bool
+}
+
+priv fn advance(fd: std.os.Fd, request: std.bytes.Bytes, poll: bool, mut feed: Feed, options: Options) -> Went needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let a = fetch_in_time(fd, request, options.max_message + MOST_BODY, options)?
+    check_status(a.status)?
+    if poll { feed.records.push(a.body) }
+    Went { ready: poll && greeted(mut feed, options)?, stays: a.stays }
+}
+
+/// The same connection if it `stays`, or a new one.
+priv fn renew(move fd: std.os.Fd, stays: bool, at: Address, options: Options) -> std.os.Fd needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    if stays { return move fd }
+    vircolac.Transport.close(move fd)
+    dial(at, options)?
+}

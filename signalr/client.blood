@@ -124,6 +124,12 @@ priv linear struct State {
     ledger: Ledger
     /// Why the connection broke, while we try to resume it. Calls go on waiting meanwhile.
     broken: Option<Error>
+    way: Way
+    /// Without a WebSocket: a request with more than a ping in it waits for its answer. That can take
+    /// as long as the hub is busy.
+    posting: bool
+    /// For how long, in nanoseconds, no answer of the server has brought anything.
+    quiet: u64
     id: str
     last_call: u64
     waits: Vec<Wait>
@@ -169,7 +175,8 @@ pub fn Client.open(url: str, options: Options) -> Client needs { vircolac.Transp
     for b in random(8)? { seed = seed << 8 | b.to_u64() }
     let first = connect(home, options.token, options)?
     let id = first.id.clone()
-    let resumes = first.ticket is .Some(_)
+    let resumes = first.resumes
+    let way = first.way
     Client {
         options: options.clone()
         home
@@ -190,6 +197,9 @@ pub fn Client.open(url: str, options: Options) -> Client needs { vircolac.Transp
             resumes
             ledger: Ledger.new()
             broken: .None
+            way
+            posting: false
+            quiet: 0
             id
             last_call: 0
             waits: []
@@ -218,8 +228,8 @@ pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sy
     loop {
         match move next {
             .Some(conn) => {
-                let ticket = conn.ticket.clone()
-                let why = session(c, move conn)
+                let ticket: Option<Ticket> = if conn.resumes { .Some(conn.ticket.clone()) } else { .None }
+                let why = if conn.way == .WebSockets { session(c, move conn) } else { plain_session(c, move conn) }
                 let useful = c.state.with { mut s => std.mem.replace(mut s.proved, false) }
                 if useful {
                     delays.reset()
@@ -237,6 +247,8 @@ pub fn Client.run(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.sy
 
 /// Sends what is still queued, says goodbye and ends `run`, all within `close_timeout`. Calls that
 /// still wait for their result fail.
+///
+/// ASP.NET Core drops calls that it hasn't started by then. End with `invoke` if they matter.
 pub fn Client.close(c: Client, move io: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
     stop(c, .Conn(.Closed))
     let up = c.state.with { mut s => s.down is .None && s.broken is .None }
@@ -279,10 +291,14 @@ pub fn Client.reconnects(c: Client) -> u64 { c.state.with { mut s => s.era } }
 /// How the server calls this connection. Every new connection has another id. Empty with `skip_negotiation`.
 pub fn Client.connection_id(c: Client) -> str { c.state.with { mut s => s.id.clone() } }
 
+/// Which of `Options.ways` this connection has taken.
+pub fn Client.way(c: Client) -> Way { c.state.with { mut s => s.way } }
+
 /// How many calls of the server were dropped because nobody took them in time.
 pub fn Client.dropped(c: Client) -> u64 { c.state.with { mut s => s.dropped } }
 
-/// Sets the token for the next connection. The one in use stays as it is.
+/// Sets the token for the next connection. A WebSocket in use stays as it is, while the other ways
+/// show the new token from their next request on.
 ///
 /// For tokens that expire: call this with a fresh one well before that.
 pub fn Client.login(c: Client, token: Option<str>) fails { Error } {
@@ -608,7 +624,7 @@ pub fn Client.refuse(c: Client, call: Call, reason: str) fails { Error } {
 
 /// Uses one connection until it ends, and says why it did.
 priv fn session(c: Client, move conn: Connection) -> Error needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
-    let Connection { fd, feed, id: _, ticket } = move conn
+    let Connection { fd, feed, resumes, .. } = move conn
     let ahead = std.sync.Mutex.new(feed)
     // Room for all, so that none of them ever waits to report.
     let over: std.sync.Channel<Error> = std.sync.Channel.new(3)
@@ -616,7 +632,7 @@ priv fn session(c: Client, move conn: Connection) -> Error needs { vircolac.Tran
         let reader = fork { read_loop(c, fd, ahead, over) }
         let writer = fork { write_loop(c, fd, over) }
         let pulse = fork { ping_loop(c, over) }
-        let clerk = fork { if ticket is .Some(_) { confirm_loop(c) } }
+        let clerk = fork { if resumes { confirm_loop(c) } }
         let first: Error = (try over.recv()).ok() ?? .Conn(.Cancelled)
         std.tasks.Task.cancel(move reader)
         std.tasks.Task.cancel(move writer)
@@ -703,7 +719,7 @@ priv fn try_to_resume(c: Client, t: Ticket, useful: bool, mut delays: vircolac.B
         let over = c.state.with { mut s => s.broken is .None || !(s.stopped is .None) }
         if over { return .None }
         let token = c.token.with { mut t => t.clone() }
-        match move (try rejoin(c.home, t, token, c.options)) {
+        match move (try rejoin(t, token, c.options)) {
             .Ok(conn) => {
                 if picked_up(c) { return .Some(move conn) }
                 disconnect(move conn)
@@ -753,7 +769,7 @@ priv fn come_back(c: Client, mut delays: vircolac.Backoff) -> Option<Connection>
         let token = c.token.with { mut t => t.clone() }
         let failed = match move (try connect(c.home, token, c.options)) {
             .Ok(conn) => {
-                came_up(c, conn.id, conn.ticket is .Some(_))
+                came_up(c, conn.id, conn.way, conn.resumes)
                 return .Some(move conn)
             }
             .Err(e) => e,
@@ -763,11 +779,14 @@ priv fn come_back(c: Client, mut delays: vircolac.Backoff) -> Option<Connection>
     }
 }
 
-priv fn came_up(c: Client, id: str, resumes: bool) {
+priv fn came_up(c: Client, id: str, way: Way, resumes: bool) {
     c.state.with { mut s =>
         s.down = .None
         s.era += 1
         s.resumes = resumes
+        s.way = way
+        s.posting = false
+        s.quiet = 0
         s.ledger = Ledger.new()
         s.id = id.clone()
         s.heard = true
@@ -784,18 +803,7 @@ priv fn read_loop(c: Client, fd: std.os.Fd, ahead: std.sync.Mutex<Feed>, over: s
     let max = c.options.max_message
     let why = try {
         loop {
-            loop {
-                let next = feed.record(max) catch { e => fail Error.Protocol(e) }
-                let .Some(raw) = next else { break }
-                let m = c.options.protocol.read(raw, max) catch { e => fail Error.Protocol(e) }
-                if m is .Close { reason, again } {
-                    let ended = Error.Ended { reason: reason.clone() }
-                    // Otherwise it wants us back, for example because it is about to restart.
-                    if !again { stop(c, ended) }
-                    fail ended
-                }
-                arrived(c, m, raw.len()) catch { e => fail Error.Protocol(e) }
-            }
+            take_records(c, mut feed)?
             let turn = feed.turn(max) catch { e => fail Error.Protocol(e) }
             match turn {
                 .Some(.Closed) => break,
@@ -815,6 +823,23 @@ priv fn read_loop(c: Client, fd: std.os.Fd, ahead: std.sync.Mutex<Feed>, over: s
         Error.Conn(.Closed)
     } catch { e => e }
     let _ = over.try_send(why)
+}
+
+/// Handles all messages that have arrived whole.
+priv fn take_records(c: Client, mut feed: Feed) fails { Error } {
+    let max = c.options.max_message
+    loop {
+        let next = feed.record(max) catch { e => fail .Protocol(e) }
+        let .Some(raw) = next else { return }
+        let m = c.options.protocol.read(raw, max) catch { e => fail .Protocol(e) }
+        if m is .Close { reason, again } {
+            let ended = Error.Ended { reason: reason.clone() }
+            // Otherwise it wants us back, for example because it is about to restart.
+            if !again { stop(c, ended) }
+            fail ended
+        }
+        arrived(c, m, raw.len()) catch { e => fail .Protocol(e) }
+    }
 }
 
 /// Passes a message on to whoever waits for it. `size` is that of the message.
@@ -879,10 +904,12 @@ priv fn ping_loop(c: Client, over: std.sync.Channel<Error>) needs { std.tasks.Ta
     loop {
         if (try std.tasks.sleep(every)) is .Err(_) { return }
         let alive = c.state.with { mut s =>
-            if std.mem.replace(mut s.heard, false) { s.silent = 0 } else { s.silent += 1 }
+            // While a hub is busy with what we sent, its answer to that has to wait.
+            if std.mem.replace(mut s.heard, false) { s.silent = 0 } else if !s.posting { s.silent += 1 }
+            s.quiet = std.u64.saturating_add(s.quiet, every.ns.to_u64())
             s.poke = true
             ring(c.work)
-            s.silent == 0 || s.silent < c.options.keep_alive.misses
+            (s.silent == 0 || s.silent < c.options.keep_alive.misses) && s.quiet < quiet_limit(s.way)
         }
         if !alive {
             let _ = over.try_send(.Conn(.Timeout))
@@ -931,6 +958,7 @@ priv fn next_batch(c: Client, last: bool) -> Vec<(vircolac.WebKind, Vec<u8>)> {
             for m in s.ledger.unsent() { frames.push((p.frame(), m.clone())) }
         }
         if last { p.write_close(mut s.out) }
+        s.posting = s.way != .WebSockets && !s.out.is_empty()
         if !s.out.is_empty() {
             frames.push((p.frame(), std.bytes.Bytes.into_vec(std.mem.replace(mut s.out, std.bytes.Bytes.new()))))
         }
@@ -951,6 +979,188 @@ priv fn put(fd: std.os.Fd, frames: Vec<(vircolac.WebKind, Vec<u8>)>) needs { vir
         at += 4
     }
     vircolac.write_all(fd, bytes) catch { e => fail .Conn(e) }
+}
+
+// Without a WebSocket. See `requests.blood`.
+
+/// The server sends events every 15 seconds at least, or official clients would leave it.
+const QUIET_EVENTS: u64 = 60_000_000_000
+/// It answers a poll after 90 seconds at the latest, unless it is set up differently.
+const QUIET_POLL: u64 = 150_000_000_000
+/// How long to keep a connection for sending that isn't in use. Servers close them at some point,
+/// and a request that meets this may be lost.
+const IDLE: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+/// Proxies often refuse more than 1 MiB.
+const MOST_POST: u64 = 262_144
+
+/// How long a server may send nothing at all, though it still answers what we send.
+priv fn quiet_limit(w: Way) -> u64 {
+    match w { .WebSockets => std.u64.MAX, .ServerSentEvents => QUIET_EVENTS, .LongPolling => QUIET_POLL }
+}
+
+/// Like `session`, with a connection for each direction.
+priv fn plain_session(c: Client, move conn: Connection) -> Error needs { vircolac.Transport, std.tasks.Tasks } {
+    let Connection { fd, feed, ticket, way, .. } = move conn
+    let ahead = std.sync.Mutex.new(feed)
+    // The reader takes it out, because it may need another one.
+    let line: std.sync.Mutex<Option<std.os.Fd>> = std.sync.Mutex.new(.Some(move fd))
+    let over: std.sync.Channel<Error> = std.sync.Channel.new(3)
+    let why = scope {
+        let reader = fork { answers_loop(c, ticket, way, line, ahead, over) }
+        let writer = fork { post_loop(c, ticket, over) }
+        let pulse = fork { ping_loop(c, over) }
+        let first: Error = (try over.recv()).ok() ?? .Conn(.Cancelled)
+        std.tasks.Task.cancel(move reader)
+        std.tasks.Task.cancel(move writer)
+        std.tasks.Task.cancel(move pulse)
+        first
+    }
+    let _ = std.sync.Mutex.into_inner(move ahead)
+    if move std.sync.Mutex.into_inner(move line) is .Some(left) { vircolac.Transport.close(move left) }
+    std.sync.Channel.release(move over)
+    why
+}
+
+/// Reads events, or polls.
+priv fn answers_loop(c: Client, t: Ticket, way: Way, line: std.sync.Mutex<Option<std.os.Fd>>, ahead: std.sync.Mutex<Feed>, over: std.sync.Channel<Error>) needs { vircolac.Transport, std.tasks.Tasks } {
+    let feed = ahead.with { mut f => std.mem.replace(mut f, Feed.new()) }
+    let next = line.with { mut l => std.mem.replace(mut l, .None) }
+    loop {
+        match move next {
+            .Some(fd) => {
+                let done = try take_answers(c, fd, t, way, mut feed)
+                vircolac.Transport.close(move fd)
+                if done is .Err(e) {
+                    let _ = over.try_send(e.clone())
+                    return
+                }
+                match move (try dial(t.at, c.options)) {
+                    .Ok(other) => { next = .Some(move other) }
+                    .Err(e) => {
+                        let _ = over.try_send(e)
+                        return
+                    }
+                }
+            }
+            .None => return,
+        }
+    }
+}
+
+/// Goes on until the connection breaks, or can't take another poll.
+priv fn take_answers(c: Client, fd: std.os.Fd, t: Ticket, way: Way, mut feed: Feed) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    let max = c.options.max_message
+    let stays = true
+    loop {
+        feed.pour(way, max) catch { e => fail .Protocol(e) }
+        take_records(c, mut feed)?
+        if feed.body.at == .Over {
+            if way == .ServerSentEvents { fail .Conn(.Closed) }
+            if !stays { return }
+            vircolac.write_all(fd, t.poll(t.shown(token_of(c)), false)) catch { e => fail .Conn(e) }
+            let head = read_answer_head(fd, mut feed.frames)?
+            heard(c)
+            check_status(head.status)?
+            feed.body = Body.new(head) catch { e => fail .Protocol(e) }
+            stays = head.stays() && feed.body.at != .Open
+            continue
+        }
+        let before = feed.frames.pending()
+        if !more(fd, mut feed.frames, feed.body)? {
+            if way == .ServerSentEvents { fail .Conn(.Closed) }
+            return
+        }
+        // A read can also come back with nothing.
+        if feed.frames.pending() > before { heard(c) }
+    }
+}
+
+priv fn heard(c: Client) {
+    c.state.with { mut s =>
+        s.heard = true
+        s.quiet = 0
+    }
+}
+
+priv fn token_of(c: Client) -> Option<str> { c.token.with { mut t => t.clone() } }
+
+/// What `post_loop` has to send, and how far it has got.
+priv struct Load {
+    bytes: Vec<u8>
+    at: u64
+    /// Nothing comes after it.
+    last: bool
+}
+
+/// Sends one request at a time: the order counts.
+priv fn post_loop(c: Client, t: Ticket, over: std.sync.Channel<Error>) needs { vircolac.Transport, std.tasks.Tasks } {
+    let load = Load { bytes: [], at: 0, last: false }
+    loop {
+        if load.at == load.bytes.len() {
+            // Now the server ends the connection, and the reader notices.
+            if load.last { return }
+            load = next_load(c, .None) ?? { continue }
+        }
+        match move (try dial(t.at, c.options)) {
+            .Ok(fd) => {
+                let sent = try post_all(c, fd, t, mut load)
+                vircolac.Transport.close(move fd)
+                if sent is .Err(e) {
+                    let _ = over.try_send(e.clone())
+                    return
+                }
+            }
+            .Err(e) => {
+                let _ = over.try_send(e)
+                return
+            }
+        }
+    }
+}
+
+/// Goes on until there is nothing to send for a while, or the connection can't take more.
+///
+/// A request without an answer isn't repeated: the server may have it.
+priv fn post_all(c: Client, fd: std.os.Fd, t: Ticket, mut load: Load) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
+    loop {
+        while load.at < load.bytes.len() {
+            let end = std.num.min(load.at + MOST_POST, load.bytes.len())
+            let a = fetch(fd, t.post(t.shown(token_of(c)), load.bytes[load.at..end]), MOST_BODY)?
+            check_status(a.status)?
+            load.at = end
+            // It shows that the server still knows us, but not that its own messages get through.
+            c.state.with { mut s => s.heard = true }
+            if !a.stays { return }
+        }
+        if load.last { return }
+        load = next_load(c, .Some(IDLE)) ?? { return }
+    }
+}
+
+/// Waits for something to send, but only for as long as `limit` if there is one.
+priv fn next_load(c: Client, limit: Option<std.time.Duration>) -> Option<Load> {
+    let batch = only_messages(c, next_batch(c, false))
+    let last = false
+    if batch.is_empty() {
+        if limit is .Some(l) {
+            match c.work.recv_timeout(nanos(l)) {
+                .Ok(_) => {}
+                .Err(.Timeout) => return .None,
+                .Err(.Closed) => { last = true }
+            }
+        } else {
+            last = (try c.work.recv()) is .Err(_)
+        }
+        batch = only_messages(c, next_batch(c, last))
+    }
+    .Some(Load { bytes: batch, at: 0, last })
+}
+
+/// Without the frames that only a WebSocket has.
+priv fn only_messages(c: Client, frames: Vec<(vircolac.WebKind, Vec<u8>)>) -> Vec<u8> {
+    let all = std.bytes.Bytes.new()
+    for (kind, payload) in frames { if kind == c.options.protocol.frame() { all.push_bytes(payload) } }
+    std.bytes.Bytes.into_vec(move all)
 }
 
 /// Marks the client as stopped and wakes everyone who waits on it. The first reason stays.
