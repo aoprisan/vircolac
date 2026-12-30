@@ -121,14 +121,14 @@ priv fn open_web(fd: std.os.Fd, to: Endpoint, path: str) -> Web needs { Transpor
     if to.tls { Transport.upgrade_tls(fd, to.certificate_name())? }
     let key = std.enc.base64_str(random(16)?, .Standard)
     let request = std.bytes.Bytes.new()
-    request.push_str("GET $path HTTP/1.1\r\nHost: ${to.http_host()}\r\n${upgrade_headers(key)}\r\n")
+    request.push_str("GET $path HTTP/1.1\r\nHost: ${to.http_host()}\r\n${upgrade_headers(key, to.web_protocol)}\r\n")
     write_all(fd, request)?
     let frames = FrameBuffer.new()
     loop {
         let head = frames.next<HttpHead, WebFault>({ raw => decode_http_head(raw)? }) catch { _ => fail refused("the answer isn't HTTP") }
         if head is .Some(h) {
             if h.status != 101 { fail refused("the server answered with status ${h.status}") }
-            if !h.upgrades(key) { fail refused("the server didn't agree") }
+            if !h.upgrades(key, to.web_protocol) { fail refused("the server didn't agree") }
             break
         }
         frames.read_more(fd)?
@@ -219,6 +219,8 @@ priv fn open_frames(mut w: Web, mut into: std.bytes.Bytes, max: u64) -> Result<b
             }
             continue
         }
+        // Text would be somebody who takes this for something else.
+        if h.kind == .Text { break .Err(refused("text instead of bytes")) }
         match (try h.follow(w.open)) {
             .Ok(open) => { w.open = open }
             .Err(_) => break .Err(refused("frames in the wrong order")),

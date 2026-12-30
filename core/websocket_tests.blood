@@ -66,6 +66,20 @@ test "frames survive the way, whole or cut" {
     }
 }
 
+/// What `key` gets for an answer, with these further headers.
+priv fn agrees(key: str, more: str, protocol: str) -> bool fails { WebFault } {
+    let raw = std.bytes.of_str("HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(key)}\r\n$more\r\n")
+    let .Frame { value, .. } = decode_http_head(raw)? else { return false }
+    value.upgrades(key, protocol)
+}
+
+test "the server has to agree to the protocol we asked for, and to no other" {
+    assert upgrade_headers("k", "mqtt").ends_with("\r\nSec-WebSocket-Protocol: mqtt\r\n") && !upgrade_headers("k").contains("Protocol")
+    let said = "Sec-WebSocket-Protocol: mqtt\r\n"
+    assert agrees("k", said, "mqtt")? && agrees("k", "", "")?
+    assert !agrees("k", said, "")? && !agrees("k", "", "mqtt")? && !agrees("k", "Sec-WebSocket-Protocol: mqttv3.1\r\n", "mqtt")?
+}
+
 test "nothing from a web server makes the decoders trap" {
     verify.property(seed: 9, trials: 400) { mut t =>
         let raw: Vec<u8> = []

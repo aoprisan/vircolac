@@ -1,6 +1,6 @@
 namespace vircolac.mqtt
 
-const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "mqtt", tls: "mqtts", port: 1883, tls_port: vircolac.Port.check(8883) }
+const SCHEME: vircolac.Scheme = vircolac.Scheme { plain: "mqtt", tls: "mqtts", port: 1883, tls_port: vircolac.Port.check(8883), web: true, web_protocol: "mqtt" }
 
 pub struct Options {
     pub version: Version = Version.V5
@@ -95,7 +95,8 @@ priv fn shake_hands(
     options: Options,
     clean: bool,
 ) -> (Welcome, vircolac.FrameBuffer) needs { vircolac.Transport, std.tasks.Tasks } fails { Error } {
-    if to.tls { vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) } }
+    // Over a WebSocket, the layer for it has seen to TLS.
+    if to.tls && to.web is .None { vircolac.Transport.upgrade_tls(fd, to.certificate_name()) catch { e => fail .Conn(e) } }
     vircolac.write_all(fd, hello) catch { e => fail .Conn(e) }
     let frames = vircolac.FrameBuffer.new()
     match read_packet(fd, mut frames, options)? {

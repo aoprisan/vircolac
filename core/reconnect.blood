@@ -103,7 +103,7 @@ priv fn Endpoint.beside(known: Endpoint, e: Endpoint) -> Endpoint {
     // A cluster announces addresses, and certificates mostly carry names: expect the known one.
     let is_address = !(parse_ip(e.host) is .None)
     let tls_name: Option<str> = if is_address { .Some(known.certificate_name()) } else { .None }
-    Endpoint { host: e.host.clone(), port: e.port, tls: known.tls || e.tls, userinfo: known.userinfo.clone(), tls_name, web: known.web.clone() }
+    Endpoint { host: e.host.clone(), port: e.port, tls: known.tls || e.tls, userinfo: known.userinfo.clone(), tls_name, web: known.web.clone(), web_protocol: known.web_protocol.clone() }
 }
 
 priv fn same_place(a: Endpoint, b: Endpoint) -> bool { a.host == b.host && a.port == b.port && a.web == b.web }

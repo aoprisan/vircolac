@@ -6,7 +6,7 @@ Message-broker clients for the [Blood](https://blood-lang.org) language, and one
 |---|---|---|
 | `vircolac` (`core/`) | Endpoints, the byte transport, framing, back-off, heartbeats | In use by every client |
 | `vircolac.nats` (`nats/`) | NATS client | Connect, publish, subscribe, request/reply, reconnect, JetStream, key-value store, object store, services, logins with a key, WebSockets |
-| `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect |
+| `vircolac.mqtt` (`mqtt/`) | MQTT 5 and 3.1.1 client | Every quality of service, retained messages, wills, kept sessions, reconnect, WebSockets |
 | `vircolac.amqp` (`amqp/`) | AMQP 0-9-1 client, for RabbitMQ | Exchanges, queues, confirmed publishing, consumers, reconnect |
 | `vircolac.kafka` (`kafka/`) | Kafka client, for 4.0 or later | Producing without doubles, consumer groups, compression, SASL, reconnect |
 | `vircolac.iothub` (`iothub/`) | Device client for Azure IoT Hub, on top of `vircolac.mqtt` | Messages both ways, direct methods, device twin, reconnect. **Never tried on a real hub** |
@@ -276,7 +276,11 @@ When the broker goes away, the client connects again as described for NATS. Then
 - **`ExactlyOnce` needs a broker that keeps the session.** If it comes back without, a message may arrive twice. The client prefers that to losing it.
 - If another client connects with the same id, this one stops instead of pushing back.
 
-Not supported: topic aliases, subscription identifiers, enhanced authentication, WebSocket.
+### MQTT over WebSocket
+
+Add the layer `vircolac.WebSockets` as described for [NATS](#nats-over-websocket), and use a `ws://` or `wss://` URL. Most brokers want a path, often `/mqtt`: `wss://broker.example.org/mqtt`. The broker has to agree to the subprotocol `mqtt`, as the standard says, or the client refuses the connection.
+
+Not supported: topic aliases, subscription identifiers, enhanced authentication.
 
 ## AMQP quick start
 
@@ -466,7 +470,7 @@ blood pkg add github:aoprisan/vircolac@v0.9.0 --path signalr --name vircolac.sig
 
 Take only the protocols you need. `iothub` needs `mqtt` before it, and always `tls`, too.
 
-For TLS, add a second grant, because Blood's `tls` package needs file access, and then the package:
+For TLS, add a second grant, because Blood's `tls` package needs file access, and then the package. Do that only once core is in: with a grant for something that isn't there yet, Blood refuses to add anything.
 
 ```
 grants: [

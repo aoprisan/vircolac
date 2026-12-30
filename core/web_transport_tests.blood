@@ -51,6 +51,7 @@ priv enum Act {
     /// Instead of the message, a frame that nobody may send.
     Masked
     Unasked
+    Text
 }
 
 priv struct Seen {
@@ -130,6 +131,7 @@ priv fn serve_one(fd: std.os.Fd, act: Act, seen: std.sync.Mutex<Seen>) needs { s
                     seen.with { mut s => for b in f.payload { s.text.push(b) } }
                     if act == .Masked { write_web_frame(mut back, .Binary, f.payload, [1, 2, 3, 4]) }
                     if act == .Unasked { write_web_frame(mut back, .More, f.payload, []) }
+                    if act == .Text { write_web_frame(mut back, .Text, f.payload, []) }
                     if act == .Echo {
                         let half = f.payload.len() / 2
                         back.push_byte(2)
@@ -249,6 +251,7 @@ test "sim: says why there is no WebSocket" {
             (Act.NotHttp, "the answer isn't HTTP"),
             (Act.Masked, "broken frame"),
             (Act.Unasked, "frames in the wrong order"),
+            (Act.Text, "text instead of bytes"),
         ] {
             let (got, _) = visit(act, ["x"], 100)?
             assert got == .Err(.WebSocketFailed { reason: why.clone() })

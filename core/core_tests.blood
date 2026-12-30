@@ -46,6 +46,14 @@ test "servers that are announced over a WebSocket get one, too" {
     assert all.next().host == "a.test"
 }
 
+test "the name of the protocol goes along with the WebSocket" {
+    let s = Scheme { plain: "mqtt", tls: "mqtts", port: 1883, web: true, web_protocol: "mqtt" }
+    assert Endpoint.parse("mqtt://h", s)?.web_protocol == ""
+    let all = Servers.parse("ws://h/mqtt", s)?
+    all.learn(["10.0.0.2:80"], s)
+    assert all.next().web_protocol == "mqtt" && all.next().web_protocol == "mqtt"
+}
+
 test "two paths of one web server are two servers" {
     let s = Scheme { plain: "nats", tls: "tls", port: 4222, web: true }
     let all = Servers.parse("ws://h/a,ws://h/b", s)?

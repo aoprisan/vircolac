@@ -58,10 +58,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mosquitto
-          printf 'listener 18883 127.0.0.1\nallow_anonymous true\n' > "$RUNNER_TEMP/mosquitto.conf"
+          printf 'allow_anonymous true\nlistener 18883 127.0.0.1\nlistener 18080 127.0.0.1\nprotocol websockets\n' > "$RUNNER_TEMP/mosquitto.conf"
           mosquitto -c "$RUNNER_TEMP/mosquitto.conf" &
           sleep 2
           blood run vircolac.examples.mqtt_selfcheck.main -- mqtt://127.0.0.1:18883
+          blood run vircolac.examples.mqtt_selfcheck.main -- ws://127.0.0.1:18080/mqtt
       - name: Against RabbitMQ
         run: |
           # The package starts the server, with the user guest for connections from this machine.

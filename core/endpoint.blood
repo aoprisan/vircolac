@@ -11,6 +11,8 @@ pub struct Scheme {
     pub tls_port: Option<Port> = .None
     /// Whether `ws://` and `wss://` do as well.
     pub web: bool = false
+    /// What to ask the web server for, such as `mqtt`, where the protocol has a name for that.
+    pub web_protocol: str = ""
 }
 
 /// Where to connect, and the credentials the URL carried.
@@ -25,6 +27,8 @@ pub struct Endpoint {
     pub tls_name: Option<str> = .None
     /// For a WebSocket, its path with the query. It can hold a secret: don't log it.
     pub web: Option<str> = .None
+    /// What to speak over the WebSocket, or nothing if the server needn't be told.
+    pub web_protocol: str = ""
 }
 
 /// Parses `scheme://[userinfo@]host[:port]`, or a bare `host[:port]`, which means the plain scheme.
@@ -43,7 +47,7 @@ pub fn Endpoint.parse(url: str, scheme: Scheme) -> Endpoint fails { ConnError } 
         .None => usual,
     }
     let path: Option<str> = if web { .Some(web_path(u.path, u.query) ?? { fail bad_url(url) }) } else { .None }
-    Endpoint { host, port, tls, userinfo: u.userinfo.clone(), web: path }
+    Endpoint { host, port, tls, userinfo: u.userinfo.clone(), web: path, web_protocol: if web { scheme.web_protocol.clone() } else { "" } }
 }
 
 const WS: Port = 80

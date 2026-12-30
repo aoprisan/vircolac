@@ -98,7 +98,7 @@ priv fn both(url: str) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Rand
 priv fn secure(url: str, ca_file: str) needs { std.sys.Fs, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { vircolac.mqtt.Error } {
     let pem = std.sys.Fs.read(ca_file) catch { e => fail .Conn(vircolac.ConnError.from_io(e, "read $ca_file")) }
     let roots = vircolac.tls.roots_from_pem(pem) catch { e => fail .Conn(e) }
-    provide { vircolac.tls.Tls(roots) } { both(url)? }
+    provide { vircolac.tls.Tls(roots), vircolac.WebSockets } { both(url)? }
 }
 
 pub fn main() -> u8 {
@@ -106,7 +106,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         try {
             let url = if args.is_empty() { "mqtt://127.0.0.1" } else { args[0].clone() }
-            if args.len() > 1 { secure(url, args[1])? } else { both(url)? }
+            if args.len() > 1 { secure(url, args[1])? } else { provide { vircolac.WebSockets } { both(url)? } }
             0
         } catch {
             e => {

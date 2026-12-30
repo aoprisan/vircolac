@@ -37,6 +37,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 20. **NATS over WebSocket.** `core/web_transport.blood` is a layer over any transport, like the one for TLS, so the NATS client only had to accept `ws://` and `wss://`. The frames and the bit of HTTP moved from `signalr` to `core`, which both now use. Checked with all NATS self-checks against nats-server 2.10.22 and 2.15.4, and over `wss://`.
 
+21. **MQTT over WebSocket.** The layer from milestone 20, which now also asks for a subprotocol and checks the answer. Checked with the MQTT self-check against Mosquitto 2.0.18, over `ws://` and `wss://`.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

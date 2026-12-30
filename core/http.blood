@@ -78,13 +78,17 @@ pub fn HttpHead.lists(h: HttpHead, name: str, word: str) -> bool {
     false
 }
 
-/// The headers that ask for a WebSocket. `key` is 16 random bytes in base64.
-pub fn upgrade_headers(key: str) -> str {
-    "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n"
+/// The headers that ask for a WebSocket. `key` is 16 random bytes in base64, and `protocol` what to
+/// speak over it, if the server has to know.
+pub fn upgrade_headers(key: str, protocol: str = "") -> str {
+    let more = if protocol.is_empty() { "" } else { "Sec-WebSocket-Protocol: $protocol\r\n" }
+    "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\n$more"
 }
 
-/// Whether the server really agreed to a WebSocket, and to nothing that we didn't ask for.
-pub fn HttpHead.upgrades(h: HttpHead, key: str) -> bool {
+/// Whether the server really agreed to a WebSocket and to the protocol, and to nothing that we
+/// didn't ask for.
+pub fn HttpHead.upgrades(h: HttpHead, key: str, protocol: str = "") -> bool {
     h.status == 101 && h.lists("connection", "upgrade") && h.lists("upgrade", "websocket")
         && h.get("sec-websocket-accept") == .Some(accept_key(key)) && h.get("sec-websocket-extensions") is .None
+        && (h.get("sec-websocket-protocol") ?? "") == protocol
 }
