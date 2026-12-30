@@ -59,7 +59,14 @@ priv struct Broker {
     young: bool = false
     /// Of the group's only member.
     epoch: i32 = 0
+    /// Refuses all requests of a kind with this code.
+    sour: Map<i16, i16> = Map.new()
+    /// Hangs up on requests of these kinds.
+    rude: Vec<i16> = []
 }
+
+fn Broker.mood(b: Broker, api: Api) -> i16 { b.sour.lookup(api.key) ?? 0 }
+
 
 priv fn broker() -> Broker {
     let world = World.new()
@@ -167,7 +174,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
         let known = plain || epoch == -1 || epoch == b.name
         if plain { b.world.given += 1 } else if known { b.name += 1 }
         put_i32(mut out, 0)
-        put_i16(mut out, if known { 0 } else { BAD_PRODUCER_EPOCH })
+        put_i16(mut out, if !known { BAD_PRODUCER_EPOCH } else { b.mood(INIT_PRODUCER) })
         put_i64(mut out, if plain { b.world.given } else { 1000 + b.name.to_i64() })
         put_i16(mut out, if plain { 0 } else { b.name })
         put_tags(mut out)
@@ -182,7 +189,8 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
                 if text == "!usurp" { b.name += 2 }
                 if text.starts_with("!") && !b.cues.contains(text) { b.cues.push(text) }
             } }
-            let o = b.world.store(1, at, raw)
+            let sour = b.mood(PRODUCE)
+            let o = if sour == 0 { b.world.store(1, at, raw) } else { Outcome { place: at.clone(), code: sour, offset: -1, text: .None } }
             put_i16(mut out, o.code)
             put_i64(mut out, o.offset)
             put_i64(mut out, -1)
@@ -199,7 +207,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
         put_i16(mut out, 0)
         put_i32(mut out, 0)
         each<ProtocolError>(api, mut r, mut out) { at, from, _raw, mut out =>
-            put_i16(mut out, 0)
+            put_i16(mut out, b.mood(FETCH))
             for _i in 0u64..3 { put_i64(mut out, 0) }
             put_count(mut out, 0)
             put_i32(mut out, -1)
@@ -215,7 +223,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
         let _ = r.take(5)
         put_i32(mut out, 0)
         each<ProtocolError>(api, mut r, mut out) { _at, _offset, _raw, mut out =>
-            put_i16(mut out, 0)
+            put_i16(mut out, b.mood(LIST_OFFSETS))
             put_i64(mut out, -1)
             put_i64(mut out, 0)
             put_i32(mut out, 0)
@@ -224,7 +232,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
         put_tags(mut out)
     } else if api == FIND_COORDINATOR.key {
         put_i32(mut out, 0)
-        put_i16(mut out, 0)
+        put_i16(mut out, b.mood(FIND_COORDINATOR))
         put_null(mut out)
         put_i32(mut out, 1)
         put_text(mut out, "127.0.0.1")
@@ -238,7 +246,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
         let known = epoch == 0 || epoch == b.epoch
         if epoch == 0 { b.epoch += 1 }
         put_i32(mut out, 0)
-        put_i16(mut out, if known || epoch == -1 { 0 } else { FENCED_MEMBER })
+        put_i16(mut out, if known || epoch == -1 { b.mood(GROUP_HEARTBEAT) } else { FENCED_MEMBER })
         put_null(mut out)
         put_text(mut out, "m")
         put_i32(mut out, b.epoch)
@@ -261,7 +269,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
         put_i32(mut out, 0)
         each<ProtocolError>(api, mut r, mut out) { at, offset, _raw, mut out =>
             if epoch == b.epoch { b.committed[at.partition.to_u64()] = offset }
-            put_i16(mut out, if epoch == b.epoch { 0 } else { STALE_MEMBER })
+            put_i16(mut out, if epoch == b.epoch { b.mood(OFFSET_COMMIT) } else { STALE_MEMBER })
             put_tags(mut out)
         }?
         put_tags(mut out)
@@ -281,7 +289,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
             put_tags(mut out)
         }
         put_tags(mut out)
-        put_i16(mut out, 0)
+        put_i16(mut out, b.mood(OFFSET_FETCH))
         put_tags(mut out)
         put_tags(mut out)
     } else if api == ADD_PARTITIONS.key {
@@ -298,7 +306,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
             put_count(mut out, partitions)
             for _j in 0..partitions {
                 put_i32(mut out, get_i32(mut r)?)
-                put_i16(mut out, if good { 0 } else { BAD_PRODUCER_EPOCH })
+                put_i16(mut out, if good { b.mood(ADD_PARTITIONS) } else { BAD_PRODUCER_EPOCH })
                 put_tags(mut out)
             }
             skip_tags(mut r)?
@@ -338,7 +346,7 @@ priv fn hear(mut b: Broker, api: i16, mut r: std.bytes.Reader) -> std.bytes.Byte
             b.open = false
         }
         put_i32(mut out, 0)
-        put_i16(mut out, if good { 0 } else { BAD_PRODUCER_EPOCH })
+        put_i16(mut out, if good { b.mood(END_TRANSACTION) } else { BAD_PRODUCER_EPOCH })
         put_tags(mut out)
         if b.endless { b.cues.push(HUSH.clone()) }
     } else if api == CREATE_TOPICS.key {
@@ -396,6 +404,10 @@ priv fn serve_one(fd: std.os.Fd, broker: std.sync.Mutex<Broker>) needs { std.sys
         let _ = head.take(std.num.max(name, 0).to_u64())
         let plain = api == API_VERSIONS.key || api == SASL_HANDSHAKE.key || api == SASL_AUTHENTICATE.key
         if !plain { skip_tags(mut head)? }
+        if broker.with({ mut b => b.rude.contains(api) }) {
+            broker.with { mut b => b.log.push(api) }
+            return
+        }
         let was = broker.with { mut b => b.cues.len() }
         let rest = raw.view_range(head.pos(), 4 + size).to_vec()
         let body = broker.with { mut b => answer_to_one(mut b, api, rest) }
@@ -711,5 +723,75 @@ priv fn why_no_second(c: Client) -> Option<Error> needs { std.sys.Clock } {
             .None
         }
         .Err(e) => .Some(e),
+    }
+}
+
+priv fn count_of(b: Broker, api: Api) -> u64 { b.log.count({ k => k == api.key }) }
+
+/// Runs a client for a while, which publishes one message or many, and says what the broker saw.
+priv fn watched(b: Broker, options: Options, steps: u64, many: bool) -> Broker needs { std.sys.Net, vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let o = options.clone()
+    o.close_timeout = std.time.millis(20)
+    with_client<Error>(b, URL, o) { c =>
+        for i in 0u64..steps {
+            if i == 0 || many { let _ = try c.send(to(0, "$i")) }
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+        }
+    }?
+}
+
+test "sim: a broker that gives no name isn't asked with every message" {
+    provide { Sim } {
+        let b = broker()
+        let _ = b.sour.insert(INIT_PRODUCER.key, 14)
+        let asked = count_of(watched(b, Options {}, 40, true)?, INIT_PRODUCER)
+        assert asked >= 3 && asked <= 5
+    }
+}
+
+test "sim: a group that keeps throwing us out gets time" {
+    provide { Sim } {
+        let b = broker()
+        let _ = b.sour.insert(GROUP_HEARTBEAT.key, UNKNOWN_MEMBER)
+        let beats = count_of(watched(b, reading(.Some("g")), 40, false)?, GROUP_HEARTBEAT)
+        assert beats >= 3 && beats <= 5
+    }
+}
+
+test "sim: a group that takes us in but keeps its offsets gets time" {
+    provide { Sim } {
+        let b = broker()
+        let _ = b.sour.insert(OFFSET_FETCH.key, STALE_MEMBER)
+        let after = watched(b, reading(.Some("g")), 40, false)?
+        assert count_of(after, OFFSET_FETCH) >= 3 && count_of(after, OFFSET_FETCH) <= 6 && count_of(after, GROUP_HEARTBEAT) <= 8
+    }
+}
+
+test "sim: a broker that answers empty fetches at once isn't asked all the time" {
+    provide { Sim } {
+        let after = watched(broker(), reading(.None), 40, false)?
+        assert count_of(after, FETCH) >= 3 && count_of(after, FETCH) <= 8
+        let b = broker()
+        let _ = b.sour.insert(FETCH.key, OFFSET_OUT_OF_RANGE)
+        let lost = watched(b, reading(.None), 40, false)?
+        assert count_of(lost, FETCH) >= 3 && count_of(lost, FETCH) <= 8 && count_of(lost, LIST_OFFSETS) <= 8
+    }
+}
+
+test "sim: pauses grow while a broker hangs up on us" {
+    provide { Sim } {
+        let after = watched(Broker { rude: [PRODUCE.key], ..broker() }, Options {}, 150, false)?
+        assert count_of(after, PRODUCE) >= 4 && count_of(after, PRODUCE) <= 6
+    }
+}
+
+test "sim: brokers that all hang up are given up like none" {
+    provide { Sim } {
+        let few = Options { reconnect: vircolac.Reconnect { attempts: 2 } }
+        let _ = with_client<Error>(Broker { rude: [METADATA.key], ..broker() }, URL, few) { c =>
+            c.send(to(0, "1"))?
+            assert (try c.flush(std.time.seconds(3))) is .Err(.Conn(why)) && why != .Timeout
+            assert c.status() is .Stopped { .. }
+        }?
     }
 }

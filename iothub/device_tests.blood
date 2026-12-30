@@ -237,3 +237,12 @@ test "sim: uses port 8883, or a WebSocket on port 443" {
         }
     }
 }
+
+test "sim: a hub that never answers isn't asked more with every connection" {
+    provide { Sim } {
+        let w = with_device<Error>(World { account: me()?, sulks: 4 }, Options {}) { d =>
+            assert d.next_within(std.time.seconds(5))? is .Some(.Twin(_))
+        }?
+        assert w.asked.len() == 5 && w.asked.all({ n => n == 1 })
+    }
+}

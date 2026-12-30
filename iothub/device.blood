@@ -317,7 +317,10 @@ priv fn request(d: Device, place: str, body: [u8], limit: std.time.Duration, fol
         s.waiting.push(Waiter { id: id.clone(), follows, sink: answer.sink() })
         id
     }
-    let sent = try d.mqtt.send(vircolac.mqtt.Message { topic: "$$iothub/twin/$place?$$rid=$id", payload: body.to_vec(), qos: .AtLeastOnce })
+    // `follow` asks anew after a break. If the old question came again too, there would be one more
+    // with every connection to a hub that doesn't answer.
+    let qos: vircolac.mqtt.Qos = if follows { .AtMostOnce } else { .AtLeastOnce }
+    let sent = try d.mqtt.send(vircolac.mqtt.Message { topic: "$$iothub/twin/$place?$$rid=$id", payload: body.to_vec(), qos })
     // Without its sink the channel is closed, so this doesn't wait after a failure.
     if sent is .Err(_) { forget(d, id) }
     let got = answer.recv_timeout(nanos(limit))

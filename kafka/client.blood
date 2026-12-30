@@ -598,6 +598,7 @@ priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std
     let delays = vircolac.Backoff.new(c.options.reconnect, c.seed)
     let conn = c.first.with { mut f => std.mem.replace(mut f, .None) }
     let due = true
+    let failures: u64 = 0
     loop {
         if c.stopped() is .Some(_) { break }
         if conn is .None {
@@ -622,6 +623,7 @@ priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std
         match worked {
             .Ok(settled) => {
                 delays.reset()
+                failures = 0
                 due = c.look.recv_timeout((if settled { REFRESH } else { AGAIN }).ns.to_u64()) is .Err(.Timeout)
             }
             .Err(.Unsupported { api, version }) => {
@@ -636,7 +638,12 @@ priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std
                 }
                 c.servers.with { mut s => let _ = s.next() }
                 due = true
-                if !rest_for(c, PAUSE) { break }
+                // Somebody else may do better. If nobody does, that is as if we couldn't connect.
+                if failures >= c.servers.with({ mut s => s.count() }) && delays.next() is .None {
+                    stop(c, e)
+                    break
+                }
+                if !rest_longer(c, mut failures) { break }
             }
         }
     }
@@ -645,7 +652,20 @@ priv fn keep_cluster(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std
 
 /// Waits. `false` if the client stops meanwhile.
 priv fn rest_for(c: Client, d: std.time.Duration) -> bool needs { std.tasks.Tasks } {
-    (try std.tasks.sleep(d)) is .Ok(_) && c.stopped() is .None
+    let left = d.ns
+    while left > 0 {
+        let step = std.num.min(left, PAUSE.ns)
+        if (try std.tasks.sleep(std.time.Duration { ns: step })) is .Err(_) || !(c.stopped() is .None) { return false }
+        left -= step
+    }
+    c.stopped() is .None
+}
+
+/// Like `rest_for`, but for longer each time, until somebody sets `failures` back.
+priv fn rest_longer(c: Client, mut failures: u64) -> bool needs { std.tasks.Tasks } {
+    let wait = growing(failures)
+    failures += 1
+    rest_for(c, wait)
 }
 
 /// Does what there is to do. Returns whether everything is settled.
@@ -661,7 +681,11 @@ priv fn tend(c: Client, mut conn: Option<Connection>, due: bool) -> bool needs {
         let raw = call_on(mut conn, INIT_PRODUCER, init_producer(.None, 0, .None), c.options.request_timeout, c.options.max_response)?
         let (code, producer, epoch) = producer_of(raw) catch { e => fail .Protocol(e) }
         if code != 0 && !passes(code) { stop(c, .Refused(refusal(code, .None))) }
-        if code != 0 { return false }
+        if code != 0 {
+            // Every message that is published rings for a name, so don't listen to that now.
+            let _ = rest_for(c, AGAIN)
+            return false
+        }
         c.state.with { mut s =>
             s.out.name(producer, epoch)
             pass_on(c, mut s)
@@ -727,8 +751,14 @@ priv fn staff(c: Client, known: Vec<i32>) needs { vircolac.Transport, std.tasks.
     }
 }
 
-/// How long a task waits after something went wrong with its broker.
+/// How long a task waits after something went wrong with its broker. It doubles with every failure in
+/// a row, up to `LONG_PAUSE`.
 const PAUSE: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+const LONG_PAUSE: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+priv fn growing(failures: u64) -> std.time.Duration {
+    std.time.Duration { ns: std.num.min(PAUSE.ns << std.num.min(failures, 4).to_i64(), LONG_PAUSE.ns) }
+}
 
 /// Connects to a broker unless there is a connection already.
 priv fn reach(c: Client, node: i32, mut conn: Option<Connection>) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
@@ -766,7 +796,7 @@ priv fn request(c: Client, node: i32, mut conn: Option<Connection>, api: Api, bo
 }
 
 /// Something is wrong with a broker: have a look at the cluster, and wait a little.
-priv fn trouble(c: Client, why: Error) -> bool needs { std.tasks.Tasks } {
+priv fn trouble(c: Client, why: Error, mut failures: u64) -> bool needs { std.tasks.Tasks } {
     if why is .Unsupported { api, version } {
         stop(c, .Unsupported { api, version })
         return false
@@ -774,13 +804,14 @@ priv fn trouble(c: Client, why: Error) -> bool needs { std.tasks.Tasks } {
     // A wrong password doesn't get right by trying.
     c.state.with { mut s => s.last_error = .Some(why.clone()) }
     ring(c.look)
-    rest_for(c, PAUSE)
+    rest_longer(c, mut failures)
 }
 
 priv fn send_loop(c: Client, node: i32) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     let bell: std.sync.Channel<()> = std.sync.Channel.new(1)
     let conn: Option<Connection> = .None
     c.state.with { mut s => if s.stopped is .None { s.senders.push(Waiter { number: slot(node), sink: bell.sink() }) } else { bell.close() } }
+    let failures: u64 = 0
     loop {
         let now = std.sys.Clock.wall().ns / 1_000_000
         let (places, batches) = c.state.with { mut s => s.out.collect(node, now) }
@@ -806,10 +837,13 @@ priv fn send_loop(c: Client, node: i32) needs { vircolac.Transport, std.tasks.Ta
             pass_on(c, mut s)
             well
         }
-        if well { continue }
+        if well {
+            failures = 0
+            continue
+        }
         ring(c.look)
         let why: Option<Error> = match sent { .Err(e) => .Some(e.clone()), .Ok(_) => .None }
-        if !(if why is .Some(e) { trouble(c, e) } else { rest_for(c, PAUSE) }) { break }
+        if !(if why is .Some(e) { trouble(c, e, mut failures) } else { rest_longer(c, mut failures) }) { break }
     }
     drop_it(move conn)
     std.sync.Channel.release(move bell)
@@ -821,41 +855,57 @@ const LONG_POLL_MS: i32 = 500
 /// The most to ask for in one answer. A broker still sends a larger batch if it is the first.
 const MOST_AT_ONCE: i32 = 33_554_432
 
-priv fn fetch_loop(c: Client, node: i32) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } {
+priv fn fetch_loop(c: Client, node: i32) needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     let bell: std.sync.Channel<()> = std.sync.Channel.new(1)
     let conn: Option<Connection> = .None
     c.state.with { mut s => if s.stopped is .None { s.fetchers.push(Waiter { number: slot(node), sink: bell.sink() }) } else { bell.close() } }
+    let failures: u64 = 0
+    // Answers in a row that came at once and brought nothing.
+    let idle: u64 = 0
     loop {
         let (lost, wants) = c.state.with { mut s => s.in.wants(node) }
         if lost.is_empty() && wants.is_empty() {
             if (try bell.recv()) is .Err(_) { break }
             continue
         }
-        let done: Result<bool, Error> = if lost.is_empty() { try fetch_some(c, node, mut conn, wants) } else { try find_starts(c, node, mut conn, lost) }
+        let before = std.sys.Clock.now()
+        let further = false
+        let done: Result<bool, Error> = if lost.is_empty() { try fetch_some(c, node, mut conn, wants, mut further) } else { try find_starts(c, node, mut conn, lost) }
         match done {
-            .Ok(true) => {}
+            .Ok(true) => {
+                // Looking up a beginning is only worth something if the fetch after it is.
+                if !lost.is_empty() { continue }
+                failures = 0
+                let at_once = std.sys.Clock.now() < before + PAUSE.ns.to_u64()
+                idle = if at_once && !further { idle + 1 } else { 0 }
+                // A broker should wait before it says that there is nothing.
+                if idle > 1 && !rest_for(c, PAUSE) { break }
+            }
             .Ok(false) => {
                 ring(c.look)
-                if !rest_for(c, PAUSE) { break }
+                if !rest_longer(c, mut failures) { break }
             }
-            .Err(e) => if !trouble(c, e) { break },
+            .Err(e) => if !trouble(c, e, mut failures) { break },
         }
     }
     drop_it(move conn)
     std.sync.Channel.release(move bell)
 }
 
-priv fn fetch_some(c: Client, node: i32, mut conn: Option<Connection>, wants: Vec<Want>) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
+priv fn fetch_some(c: Client, node: i32, mut conn: Option<Connection>, wants: Vec<Want>, mut further: bool) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
     let each = c.state.with { mut s => std.num.min(s.in.ahead, 0x7FFF_FFFF).to_i32() }
     let raw = request(c, node, mut conn, FETCH, fetch(wants, LONG_POLL_MS, MOST_AT_ONCE, each), c.options.request_timeout)?
     let (code, all) = fetched(raw) catch { e => fail .Protocol(e) }
     if code != 0 { fail .Refused(refusal(code, .None)) }
-    c.state.with { mut s =>
+    let (well, moved) = c.state.with { mut s =>
+        let was = s.in.moves
         let well = s.in.arrived(wants, all)
         note_trouble(mut s)
         if !s.in.ready.is_empty() { ring(c.fresh) }
-        well
+        (well, s.in.moves != was)
     }
+    further = moved
+    well
 }
 
 priv fn find_starts(c: Client, node: i32, mut conn: Option<Connection>, lost: Vec<Want>) -> bool needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random } fails { Error } {
@@ -886,17 +936,22 @@ priv fn keep_group(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.s
     let coordinator: Option<i32> = .None
     // When the next heartbeat is due.
     let next: u64 = 0
+    // `strays` counts how often in a row the group didn't know us.
+    let (failures, strays): (u64, u64) = (0, 0)
     loop {
         let last = !(c.stopped() is .None)
         // Nothing to commit and nothing to leave.
         if last && c.state.with({ mut s => s.in.epoch }) == 0 { break }
         let worked: Result<u64, Error> = try {
             if coordinator is .None { coordinator = .Some(look_up(c, group, false, mut conn)?) }
-            serve_group(c, group, coordinator ?? -1, mut conn, next, last)?
+            serve_group(c, group, coordinator ?? -1, mut conn, next, last, mut strays)?
         }
         if last { break }
         match worked {
-            .Ok(at) => next = at,
+            .Ok(at) => {
+                next = at
+                failures = 0
+            }
             .Err(e) => {
                 coordinator = .None
                 drop_it(std.mem.replace(mut conn, .None))
@@ -904,7 +959,7 @@ priv fn keep_group(c: Client) needs { vircolac.Transport, std.tasks.Tasks, std.s
                     stop(c, e)
                     break
                 }
-                if !trouble(c, e) && c.stopped() is .None { break }
+                if !trouble(c, e, mut failures) && c.stopped() is .None { break }
                 continue
             }
         }
@@ -939,7 +994,7 @@ priv fn look_up(c: Client, name: str, transactions: bool, mut conn: Option<Conne
 }
 
 /// Commits, and tells the group that we are here. Returns when to do so again.
-priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connection>, due: u64, last: bool) -> u64 needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {
+priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connection>, due: u64, last: bool, mut strays: u64) -> u64 needs { vircolac.Transport, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { Error } {
     let limit = if last { c.options.close_timeout } else { c.options.request_timeout }
     let joined = c.state.with { mut s => s.in.epoch > 0 }
     if joined { save(c, group, node, mut conn, limit)? }
@@ -951,6 +1006,7 @@ priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connectio
         return 0
     }
     let next = due
+    let early = strays > 0 && std.sys.Clock.now() < due
     // A change of partitions is told at once, and so on until nothing changes.
     loop {
         let now = std.sys.Clock.now()
@@ -969,6 +1025,9 @@ priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connectio
                 s.in.expelled()
                 pass_on(c, mut s)
             }
+            // The first time we join again at once.
+            strays += 1
+            if strays > 1 && !rest_for(c, growing(strays - 2)) { return 0 }
             continue
         }
         if b.code != 0 { fail .Refused(refusal(b.code, b.text)) }
@@ -980,11 +1039,14 @@ priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connectio
         save(c, group, node, mut conn, limit)?
     }
     let places = c.state.with { mut s => s.in.lost_places() }
-    if !places.is_empty() {
+    if !places.is_empty() && !early {
         let (member, epoch) = who(c)
         let raw = request(c, node, mut conn, OFFSET_FETCH, offset_fetch(group, member, epoch, places), limit)?
         let (code, all) = offsets_fetched(raw) catch { e => fail .Protocol(e) }
-        if stale_member(code) { return 0 }
+        if stale_member(code) {
+            strays += 1
+            return if strays == 1 { 0 } else { std.sys.Clock.now() + growing(strays - 2).ns.to_u64() }
+        }
         if code != 0 { fail .Refused(refusal(code, .None)) }
         let again = c.state.with { mut s =>
             let again = s.in.found(all)
@@ -993,6 +1055,7 @@ priv fn serve_group(c: Client, group: str, node: i32, mut conn: Option<Connectio
         }
         if again { return std.num.min(next, std.sys.Clock.now() + 200_000_000) }
     }
+    if !early { strays = 0 }
     next
 }
 
@@ -1038,6 +1101,7 @@ priv fn keep_transactions(c: Client) needs { vircolac.Transport, std.tasks.Tasks
     let (conn, group_conn): (Option<Connection>, Option<Connection>) = (.None, .None)
     let (coordinator, group_coordinator): (Option<i32>, Option<i32>) = (.None, .None)
     let wait = SOON
+    let failures: u64 = 0
     loop {
         let (todo, last) = c.state.with { mut s =>
             let last = !(s.stopped is .None)
@@ -1067,10 +1131,13 @@ priv fn keep_transactions(c: Client) needs { vircolac.Transport, std.tasks.Tasks
         }
         if last { break }
         match worked {
-            .Ok(true) => wait = SOON,
+            .Ok(true) => {
+                wait = SOON
+                failures = 0
+            }
             .Ok(false) => {
                 if !rest_for(c, std.time.Duration { ns: wait }) && c.stopped() is .None { break }
-                wait = std.num.min(wait * 2, PAUSE.ns)
+                wait = std.num.min(wait * 2, LONG_PAUSE.ns)
             }
             .Err(e) => {
                 if todo is .Save(_, _) { group_coordinator = .None } else { coordinator = .None }
@@ -1078,7 +1145,7 @@ priv fn keep_transactions(c: Client) needs { vircolac.Transport, std.tasks.Tasks
                     stop(c, e)
                     break
                 }
-                if !trouble(c, e) && c.stopped() is .None { break }
+                if !trouble(c, e, mut failures) && c.stopped() is .None { break }
             }
         }
     }

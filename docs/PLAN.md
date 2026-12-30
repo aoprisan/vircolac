@@ -55,6 +55,8 @@ Protocol reference: <https://docs.nats.io/reference/reference-protocols/nats-pro
 
 29. **Loops that skip their pauses.** All clients were measured against servers that refuse, throw us out or answer at once with nothing. This found: a NATS `Flow` asked 28,000 times a second when the server refused with a count, a watch made 100 consumers a second, and neither kept to the limit of `next_within`; SignalR polled 70,000 times a second when polls came back empty; and any connection that carried something started the delays over, so two MQTT clients with the same id pushed each other out ten times a second, for ever. Now the delays only start over after a connection that lasted a second (`Backoff.ended`), and every such loop has a pause.
 
+30. **The same check for Kafka and IoT Hub.** The fake broker now refuses or hangs up per kind of request. This found: a group that threw us out at once was asked about 500 times a second, a group with stale offsets 270 times, a broker that answers empty fetches at once 500 times, and one that gives no producer id once for each message. All other failures were tried again ten times a second, for ever. Now pauses double from 100 ms to a second while nothing works, and brokers that accept connections and then hang up count for `Options.reconnect`, too. The IoT Hub client asked for the twin once more with every connection to a hub that didn't answer, because MQTT repeated the old questions; it now sends them with `AtMostOnce`. Checked with the self-check and the storms on Kafka 4.0.0 and 4.3.2.
+
 ## Next
 
 - Try `iothub` on a real hub: `just iothub-selfcheck` is made for that.

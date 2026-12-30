@@ -35,6 +35,8 @@ pub struct Intake {
     marks: u64 = 0
     saved: u64 = 0
     stale: bool = true
+    /// Counts fetches that got us further.
+    moves: u64 = 0
     /// What the program should know about.
     trouble: Option<Error> = .None
 }
@@ -336,6 +338,7 @@ priv fn unpack_into(mut s: Intake, g: Got, from: i64) fails { ProtocolError } {
         }
         position = b.end
     }
+    if position > from { s.moves += 1 }
     let had = false
     let _ = s.parts.modify(g.place) { mut p =>
         had = !p.inbox.is_empty()

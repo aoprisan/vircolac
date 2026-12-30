@@ -51,6 +51,10 @@ priv struct World {
     eager: bool = false
     /// Refuses these topics.
     basic: bool = false
+    /// Takes every message, answers none and hangs up after a while, for this many connections.
+    sulks: u64 = 0
+    /// How often each connection was asked for the twin.
+    asked: Vec<u64> = []
 
     passwords: Vec<str> = []
     wills: Vec<(str, str)> = []
@@ -138,7 +142,15 @@ priv fn serve(h: Hub) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } {
 priv fn serve_one(h: Hub, fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.tasks.Cancelled, std.Malformed } {
     let frames = vircolac.FrameBuffer.new()
     let greeted = false
+    let sulking = h.world.with { mut w =>
+        w.asked.push(0)
+        let sulking = w.sulks > 0
+        if sulking { w.sulks -= 1 }
+        sulking
+    }
+    let end = std.sys.Clock.now() + 50_000_000
     loop {
+        if sulking && std.sys.Clock.now() > end { return }
         let raw = std.bytes.Bytes.new()
         let n = std.sys.Net.recv_upto(fd, mut raw, 4096) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
@@ -155,6 +167,10 @@ priv fn serve_one(h: Hub, fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks, s
             let out = std.bytes.Bytes.new()
             let now = std.sys.Clock.wall().ns / 1_000_000_000
             let stays = h.world.with { mut w =>
+                if greeted && p.kind == 3 {
+                    if is_question(p) { let last = w.asked.len() - 1; w.asked[last] += 1 }
+                    if sulking { return true }
+                }
                 if !greeted {
                     let why = welcome(mut w, p, now, mut out) ?? "malformed CONNECT"
                     if !why.is_empty() { w.faults.push(why.clone()) }
@@ -173,6 +189,11 @@ priv fn serve_one(h: Hub, fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks, s
             if !stays { return }
         }
     }
+}
+
+priv fn is_question(p: Packet) -> bool {
+    let r = std.bytes.Reader.new(p.body)
+    match text(mut r) { .Some(topic) => topic.starts_with("$$iothub/twin/GET/"), .None => false }
 }
 
 /// Checks a CONNECT. Returns what is wrong with it, or nothing.
@@ -209,12 +230,14 @@ priv fn react(mut w: World, p: Packet, mut out: std.bytes.Bytes) -> Option<str> 
     let r = std.bytes.Reader.new(p.body)
     match p.kind {
         3 => {
-            if p.flags & 7 != 2 { return .Some("quality of service, or retained") }
+            // Microsoft's example asks about the twin with 0. We send everything else with 1.
+            let once = is_question(p) && p.flags & 7 == 0
+            if p.flags & 7 != 2 && !once { return .Some("quality of service, or retained") }
             let topic = text(mut r)?
-            let id = r.u16_be()?
+            let id = if once { 0 } else { r.u16_be()? }
             let body = std.text.from_utf8_lossy(r.take(r.remaining())?)
             let why = published(mut w, topic, body, mut out)
-            if why.is_empty() || why == LOSE { out.push_bytes([0x40, 2, (id >> 8).to_u8(), (id & 255).to_u8()]) }
+            if !once && (why.is_empty() || why == LOSE) { out.push_bytes([0x40, 2, (id >> 8).to_u8(), (id & 255).to_u8()]) }
             .Some(if why == LOSE { QUIT } else { why })
         }
         4 => {
