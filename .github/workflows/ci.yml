@@ -9,8 +9,8 @@ permissions:
 
 env:
   # Keep the version the same as `toolchain` in workspace.blood, and change the checksum with it.
-  BLOOD_VERSION: 0.0.28
-  INSTALLER_SHA256: 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251
+  BLOOD_VERSION: 0.0.30
+  INSTALLER_SHA256: aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
   NATS_VERSION: 2.10.22
   NATS_SHA256: db0b3ccbe4cbdd3872ae7486ec4f6b0f85824632a0789f4da2e0a8518390483e
   KAFKA_VERSION: 4.3.2
