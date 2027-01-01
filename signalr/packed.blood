@@ -48,7 +48,7 @@ priv fn read_fields(raw: [u8], max: u64) -> HubMessage fails { ProtocolError, ms
         max_binary_bytes: part
         max_ext_bytes: part
     }
-    let r = msgpack.Reader.with_options(raw, limits)?
+    let r = msgpack.Reader.new(raw, limits)?
     let count = r.read_array_len()?.to_u64()
     if count == 0 { fail ProtocolError.Message }
     let kind = r.read_uint64()?
